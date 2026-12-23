@@ -942,6 +942,12 @@ version = "0.1.0"
 [[package]]
 name = "infer-coordinator"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "infer-protocol",
+ "prost",
+ "sha2",
+]
 
 [[package]]
 name = "infer-core"

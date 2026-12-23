@@ -8,3 +8,9 @@ license.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+anyhow = "1"
+infer-protocol.workspace = true
+prost.workspace = true
+sha2 = "0.10"

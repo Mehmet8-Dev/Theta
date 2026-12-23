@@ -14,6 +14,7 @@ message Prepare {
   string hub_addr = 8;
   repeated bytes certificate_sha256 = 9;
   fixed32 rounds = 10;
+  ExecutionGraph graph = 11; // absent for the U8 benchmark
 }
 message Start {
   bytes run_id = 1;
@@ -51,5 +52,38 @@ message Report {
   bool verified = 6;
   Phase phase = 7;
   string reason = 8;
+  GraphResult graph_result = 10;
   repeated fixed64 elapsed_us = 9; // hub aggregate round trips, verification excluded
+}
+
+enum Operator {
+  OPERATOR_UNSPECIFIED = 0;
+  OPERATOR_BROADCAST = 1;
+  OPERATOR_MATMUL = 2;
+  OPERATOR_GATHER = 3;
+}
+message Step {
+  uint32 id = 1;
+  Operator op = 2;
+  repeated uint32 inputs = 3; // Tensor IDs. 1 and 2 are external X and W.
+  uint32 output = 4;
+}
+message ExecutionGraph {
+  repeated Step steps = 1;
+  repeated uint32 column_offsets = 2; // half-open boundaries in rank order
+  fixed32 seed = 3;
+  repeated bytes sessions = 4;
+  uint32 rows = 5;
+  uint32 inner = 6;
+  uint32 columns = 7;
+}
+message GraphResult {
+  bytes plan_hash = 1;
+  repeated uint32 completed_steps = 2;
+  uint32 column_start = 3;
+  uint32 column_end = 4;
+  fixed64 peak_bytes = 5;
+  fixed64 remaining_bytes = 6;
+  optional double max_abs_error = 7; // only the hub verifies the assembled output
+  bytes output_sha256 = 8;
 }

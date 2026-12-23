@@ -287,6 +287,7 @@ impl Plan {
                 return None;
             }
             Action::Prepare(Prepare {
+                graph: None,
                 run_id: self.id.clone(),
                 epoch,
                 rank,
