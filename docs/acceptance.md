@@ -4,7 +4,8 @@
 
 - **K01 geçti.** [Rust sözleşme testleri](../crates/protocol/tests/contract.rs) sahte worker, sürüm, bütçe, epoch, sabit şema ve loopback gRPC akışını sınar.
 - **K02 ve K08 sunucu bölümü geçti.** [Docker senaryosu](../tests/integration/c2-restart.sh) sentetik üyelik, lider devri, yarım işlerin kesilmesi ve etcd ile PostgreSQL kesintilerini sınar. SQLite testi işçi tercihlerini yeniden açıp doğrular. Gerçek sertifikayla kayıt, Ready geçişi ve gecikmiş Start reddi A3–A4'te sınanacak.
-- **K03–K07 ve K09–K11 bekliyor.** Gerçek cihaz deneyi yapılmadı.
+- **K03 yerel testleri geçti.** [PC eşleştirme testi](../tests/integration/pairing.py) ve infer-identity testleri yanlış kökü, davet tekrarını, yenilemeyi ve iptali kapsar. Fiziksel keşif ve gRPC/QUIC iptali henüz doğrulanmadı.
+- **K04–K07 ve K09–K11 bekliyor.** Gerçek cihaz deneyi yapılmadı.
 
 ## Test matrisi
 

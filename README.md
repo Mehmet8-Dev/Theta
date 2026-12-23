@@ -6,7 +6,7 @@ Bir PC ile üç Android telefon ve bir tableti aynı yerel ağda kullanan, GGML 
 
 ## Başlangıç
 
-[PostgreSQL, etcd ve C2 çalıştırma kılavuzu](infrastructure/docker/README.md) yerel kurulum ve yeniden başlatma adımlarını içerir. Sonraki geliştirme işi [A3 cihaz keşfi ve eşleştirme](docs/P0.md).
+[PostgreSQL, etcd ve C2 çalıştırma kılavuzu](infrastructure/docker/README.md) yerel kurulum ve yeniden başlatma adımlarını içerir. [A3 cihaz keşfi ve eşleştirme](docs/protocol/enrollment.md) PC üzerinde ayrı bir yönetim komutuyla çalışır.
 
 | Soru | Belge |
 |---|---|
@@ -20,7 +20,7 @@ Bir PC ile üç Android telefon ve bir tableti aynı yerel ağda kullanan, GGML 
 
 ## Derleme ve test
 
-Depo kökünde Rust 1.88 veya uyumlu daha yeni bir sürüm ve bir sistem bağlayıcısı ile çalıştır.
+Depo kökünde Rust 1.88 veya uyumlu daha yeni bir sürüm ve bir sistem bağlayıcısı, pkg-config ve OpenSSL geliştirme dosyaları ile çalıştır.
 
 ```sh
 cargo fmt --all --check
