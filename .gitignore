@@ -26,3 +26,5 @@
 
 *.invite.json
 *.invite.svg
+
+control.sock

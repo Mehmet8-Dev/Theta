@@ -279,9 +279,48 @@ pub fn enroll(
         cert.verify(ca.public_key()?.as_ref())? && cert.public_key()?.public_eq(&private),
         "unexpected certificate"
     );
-    Credentials { private, cert }.save(out)
+    let mut bundle = private.private_key_to_pem_pkcs8()?;
+    bundle.extend(cert.to_pem()?);
+    bundle.extend(ca.to_pem()?);
+    secret_file(out, &bundle)
 }
 
+impl Credentials {
+    /// Generate a server leaf without exposing the signing key to the transport.
+    pub fn server_leaf(&self) -> Result<(Vec<u8>, Vec<u8>)> {
+        let private = key()?;
+        let cert = issue(
+            "c2.infer",
+            &private,
+            &self.private,
+            Some(&self.cert),
+            Usage::Server,
+        )?;
+        Ok((cert.to_pem()?, private.private_key_to_pem_pkcs8()?))
+    }
+    pub fn node_id(&self) -> Result<String> {
+        let entry = self
+            .cert
+            .subject_name()
+            .entries_by_nid(Nid::COMMONNAME)
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("missing node ID"))?;
+        Ok(std::str::from_utf8(entry.data().as_slice())?.to_owned())
+    }
+}
+pub fn peer_fingerprint(der: &[u8]) -> String {
+    hex::encode(openssl::sha::sha256(der))
+}
+
+/// Only the public root at the end of an enrollment bundle is trusted.
+pub fn enrolled_root(pem: &[u8]) -> Result<Vec<u8>> {
+    let certificates = X509::stack_from_pem(pem)?;
+    ensure!(
+        certificates.len() == 2,
+        "expected worker and CA certificates; append public CA for legacy bundles"
+    );
+    Ok(certificates[1].to_pem()?)
+}
 #[cfg(test)]
 mod tests {
     use super::*;

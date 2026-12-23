@@ -5,6 +5,45 @@ use std::{env, fs, path::Path, time::Duration};
 fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("nodes" | "plan" | "cancel" | "watch") => {
+            use std::{
+                io::{Read, Write},
+                net::Shutdown,
+                os::unix::net::UnixStream,
+                path::PathBuf,
+            };
+            let path = PathBuf::from(env::var_os("C2_DATA_DIR").unwrap_or_else(|| "var".into()))
+                .join("control.sock");
+            let watch = args[0] == "watch";
+            let command = if watch {
+                "nodes".to_string()
+            } else {
+                args.join(" ")
+            };
+            let mut last = String::new();
+            loop {
+                let mut stream = UnixStream::connect(&path)?;
+                stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+                stream.write_all(command.as_bytes())?;
+                stream.shutdown(Shutdown::Write)?;
+                let mut result = String::new();
+                stream.read_to_string(&mut result)?;
+                if result.is_empty() {
+                    bail!("C2 returned no data")
+                }
+                if result != last {
+                    println!("{result}");
+                    last = result;
+                }
+                if last.starts_with("{\"error\":") {
+                    bail!("request rejected")
+                }
+                if !watch {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
         Some("discover") => {
             for (cluster, addr) in infer_discovery::browse(Duration::from_secs(3))? {
                 println!("{cluster} {addr}");
@@ -31,7 +70,7 @@ fn main() -> Result<()> {
             )
         }
         _ => bail!(
-            "infer-cli discover | pair INVITE OUT [IP:port] | renew INVITE OUT PREVIOUS [IP:port]"
+            "infer-cli nodes | watch | plan BYTES | cancel ID | discover | pair INVITE OUT [IP:port] | renew INVITE OUT PREVIOUS [IP:port]"
         ),
     }
 }

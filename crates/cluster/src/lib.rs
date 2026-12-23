@@ -35,6 +35,9 @@ pub struct Member {
     revoked: bool,
 }
 impl Member {
+    pub fn accepts(&self, seq: u64, now: Instant) -> bool {
+        seq > self.seq && !matches!(self.state(now), State::Offline | State::Revoked)
+    }
     pub fn state(&self, now: Instant) -> State {
         let elapsed = now.saturating_duration_since(self.last);
         if self.revoked {
@@ -106,10 +109,7 @@ impl Registry {
         now: Instant,
     ) -> Result<(), Error> {
         let member = self.nodes.get_mut(&node).ok_or(Error::Stale)?;
-        if member.session != session
-            || seq <= member.seq
-            || matches!(member.state(now), State::Offline | State::Revoked)
-        {
+        if member.session != session || !member.accepts(seq, now) {
             return Err(Error::Stale);
         }
         if sensors.battery_percent.is_some_and(|p| p > 100) {

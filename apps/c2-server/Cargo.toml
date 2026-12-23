@@ -24,5 +24,6 @@ infer-protocol.workspace = true
 infer-cluster.workspace = true
 infer-scheduler.workspace = true
 tonic.workspace = true
-tokio-stream.workspace = true
+tokio-stream = { workspace = true, features = ["net"] }
 hex = "0.4"
+sha2 = "0.10"

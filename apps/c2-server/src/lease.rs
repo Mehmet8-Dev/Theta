@@ -4,11 +4,13 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::time::Duration;
 
+#[derive(Clone)]
 pub struct Gateway {
     http: reqwest::Client,
     base: String,
     key: String,
 }
+#[derive(Clone)]
 pub struct Lease(String);
 impl Gateway {
     pub fn local(port: u16) -> Result<Self> {
@@ -79,5 +81,24 @@ impl Gateway {
     }
     pub async fn release(&self, lease: &Lease) {
         let _ = self.post("lease/revoke", json!({"ID":lease.0})).await;
+    }
+}
+
+impl Gateway {
+    /// Replace one node key, fenced by the current leader lease. Previous leases
+    /// can expire independently and cannot renew the replacement session.
+    pub async fn join(&self, leader: &Lease, node: &str, session: &str) -> Result<(Self, Lease)> {
+        let mut worker = self.clone();
+        worker.key = STANDARD.encode(format!("/infer/v1/nodes/{node}"));
+        let grant = self.post("lease/grant", json!({"TTL":10})).await?;
+        let id = grant["ID"].as_str().ok_or("missing worker lease")?;
+        let result=self.post("kv/txn",json!({
+            "compare":[{"key":self.key,"target":"VALUE","result":"EQUAL","value":STANDARD.encode(&leader.0)}],
+            "success":[{"request_put":{"key":worker.key,"value":STANDARD.encode(session),"lease":id}}]
+        })).await?;
+        if result["succeeded"] != true {
+            return Err("leader no longer owns session".into());
+        }
+        Ok((worker, Lease(id.to_owned())))
     }
 }

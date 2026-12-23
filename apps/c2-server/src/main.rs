@@ -1,6 +1,8 @@
-//! Local C2 bootstrap. No worker commands are accepted until A3/A4.
+//! Local C2 bootstrap and leader-scoped worker control plane.
 mod lease;
+mod membership;
 mod pairing;
+mod plan;
 use axum::{Router, extract::State, http::StatusCode, routing::get};
 use infer_storage::postgres::Store;
 use lease::{Gateway, Lease};
@@ -35,6 +37,18 @@ async fn lead(db: &Store, gw: &Gateway, lease: &Lease, tx: &watch::Sender<Ready>
         Result::Ok(epoch)
     })
     .await??;
+    tokio::select! {
+        result=membership::run(db,gw,lease,epoch,tx.subscribe())=>result,
+        result=maintain(db,gw,lease,tx,epoch)=>result,
+    }
+}
+async fn maintain(
+    db: &Store,
+    gw: &Gateway,
+    lease: &Lease,
+    tx: &watch::Sender<Ready>,
+    epoch: i64,
+) -> Result<()> {
     loop {
         let start = Instant::now();
         timeout(CHECK_WINDOW, async {
@@ -62,7 +76,9 @@ async fn supervise(db_url: String, gw: Gateway, tx: watch::Sender<Ready>) {
         };
         match gw.acquire().await {
             Ok(lease) => {
-                let _ = lead(&db, &gw, &lease, &tx).await;
+                if let Err(error) = lead(&db, &gw, &lease, &tx).await {
+                    eprintln!("C2 leadership ended: {error}");
+                }
                 tx.send_replace(None);
                 eprintln!("C2 lost readiness, rechecking ownership");
                 gw.release(&lease).await;
