@@ -42,6 +42,38 @@ with ExitStack() as stack:
                for i, (_, pem) in enumerate(identities)]
     ready(len(workers))
     node = identities[0][0]
+    if "--sum" in sys.argv:
+        for offsets in ([0, 4, 8], [0, 3, 6, 8], [0, 2, 4, 6, 7, 8]):
+            peers = [p for p, _ in identities[1:len(offsets)-1]]
+            for kind in ("reduce", "allreduce"):
+                broadcast = kind == "allreduce"
+                plan = cli(kind, node, hub, *peers)["plan"]
+                assert plan["participants"] == [node, *peers]
+                wait_until(lambda s: s["plan"]["state"] == "Prepared")
+                cli("start", plan["id"])
+                result = wait_until(lambda s: s["plan"]["state"] in ("Completed", "Failed"))["plan"]
+                assert result["state"] == "Completed" and result["id"] == plan["id"], result
+                g = result["graph"]
+                assert g["shape"] == [4, 8, 7] and g["seed"] == 42
+                assert g["kind"] == kind and g["inner_offsets"] == offsets
+                assert g["plan_hash"] == plan["graph"]["plan_hash"]
+                assert g["wire_bytes"] == len(peers) * (352 if broadcast else 240)
+                assert len(g["ranks"]) == len(offsets) - 1
+                for i, r in enumerate(g["ranks"]):
+                    assert r["inner"] == offsets[i:i+2]
+                    assert r["steps"] == ([1, 2, 3, 4] if broadcast else [1, 2, 3])
+                    assert r["remaining_bytes"] == 0 and 0 < r["peak_bytes"] <= 65536
+                    if broadcast or i == 0:
+                        assert 0 <= r["max_abs_error"] <= 9e-5
+                        assert r["output_sha256"] == g["ranks"][0]["output_sha256"]
+                    else:
+                        assert r["max_abs_error"] is None
+                if not broadcast:
+                    digest = g["ranks"][0]["output_sha256"]
+                else:
+                    assert digest == g["ranks"][0]["output_sha256"]
+                print(json.dumps(result), flush=True)
+        sys.exit(0)
     if matmul:
         peer = identities[1][0]
         plan = cli("matmul", node, hub, peer)["plan"]

@@ -25,6 +25,7 @@ jobs:
           if grep -E 'sqlx-postgres|etcd-client' /tmp/mobile-tree; then exit 1; fi
       - run: tests/integration/c2-restart.sh
       - run: tests/integration/c2-restart.sh --matmul
+      - run: tests/integration/c2-restart.sh --sum
       - uses: actions/setup-node@v4
         with:
           node-version: 22

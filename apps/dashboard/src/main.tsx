@@ -35,13 +35,14 @@ type Snapshot = {
     rounds: number;
     elapsed_us: number[];
     graph?: {
-      kind: "matmul";
+      kind: "matmul" | "reduce" | "allreduce";
       wire_bytes: number;
       ranks: ({
         max_abs_error: number | null;
         peak_bytes: number;
         remaining_bytes: number;
         columns: [number, number];
+        inner: [number, number];
       } | null)[];
     } | null;
   };
@@ -53,6 +54,12 @@ type Snapshot = {
     pending?: boolean;
   };
 };
+const graphName = (kind: string) =>
+  kind === "matmul"
+    ? "F32 MatMul"
+    : kind === "reduce"
+      ? "F32 Reduce"
+      : "F32 All-Reduce";
 const mib = (n: number) =>
   Number.isFinite(n) ? Math.floor(n / 1048576) + " MiB" : "—";
 const size = (n: number) =>
@@ -81,7 +88,9 @@ function App() {
   const [show, setShow] = useState(false),
     [selected, select] = useState(""),
     [hub, setHub] = useState("");
-  const [matrix, setMatrix] = useState(false);
+  const [mode, setMode] = useState("network");
+  const [peers, setPeers] = useState<string[]>([]);
+  const sum = mode === "reduce" || mode === "allreduce";
   const [address, setAddress] = useState("127.0.0.1:19444"),
     [pairAddr, setPairAddr] = useState("127.0.0.1:18443");
   useEffect(() => {
@@ -161,6 +170,12 @@ function App() {
     );
   const nodes = snapshot?.nodes ?? [],
     ready = nodes.filter((n) => n.state === "Ready"),
+    eligible = ready.filter(
+      (n) =>
+        mode === "network" ||
+        n.backends.includes(sum ? "theta.sum.v1" : "theta.matmul.v1"),
+    ),
+    chosen = eligible.filter((n) => peers.includes(n.id) && n.id !== hub),
     p = snapshot?.plan,
     q = snapshot?.pairing;
   const age = Math.max(0, Math.floor((now - last) / 1000)),
@@ -309,7 +324,7 @@ function App() {
             <aside>
               <b>{p.state}</b> ·{" "}
               {p.graph
-                ? "F32 MatMul"
+                ? graphName(p.graph.kind)
                 : size(p.bytes) + " · " + p.rounds + " tur"}{" "}
               · {p.participants.length} cihaz
               <p>
@@ -327,8 +342,14 @@ function App() {
                       (rank, i) =>
                         rank && (
                           <div key={i}>
-                            Rank {i} · Sütun [{rank.columns.join(", ")}) · Tepe{" "}
-                            {rank.peak_bytes} B · Kalan {rank.remaining_bytes} B
+                            Rank {i} ·{" "}
+                            {p.graph?.kind === "matmul" ? "Sütun" : "K"} [
+                            {(p.graph?.kind === "matmul"
+                              ? rank.columns
+                              : rank.inner
+                            ).join(", ")}
+                            ) · Tepe {rank.peak_bytes} B · Kalan{" "}
+                            {rank.remaining_bytes} B
                           </div>
                         ),
                     )}
@@ -360,7 +381,15 @@ function App() {
               onSubmit={(e) => {
                 e.preventDefault();
                 const data = new FormData(e.currentTarget);
-                if (matrix) {
+                if (sum) {
+                  send(mode, {
+                    id: hub,
+                    address,
+                    peers: chosen.map((n) => n.id),
+                  });
+                  return;
+                }
+                if (mode === "matmul") {
                   send("matmul", { id: hub, address, peer: data.get("peer") });
                   return;
                 }
@@ -375,14 +404,17 @@ function App() {
               <label>
                 İşlem
                 <select
-                  value={matrix ? "matmul" : "network"}
+                  value={mode}
                   onChange={(e) => {
-                    setMatrix(e.target.value === "matmul");
+                    setMode(e.target.value);
+                    setPeers([]);
                     setHub("");
                   }}
                 >
                   <option value="network">Ağ testi</option>
                   <option value="matmul">Dağıtık matris çarpımı</option>
+                  <option value="reduce">Reduce · Merkezde topla</option>
+                  <option value="allreduce">All-Reduce · Topla ve dağıt</option>
                 </select>
               </label>
               <label>
@@ -390,18 +422,17 @@ function App() {
                 <select
                   value={hub}
                   required
-                  onChange={(e) => setHub(e.target.value)}
+                  onChange={(e) => {
+                    setHub(e.target.value);
+                    setPeers([]);
+                  }}
                 >
                   <option value="">Merkez seçin</option>
-                  {ready
-                    .filter(
-                      (n) => !matrix || n.backends.includes("theta.matmul.v1"),
-                    )
-                    .map((n) => (
-                      <option key={n.id} value={n.id}>
-                        {n.id}
-                      </option>
-                    ))}
+                  {eligible.map((n) => (
+                    <option key={n.id} value={n.id}>
+                      {n.id}
+                    </option>
+                  ))}
                 </select>
               </label>
               <label>
@@ -412,7 +443,37 @@ function App() {
                   onChange={(e) => setAddress(e.target.value)}
                 />
               </label>
-              {matrix ? (
+              {sum ? (
+                <>
+                  <p>F32 · X[4,8] × W[8,7] · K ekseninde SUM · Tohum 42</p>
+                  {hub && (
+                    <fieldset>
+                      <legend>Diğer worker’lar ({chosen.length}/4)</legend>
+                      {eligible
+                        .filter((n) => n.id !== hub)
+                        .map((n) => (
+                          <label key={n.id}>
+                            <input
+                              type="checkbox"
+                              checked={peers.includes(n.id)}
+                              disabled={
+                                chosen.length >= 4 && !peers.includes(n.id)
+                              }
+                              onChange={(e) =>
+                                setPeers(
+                                  e.target.checked
+                                    ? [...peers, n.id]
+                                    : peers.filter((id) => id !== n.id),
+                                )
+                              }
+                            />
+                            <code>{n.id}</code>
+                          </label>
+                        ))}
+                    </fieldset>
+                  )}
+                </>
+              ) : mode === "matmul" ? (
                 <>
                   <label>
                     İkinci worker
@@ -455,7 +516,11 @@ function App() {
                   </label>
                 </div>
               )}
-              <button disabled={locked || ready.length < 2}>
+              <button
+                disabled={
+                  locked || eligible.length < 2 || (sum && !chosen.length)
+                }
+              >
                 Plan hazırla
               </button>
             </form>
@@ -486,8 +551,8 @@ function App() {
                     </td>
                     <td>{status}</td>
                     <td>{time}</td>
-                    <td>{kind === "matmul" ? "F32 MatMul" : size(bytes)}</td>
-                    <td>{kind === "matmul" ? "—" : count}</td>
+                    <td>{kind ? graphName(kind) : size(bytes)}</td>
+                    <td>{kind ? "—" : count}</td>
                     <td>{count ? avg + " µs" : "—"}</td>
                   </tr>
                 ),

@@ -97,6 +97,17 @@ try {
   await expect(page.locator("tbody tr")).toHaveCount(2);
   await expect(page.locator("tbody")).toContainText("F32 MatMul");
   console.log("B3: browser matmul verified");
+  await label("İşlem").selectOption("allreduce");
+  await label("PC worker").selectOption(node);
+  const peers = page.getByRole("checkbox");
+  await expect(peers).toHaveCount(4);
+  for (const peer of await peers.all()) await peer.check();
+  await button("Plan hazırla").click();
+  await check("Prepared");
+  await button("Başlat").click();
+  await check("Rank 4 · K [7, 8)");
+  await expect(page.locator("tbody")).toContainText("F32 All-Reduce");
+  console.log("B4: browser all-reduce verified");
   cut = true;
   for (const stream of streams) stream.destroy();
   await check("Bağlantı bekleniyor");
