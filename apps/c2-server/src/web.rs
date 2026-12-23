@@ -201,7 +201,12 @@ async fn action(State(p): State<Panel>, h: HeaderMap, Json(v): Json<Value>) -> R
                             })
                             .collect::<Option<Vec<_>>>()
                             .ok_or(BAD)?;
-                        format!("{op} {id} {addr} {}", ids.join(" "))
+                        let prefix = match v.get("weighted") {
+                            None | Some(Value::Bool(false)) => "",
+                            Some(Value::Bool(true)) => "weighted-",
+                            _ => return Err(BAD),
+                        };
+                        format!("{prefix}{op} {id} {addr} {}", ids.join(" "))
                     } else if op == "matmul" {
                         let peer = v["peer"]
                             .as_str()

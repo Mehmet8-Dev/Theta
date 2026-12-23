@@ -6,7 +6,8 @@ fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some(
-            "nodes" | "reduce" | "allreduce" | "matmul" | "plan" | "start" | "cancel" | "watch",
+            "nodes" | "weighted-reduce" | "weighted-allreduce" | "reduce" | "allreduce" | "matmul"
+            | "plan" | "start" | "cancel" | "watch",
         ) => {
             use std::{
                 io::{Read, Write},
@@ -72,7 +73,7 @@ fn main() -> Result<()> {
             )
         }
         _ => bail!(
-            "infer-cli nodes | watch | (reduce|allreduce) HUB_ID IP:port PEER_ID... | matmul HUB_ID IP:port PEER_ID | plan BYTES [HUB_NODE IP:PORT ROUNDS] | start ID | cancel ID | discover | pair INVITE OUT [IP:port] | renew INVITE OUT PREVIOUS [IP:port]"
+            "infer-cli nodes | watch | [weighted-](reduce|allreduce) HUB_ID IP:port PEER_ID... | matmul HUB_ID IP:port PEER_ID | plan BYTES [HUB_NODE IP:PORT ROUNDS] | start ID | cancel ID | discover | pair INVITE OUT [IP:port] | renew INVITE OUT PREVIOUS [IP:port]"
         ),
     }
 }

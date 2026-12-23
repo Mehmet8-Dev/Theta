@@ -3,6 +3,7 @@ mod lease;
 mod membership;
 mod pairing;
 mod plan;
+mod profiles;
 mod web;
 use axum::{Router, extract::State, http::StatusCode, routing::get};
 use infer_storage::postgres::Store;

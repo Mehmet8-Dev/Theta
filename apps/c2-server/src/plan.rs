@@ -32,6 +32,7 @@ pub struct Plan {
     rounds: u32,
     elapsed: Vec<u64>,
     graph: Option<ExecutionGraph>,
+    partition: Option<Value>,
     results: Vec<Option<GraphResult>>,
 }
 impl Plan {
@@ -47,8 +48,23 @@ impl Plan {
         address: &str,
         peers: &[&str],
         mode: Mode,
+        profiles: Option<&crate::profiles::Profiles>,
     ) -> Result<Self> {
-        Self::build(reg, INPUT_BYTES, &[hub, address, "1"], Some((mode, peers)))
+        let mut plan = Self::build(reg, INPUT_BYTES, &[hub, address, "1"], Some((mode, peers)))?;
+        if let Some(profiles) = profiles {
+            let ids = plan
+                .ranks
+                .iter()
+                .map(|(node, _)| hex::encode(node.as_bytes()))
+                .collect::<Vec<_>>();
+            let (offsets, comparison) = profiles.assign(mode, &ids)?;
+            let g = plan.graph.as_mut().expect("collective graph");
+            g.inner_offsets = offsets;
+            graph::order(g)?;
+            plan.partition = Some(comparison);
+        }
+        plan.hash = graph::digest(&plan.prepare(reg.epoch.get(), 0));
+        Ok(plan)
     }
     fn build(
         reg: &Registry,
@@ -130,6 +146,7 @@ impl Plan {
         }
         let mut plan = Self {
             graph: None,
+            partition: None,
             results: vec![None; ranks.len()],
             id,
             ranks,
@@ -157,7 +174,6 @@ impl Plan {
                     .collect(),
             )?;
             plan.graph = Some(graph);
-            plan.hash = graph::digest(&plan.prepare(reg.epoch.get(), 0));
         }
         Ok(plan)
     }
@@ -200,7 +216,7 @@ impl Plan {
             .collect();
         let mode = Mode::of(g);
         Some(
-            json!({"kind":mode.name(),"inner_offsets":g.inner_offsets,"plan_hash":hex::encode(&self.hash),
+            json!({"kind":mode.name(),"partition":self.partition,"inner_offsets":g.inner_offsets,"plan_hash":hex::encode(&self.hash),
             "seed":g.seed,"shape":[g.rows,g.inner,g.columns],
             "column_offsets":g.column_offsets,"ranks":reports,"wire_bytes":mode.wire_bytes(0,self.ranks.len())}),
         )

@@ -2,6 +2,7 @@ use super::{
     CHECK_WINDOW, Ready,
     lease::{Gateway, Lease},
     plan::Plan,
+    profiles::Profiles,
 };
 use infer_cluster::{INTERVAL_MS, LEASE_MS, Registry, Sensors};
 use infer_core::{Epoch, NodeId, Registration, SessionId};
@@ -41,7 +42,12 @@ impl Group {
             plan.reconcile(&self.registry, Instant::now())
         }
     }
-    async fn admin(&mut self, input: &str, db: &Store) -> anyhow::Result<Value> {
+    async fn admin(
+        &mut self,
+        input: &str,
+        db: &Store,
+        profiles: Option<&Profiles>,
+    ) -> anyhow::Result<Value> {
         self.reconcile();
         let mut bytes = self
             .plan
@@ -71,7 +77,7 @@ impl Group {
                             "allreduce" => Mode::AllReduce,
                             _ => Mode::Gather,
                         };
-                        Plan::collective(&self.registry, hub, addr, peers, mode)?
+                        Plan::collective(&self.registry, hub, addr, peers, mode, profiles)?
                     }
                     ["plan", size, args @ ..] => Plan::new(&self.registry, size.parse()?, args)?,
                     _ => unreachable!(),
@@ -353,7 +359,11 @@ impl Service {
             self.persist().await?;
         }
     }
-    async fn admin(&self, listener: tokio::net::UnixListener) -> super::Result<()> {
+    async fn admin(
+        &self,
+        listener: tokio::net::UnixListener,
+        profile_path: PathBuf,
+    ) -> super::Result<()> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         loop {
             let (mut stream, _) = listener.accept().await?;
@@ -366,11 +376,27 @@ impl Service {
                     if self.persist().await.is_err() {
                         return Err(std::io::Error::other("result unavailable"));
                     }
+                    let (cmd, profiles) = if input.starts_with("weighted-reduce ")
+                        || input.starts_with("weighted-allreduce ")
+                    {
+                        match Profiles::load(&profile_path).await {
+                            Ok(p) => (&input["weighted-".len()..], Some(p)),
+                            Err(e) => {
+                                return stream
+                                    .write_all(
+                                        json!({"error":format!("{e:#}")}).to_string().as_bytes(),
+                                    )
+                                    .await;
+                            }
+                        }
+                    } else {
+                        (input.as_str(), None)
+                    };
                     let data = self
                         .group
                         .lock()
                         .await
-                        .admin(&input, &self.db)
+                        .admin(cmd, &self.db, profiles.as_ref())
                         .await
                         .unwrap_or_else(|e| json!({"error":e.to_string()}));
                     if self.persist().await.is_err() {
@@ -439,7 +465,7 @@ pub async fn run(
         .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener));
     tokio::select! {
         r=grpc=>Ok(r?),
-        r=service.admin(admin)=>r,
+        r=service.admin(admin,dir.join("partition.json"))=>r,
         r=service.recheck()=>r,
     }
 }
