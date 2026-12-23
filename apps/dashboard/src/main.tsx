@@ -37,6 +37,13 @@ type Snapshot = {
     graph?: {
       kind: "matmul" | "reduce" | "allreduce";
       wire_bytes: number;
+      inner_offsets: number[];
+      partition?: {
+        source: "synthetic" | "measured";
+        weighted_ns: number;
+        equal_ns: number | null;
+        block: number;
+      } | null;
       ranks: ({
         max_abs_error: number | null;
         peak_bytes: number;
@@ -136,6 +143,10 @@ function App() {
       if (e instanceof Error && e.message === "401") {
         setAuth("");
         setError("Oturum açmak için anahtarı kontrol edin.");
+      } else if ("weighted" in params && params.weighted) {
+        setError(
+          "Ağırlıklı plan oluşturulamadı. C2 partition.json dosyasını, cihaz kimliklerini, blok hizasını ve bellek sınırlarını kontrol edin.",
+        );
       } else
         setError(
           "İşlem gerçekleşmedi. Adresi, kaynak sınırlarını ve küme durumunu kontrol edin.",
@@ -330,6 +341,26 @@ function App() {
               <p>
                 <code>{p.id}</code>
               </p>
+              {p.graph?.partition && (
+                <div>
+                  <b>
+                    {p.graph.partition.source === "synthetic"
+                      ? "Sentetik profil"
+                      : "Ölçüm profili"}
+                  </b>
+                  <p>
+                    K sınırları · {p.graph.inner_offsets.join(" / ")} · Blok{" "}
+                    {p.graph.partition.block}
+                  </p>
+                  <p>
+                    Tahmini en uzun süre · Ağırlıklı{" "}
+                    {p.graph.partition.weighted_ns} ns · Eşit{" "}
+                    {p.graph.partition.equal_ns === null
+                      ? "belleğe sığmıyor"
+                      : p.graph.partition.equal_ns + " ns"}
+                  </p>
+                </div>
+              )}
               {p.state === "Completed" &&
                 (p.graph ? (
                   <>
@@ -386,6 +417,7 @@ function App() {
                     id: hub,
                     address,
                     peers: chosen.map((n) => n.id),
+                    weighted: data.get("partition") === "weighted",
                   });
                   return;
                 }
@@ -446,6 +478,15 @@ function App() {
               {sum ? (
                 <>
                   <p>F32 · X[4,8] × W[8,7] · K ekseninde SUM · Tohum 42</p>
+                  <label>
+                    K dağılımı
+                    <select name="partition">
+                      <option value="equal">Eşit</option>
+                      <option value="weighted">
+                        Ağırlıklı · C2 partition.json
+                      </option>
+                    </select>
+                  </label>
                   {hub && (
                     <fieldset>
                       <legend>Diğer worker’lar ({chosen.length}/4)</legend>

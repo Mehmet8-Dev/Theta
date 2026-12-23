@@ -37,13 +37,16 @@ await_probe() {
     echo "timeout on port $1/$2, expected $3" >&2
     return 1
 }
-if [[ ${1:-} == --sum ]]; then
+if [[ ${1:-} == --sum || ${1:-} == --weighted ]]; then
     export C2_PORT=$first C2_DATA_DIR=$tmp
-    timeout 180 python3 -B tests/integration/web.py --sum
+    timeout 180 python3 -B tests/integration/web.py "$1"
     test "$(sql "SELECT count(*) FROM runs WHERE status='Completed' AND graph_summary->>'kind' IN ('reduce','allreduce') AND graph_summary->>'plan_hash'=encode(plan_hash,'hex')")" = 6
     test "$(sql "SELECT count(*) FROM run_members")" = 20
     test "$(sql "SELECT count(*) FROM benchmark_samples")" = 0
-    echo 'B4: six graph summaries and twenty members persisted without U8 benchmark samples'
+    if [[ $1 == --weighted ]]; then
+        test "$(sql "SELECT count(*) FROM runs WHERE graph_summary->'partition'->>'source'='synthetic' AND (graph_summary->'partition'->>'weighted_ns')::bigint < (graph_summary->'partition'->>'equal_ns')::bigint")" = 6
+    fi
+    echo "$1 passed with six graph summaries and twenty members"
     exit
 fi
 if [[ ${1:-} == --matmul ]]; then

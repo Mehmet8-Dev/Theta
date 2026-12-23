@@ -42,12 +42,43 @@ with ExitStack() as stack:
                for i, (_, pem) in enumerate(identities)]
     ready(len(workers))
     node = identities[0][0]
-    if "--sum" in sys.argv:
-        for offsets in ([0, 4, 8], [0, 3, 6, 8], [0, 2, 4, 6, 7, 8]):
+    weighted = "--weighted" in sys.argv
+    profile_path = root / "partition.json"
+    profiles = {"source": "synthetic", "hub": node, "block": 1, "nodes": {
+        key: {"compute_ns_per_k": cost, "reduce_network_ns": 5 if i else 0,
+              "allreduce_network_ns": 10 if i else 0, "slice_bytes": 576}
+        for i, ((key, _), cost) in enumerate(zip(identities, [10, 30, 60, 60, 60]))
+    }}
+    if weighted:
+        def reject(reason):
+            client = server.parent / "infer-cli"
+            result = sp.run([client, "weighted-reduce", node, hub, identities[1][0]],
+                            timeout=5, capture_output=True, text=True)
+            assert result.returncode and reason in json.loads(result.stdout)["error"], result
+            assert cli("nodes")["plan"] is None
+
+        reject("requires partition.json")
+        profile_path.write_text(json.dumps(dict(profiles, block=3)))
+        reject("alignment")
+        profile_path.write_text(json.dumps(dict(profiles, nodes={})))
+        reject("missing profile")
+        profiles["nodes"][node]["slice_bytes"] = 71
+        profile_path.write_text(json.dumps(profiles))
+        reject("cannot fit")
+        profiles["nodes"][node]["slice_bytes"] = 576
+    if weighted or "--sum" in sys.argv:
+        splits = ([0, 6, 8], [0, 5, 7, 8], [0, 3, 5, 6, 7, 8]) if weighted else (
+            [0, 4, 8], [0, 3, 6, 8], [0, 2, 4, 6, 7, 8])
+        for offsets in splits:
             peers = [p for p, _ in identities[1:len(offsets)-1]]
             for kind in ("reduce", "allreduce"):
                 broadcast = kind == "allreduce"
-                plan = cli(kind, node, hub, *peers)["plan"]
+                if weighted:
+                    profiles["block"] = 2 if len(peers) == 1 else 1
+                    profile_path.write_text(json.dumps(profiles))
+                plan = cli(("weighted-" if weighted else "") + kind, node, hub, *peers)["plan"]
+                if weighted:
+                    profile_path.unlink()  # Prepared plans never re-read changed inputs.
                 assert plan["participants"] == [node, *peers]
                 wait_until(lambda s: s["plan"]["state"] == "Prepared")
                 cli("start", plan["id"])
@@ -57,6 +88,15 @@ with ExitStack() as stack:
                 assert g["shape"] == [4, 8, 7] and g["seed"] == 42
                 assert g["kind"] == kind and g["inner_offsets"] == offsets
                 assert g["plan_hash"] == plan["graph"]["plan_hash"]
+                if weighted:
+                    comparison = g["partition"]
+                    assert comparison == plan["graph"]["partition"]
+                    assert comparison["source"] == "synthetic"
+                    assert comparison["equal_ns"] == (130 if broadcast else 125)
+                    assert comparison["weighted_ns"] == (70 if broadcast else 65)
+                    assert comparison["block"] == profiles["block"]
+                else:
+                    assert g["partition"] is None
                 assert g["wire_bytes"] == len(peers) * (352 if broadcast else 240)
                 assert len(g["ranks"]) == len(offsets) - 1
                 for i, r in enumerate(g["ranks"]):
@@ -97,6 +137,7 @@ with ExitStack() as stack:
         sp.run(["python3", "-B", "benchmarks/network/experiment.py", "N0", node, hub,
                 "--peers", "1"], check=True)
         sys.exit(0)
+    profile_path.write_text(json.dumps(profiles))
     sp.run(["node", "apps/dashboard/check.mjs", node, hub, endpoint(),
             str((server.parent / "infer-cli").resolve())], check=True, timeout=75)
     run = cli("plan", "16777216", node, hub, "1000")["plan"]
