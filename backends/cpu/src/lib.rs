@@ -67,3 +67,24 @@ pub fn matmul_cancellable(
     }
     Ok(y)
 }
+
+/// One reusable GGML CPU workspace per inference session.
+pub struct Cpu(pub Pool);
+impl Default for Cpu {
+    fn default() -> Self {
+        Self(Pool::new(8 << 20))
+    }
+}
+impl infer_backend::Backend for Cpu {
+    fn name(&self) -> &str {
+        "cpu:ggml"
+    }
+    fn multiply(&mut self, p: infer_backend::Projection<'_>) -> anyhow::Result<Vec<f32>> {
+        let (m, n, k) = p.shape();
+        let (x, w) = p.inputs();
+        let wt = Tensor::from_slice(&self.0, Layout::contiguous(&[n, k])?, w)?;
+        let mut y = vec![0.; m * n];
+        infer_ggml::multiply_rows(&self.0, x, &wt, &mut y)?;
+        Ok(y)
+    }
+}

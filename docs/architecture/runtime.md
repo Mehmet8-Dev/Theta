@@ -10,7 +10,7 @@
 | Rust inference | model grafiği, prefill, decode, KV cache bütçesi, örnekleme ve iptal |
 | Rust scheduler ve collectives | rank ataması, bölüm sınırları, işlem sırası, bekleme süresi ve grup iptali |
 | backends/ggml | [GGML](https://github.com/ggml-org/ggml) C API bağları, sahiplik ve grafik yürütme |
-| backends/cpu, cuda, vulkan | aynı GGML revizyonunun cihaz yetenekleri ve buffer yönetimi |
+| backends/cpu, cuda, vulkan | [C1 projeksiyonları](../../benchmarks/inference/c1/backends.md) için GGML CPU, CUDA PTX ve Vulkan WGSL yürütme |
 | [llama.cpp](https://github.com/ggml-org/llama.cpp) | mimari ve tokenizer davranışı için kaynak okuma, bağımsız referans çıktısı |
 
 llama.cpp sunucusu veya RPC katmanı ürünün zorunlu bağımlılığı olmayacak. İlk entegrasyonda GGML commit'i, derleyici seçenekleri, desteklenen backend'ler ve llama.cpp referans commit'i kayda alınır. Kaynak taşınırsa lisans, telif bildirimi ve dosya kökeni incelenip korunur. GGML, kendi [MIT lisansını](https://github.com/ggml-org/ggml/blob/1b7fc2e968acd728a254926a97e673ce375e0942/LICENSE) koruyan bir Git alt modülüdür. [C1 referansında](../../benchmarks/inference/c1/README.md) llama.cpp b6000 ve Stories260K F32 sabitlendi.

@@ -8,3 +8,10 @@ license.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+infer-backend = { path = "../../crates/backend" }
+anyhow = "1"
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+cudarc = { version = "=0.16.4", default-features = false, features = ["std", "driver", "cuda-12000", "dynamic-loading"] }

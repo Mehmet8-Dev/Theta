@@ -10,5 +10,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+infer-backend = { path = "../../crates/backend" }
 infer-tensor = { path = "../../crates/tensor" }
 infer-ggml = { path = "../ggml" }
+anyhow = "1"

@@ -1,0 +1,47 @@
+.version 7.0
+.target sm_52
+.address_size 64
+// One thread computes a single row/weight dot product.
+.visible .entry project(.param .u64 X, .param .u64 W, .param .u64 Y,
+                        .param .u32 count, .param .u32 n, .param .u32 k)
+{
+    .reg .b32 %r<13>;
+    .reg .b64 %d<9>;
+    .reg .f32 %f<3>;
+    .reg .pred %p;
+    mov.u32 %r0, %ctaid.x;
+    mov.u32 %r1, %ntid.x;
+    mov.u32 %r2, %tid.x;
+    mad.lo.u32 %r3, %r0, %r1, %r2;
+    ld.param.u32 %r4, [count];
+    setp.ge.u32 %p, %r3, %r4;
+    @%p bra done;
+    ld.param.u32 %r5, [n];
+    ld.param.u32 %r6, [k];
+    div.u32 %r7, %r3, %r5;
+    rem.u32 %r8, %r3, %r5;
+    mul.lo.u32 %r9, %r7, %r6;
+    mul.lo.u32 %r10, %r8, %r6;
+    ld.param.u64 %d0, [X];
+    ld.param.u64 %d1, [W];
+    ld.param.u64 %d2, [Y];
+    mul.wide.u32 %d3, %r9, 4;
+    mul.wide.u32 %d4, %r10, 4;
+    mul.wide.u32 %d5, %r3, 4;
+    add.u64 %d6, %d0, %d3;
+    add.u64 %d7, %d1, %d4;
+    add.u64 %d8, %d2, %d5;
+    mov.f32 %f0, 0f00000000;
+dot:
+    ld.global.f32 %f1, [%d6];
+    ld.global.f32 %f2, [%d7];
+    fma.rn.f32 %f0, %f1, %f2, %f0;
+    add.u64 %d6, %d6, 4;
+    add.u64 %d7, %d7, 4;
+    sub.u32 %r6, %r6, 1;
+    setp.ne.u32 %p, %r6, 0;
+    @%p bra dot;
+    st.global.f32 [%d8], %f0;
+done:
+    ret;
+}

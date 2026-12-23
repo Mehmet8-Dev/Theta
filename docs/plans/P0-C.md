@@ -7,10 +7,21 @@
 ## Yerel doğruluk · C1–C2
 
 - [x] **C1 · GGUF model loading** — `crates/model-manager` içinde mimariyi, tensor sınırlarını, dtype ve tokenizer metadatasını denetle. Mimari, model lisansı, dosya özeti, GGML ve llama.cpp sürümlerini sabitle. Eksik veya bozuk dosya ile desteklenmeyen mimariyi reddet. Sabit token girdisinde ilk logits ve top-k sonuçlarını llama.cpp ile karşılaştır.
+
+## C2 öncesi · [Hesaplama backend’leri](../../benchmarks/inference/c1/backends.md)
+
+- [x] **C1.1 · Ortak arayüz** — F32 projeksiyonları için şekil, sonlu değer ve çıktı uzunluğu kontrollerini ortaklaştır. CPU referansını koru.
+- [x] **C1.2 · CUDA** — Linux x86-64 üzerinde NVIDIA sürücüsüyle C1 matris çarpımlarını çalıştır. Cihaz seçimini ve sonuçları doğrula.
+- [ ] **C1.3 · Vulkan** — Linux AMD ve NVIDIA doğrulandı. Android ARM64 derlemesini fiziksel cihazda aynı referans girdileriyle sına.
+- [x] **C1.4 · Keşif ve CPU’ya dönüş** — Otomatik seçimde GPU’yu küçük bir hesapla sına. Hata durumunda isteği baştan CPU’da yürüt. Açıkça seçilen cihazın hatasını kullanıcıya ilet.
+- [ ] **C1.5 · Doğruluk ve maliyet** — Linux CPU, CUDA ve Vulkan ölçümlerine fiziksel Android CPU/Vulkan karşılaştırmasını ekle. Kopyalar dahil gecikmeyi ölç. NPU [P1](P1.md) kapsamında kalır.
+
+## C2 · Token üretimi
+
 - [ ] **C2 · KV cache management** — `crates/inference` içinde prefill ve tek token decode uygula. Katman, KV head, konum ve dtype üzerinden belleği önceden hesapla. Önbellekli decode sonucunu aynı dizinin baştan hesaplanmasıyla karşılaştır. Bağlam sınırında ve iptalde rezervasyonları geri ver.
 - [ ] **C2 · Token sampling** — Greedy ve sabit tohumlu örnekleme ekle. Tokenizer dönüşümünü, özel token'ları, EOS ve üretim sınırını test et. Aynı koşullarda deterministik diziyi tekrar üret.
 
-C1, B1 ile başlayabilir. C2 için önce C1'in yerel referansları geçmeli. İş numarası C2 bu belgede ikinci geliştirme adımıdır. Sunucudan söz ederken “C2 sunucusu” kullanılır.
+C2 öncesinde C1.3 ve C1.5 fiziksel kabulünü tamamla. KV tasarımında cihaz, yerleşim ve kopya bütçesini açıkça belirt. Backend değişirse eski KV durumunu geçersiz kıl. Sunucudan söz ederken “C2 sunucusu” kullanılır.
 
 ## Dağıtık yürütme · C3–C5
 

@@ -1,6 +1,6 @@
 # Θ Theta · MVP geliştirme planı
 
-**P0 açık. Sıradaki geliştirme C2 — KV önbelleği ve token örnekleme.** B1–B7 aynı PC'de doğrulandı. Fiziksel Android kabulü ve modelden yanıt üretimi açık.
+**P0 açık. C2 öncesinde C1.3 ve C1.5 Android doğrulaması bekliyor.** B1–B7 aynı PC'de doğrulandı. Fiziksel Android kabulü ve modelden yanıt üretimi açık.
 
 Hedef, PC veya Android istemcisinden gelen bir metin isteğini PC ve en az bir Android worker üzerinde bölünmüş tek bir GGUF modeliyle işleyip yanıtı akış halinde iletmek. Küme üç telefon ve bir tableti tanıyabilmeli. Her koşuda kullanılacak cihazları bellek, model geometrisi ve ölçülen iletişim maliyeti belirler.
 
@@ -10,15 +10,15 @@ Hedef, PC veya Android istemcisinden gelen bir metin isteğini PC ve en az bir A
 |---|---:|---|---|
 | [P0-A · Temel altyapı](plans/P0-A.md) | 13 başlık | Linux servisleri ve web paneli doğrulandı. Android ARM64 paketi hazır. | A10–A12 fiziksel kabul, cihaz profilleri ve Wi-Fi raporu |
 | [P0-B · Dağıtık hesaplama motoru](plans/P0-B.md) | 12 başlık | [B6 kurtarma](../tests/fault-injection/README.md) ve [B7 Linux ölçümleri](../benchmarks/collectives/README.md) doğrulandı. | A11 ve B7 fiziksel kabulü |
-| [P0-C · AI inference](plans/P0-C.md) | 9 başlık | [C1](../benchmarks/inference/c1/README.md) üç girdide llama.cpp ile eşleşti. | C2 önbellekli decode ve örnekleme |
+| [P0-C · AI inference](plans/P0-C.md) | 14 başlık | [C1.1–C1.5](../benchmarks/inference/c1/backends.md) CPU, CUDA ve Vulkan için Linux üzerinde sınandı. | Android CPU/Vulkan karşılaştırması, ardından C2 |
 | [P1 · İleri seviye](plans/P1.md) | 10 başlık | P0 sonrasına ayrıldı. | B7 ve C7 ölçümlerine göre deney seçimi |
 
 İşaretli maddeler yalnızca yanlarında belirtilen ortam ve kapsamda doğrulandı. Açık maddeler kısmen uygulanmış olabilir. Başlık sayıları iş yükünü veya tamamlanma yüzdesini göstermez.
 
 ## Geliştirme sırası
 
-1. **Şimdi** — C2 için önbellekli decode ile baştan hesaplanan logits değerlerini karşılaştır.
-2. **Paralel çalışmalar** — Fiziksel cihazlar hazır olduğunda A10–A12'yi yürüt. C1–C2 yerel CPU üzerinde ilerleyebilir.
+1. **Şimdi** — Android ARM64 cihazda CPU ve Vulkan ile C1 girdilerini karşılaştır.
+2. **Paralel çalışmalar** — Fiziksel cihazlar hazır olduğunda A10–A12'yi yürüt. NPU deneyi P1 kapsamında kalır.
 3. **Dağıtık motor** — B5 yerleşimini A11 profilleriyle doğrula. B6 arıza testlerini koru ve B7 çoklu cihaz ölçümlerini tamamla.
 4. **Model ve istemci** — C3'te ağırlıkları yerleştir. C4–C5'te ortak token üretimini, C6'da PC ve Android istemcilerini, C7'de karşılaştırmayı doğrula.
 

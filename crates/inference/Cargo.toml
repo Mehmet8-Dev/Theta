@@ -10,7 +10,9 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+infer-backend = { path = "../../crates/backend" }
 anyhow = "1"
 infer-model-manager = { path = "../model-manager" }
-infer-ggml = { path = "../../backends/ggml" }
-infer-tensor = { path = "../tensor" }
+infer-cuda = { path = "../../backends/cuda" }
+infer-vulkan = { path = "../../backends/vulkan" }
+infer-cpu = { path = "../../backends/cpu" }

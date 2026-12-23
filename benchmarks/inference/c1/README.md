@@ -1,5 +1,7 @@
 # P0-C1 · Stories260K CPU doğruluk referansı
 
+[CPU, CUDA ve Vulkan karşılaştırması](backends.md)
+
 Depo kökünde GGML alt modülü hazırken Linux x86-64 üzerinde çalıştır. Rust 1.88, Git, curl, CMake, g++, Python 3 ve AVX2 destekli CPU kullanıldı. İlk çalıştırma ağ erişimi gerektirir. Model, llama.cpp ve derleme dosyaları ayrı geçici dizinde kalır.
 
 ```sh

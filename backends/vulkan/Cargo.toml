@@ -8,3 +8,10 @@ license.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+infer-backend = { path = "../../crates/backend" }
+anyhow = "1"
+bytemuck = "1"
+pollster = "0.4"
+wgpu = { version = "24", default-features = false, features = ["wgsl", "vulkan-portability"] }
