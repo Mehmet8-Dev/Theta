@@ -65,5 +65,10 @@ await_probe "$second" readyz epoch=4
 test "$(sql 'SELECT count(*) FROM nodes')" = 1
 test "$(sql 'SELECT count(*) FROM audit_events')" = 4
 kill "$other"; wait "$other" || true; other=''
-timeout 120 python3 -B tests/integration/pairing.py
+timeout 180 python3 -B tests/integration/pairing.py
+test "$(sql "SELECT count(*) FROM runs WHERE status='Completed' AND epoch>4")" = 3
+test "$(sql "SELECT count(*) FROM runs WHERE status='Cancelled'")" = 1
+test "$(sql 'SELECT count(*) FROM benchmark_samples WHERE verified')" = 7
+test "$(sql "SELECT count(*) FROM runs WHERE status='Failed'")" = 1
+echo 'K05 / K06: verified samples, duplicate control messages and active revocation passed'
 echo 'K02 / K08: persisted membership, exclusive leadership, interrupted run and lease recovery passed'

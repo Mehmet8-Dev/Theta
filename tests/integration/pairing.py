@@ -75,7 +75,10 @@ with tempfile.TemporaryDirectory() as root:
     peer = Path(root) / "peer.pem"
     with listen("pair") as (proc, invite):
         peer_id = approve(proc, invite, peer)
-    exercise(server, endpoint(), endpoint().split(":")[1], second, peer, peer_id)
+    extra = Path(root) / "extra.pem"
+    with listen("pair") as (proc, invite):
+        extra_id = approve(proc, invite, extra)
+    exercise(server, endpoint(), endpoint().split(":")[1], second, peer, peer_id, extra, extra_id)
     with listen("renew") as (proc, invite):
         reject(invite, first, bad)
         sp.run([server, "revoke", node], check=True)

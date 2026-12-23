@@ -3,6 +3,7 @@ import json
 import os
 import subprocess as sp
 import time
+import socket
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -26,7 +27,7 @@ def wait_until(predicate, timeout=22):
     raise AssertionError(current)
 
 
-def exercise(server, addr, port, first, second, second_id):
+def exercise(server, addr, port, first, second, second_id, extra, extra_id):
     def stop(proc):
         proc.terminate()
         proc.wait(timeout=5)
@@ -37,8 +38,8 @@ def exercise(server, addr, port, first, second, second_id):
         return proc
 
     def ready(status):
-        return (len(status["nodes"]) == 2
-                and all(n["state"] == "Ready" for n in status["nodes"]))
+        return (len([n for n in status["nodes"] if n["id"] != extra_id]) == 2
+                and all(n["state"] == "Ready" for n in status["nodes"] if n["id"] != extra_id))
 
     with ExitStack() as stack:
         launch(server, C2_GRPC_ADDR=addr, C2_PORT=port)
@@ -49,7 +50,10 @@ def exercise(server, addr, port, first, second, second_id):
             time.sleep(.25)
         assert sock.exists()
         worker = server.parent / "worker-daemon"
-        launch(worker, addr, first)
+        with socket.socket(type=socket.SOCK_DGRAM) as udp:
+            udp.bind(("127.0.0.1",0))
+            hub = f"127.0.0.1:{udp.getsockname()[1]}"
+        launch(worker, addr, first, WORKER_QUIC_ADDR=hub)
         peer = launch(worker, addr, second)
         initial = wait_until(ready)
         assert all(n["threads"] > 0 and "cpu" in n["backends"] for n in initial["nodes"])
@@ -58,6 +62,29 @@ def exercise(server, addr, port, first, second, second_id):
         wait_until(lambda s: s["plan"]["state"] == "Prepared")
         cli("cancel", plan["id"])
         wait_until(lambda s: s["plan"]["state"] == "Cancelled")
+        hub_id = next(n["id"] for n in initial["nodes"] if n["id"] != second_id)
+        sp.run(["python3","-B","benchmarks/network/run.py",hub_id,hub,
+                "--peers","1","--rounds","2"],check=True,timeout=65)
+        run = cli("plan","16777216",hub_id,hub,"1000")["plan"]
+        wait_until(lambda s: s["plan"]["state"] == "Prepared")
+        cli("start",run["id"])
+        cli("start",run["id"])
+        time.sleep(3)
+        cli("cancel",run["id"])
+        cli("cancel",run["id"])
+        wait_until(lambda s: s["plan"]["state"]=="Cancelled")
+        launch(worker, addr, extra)
+        wait_until(lambda s: sum(n["state"] == "Ready" for n in s["nodes"]) == 3)
+        sp.run(["python3","-B","benchmarks/network/run.py",hub_id,hub,
+                "--peers","2","--rounds","3","--bytes","8192"],check=True,timeout=50)
+        # Revocation during transfer must stop the entire immutable group.
+        run = cli("plan","16777216",hub_id,hub,"1000")["plan"]
+        wait_until(lambda s: s["plan"]["state"] == "Prepared")
+        cli("start",run["id"])
+        time.sleep(3)
+        sp.run([server, "revoke", extra_id], check=True)
+        wait_until(lambda s: s["plan"]["state"]=="Failed" and
+                   any(n["id"] == extra_id and n["state"] == "Revoked" for n in s["nodes"]))
         stop(peer)
         wait_until(lambda s: any(n["state"] == "Offline" for n in s["nodes"]))
         assert sp.run([server.parent / "infer-cli", "plan", "8192"]).returncode != 0
@@ -68,5 +95,5 @@ def exercise(server, addr, port, first, second, second_id):
         wait_until(lambda s: ready(s) and any(n["id"] == second_id and
                    n["excluded"] == "insufficient memory" for n in s["nodes"]))
         sp.run([server, "revoke", second_id], check=True)
-        wait_until(lambda s: any(n["state"] == "Revoked" for n in s["nodes"]))
+        wait_until(lambda s: any(n["id"] == second_id and n["state"] == "Revoked" for n in s["nodes"]))
     print("K04: mTLS registration, prepare/cancel, expiry, re-registration and revocation passed")

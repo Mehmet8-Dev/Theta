@@ -1,6 +1,6 @@
 # A4 · İki Linux worker ile küme denemesi
 
-A4'te hazırlık ve iptal akışları gerçek mTLS bağlantıları üzerinden çalışır. `Prepared` her katılımcının kimlik, sıra, bütçe ve oturumunu doğruladığını gösterir. Bu aşamada tensor tamponu ayrılmaz ve veri gönderilmez.
+A4'te hazırlık ve iptal akışları gerçek mTLS bağlantıları üzerinden çalışır. `Prepared` her katılımcının kimlik, sıra, bütçe ve oturumunu doğruladığını gösterir. Bu bölümdeki kısa plan komutu veri göndermez. [A5 ağ testi](../../benchmarks/network/README.md) için merkez kimliğini, UDP adresini ve tur sayısını ekle.
 
 ## Başlatma
 

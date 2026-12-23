@@ -2,7 +2,7 @@
 
 Bir PC ile üç Android telefon ve bir tableti aynı yerel ağda kullanan, GGML tabanlı özel inference runtime'ı için çalışma alanı. PC, C2 sunucusunu ve ayrı bir worker sürecini barındırır. C2 şu anda yerel CLI ile yönetilir. Web paneli A7 kapsamındadır. Android cihaz bir istemci, bir worker veya ikisi birden olabilir.
 
-**Mevcut durum** • Linux üzerinde C2, bağımsız worker süreçleriyle mTLS üzerinden gRPC bağlantısı kurar. Üyelik, kaynak raporu, sabit katılımcılı plan hazırlığı ve iptal çalışır. QUIC veri aktarımı, Android, React ve GGML henüz uygulanmadı.
+**Mevcut durum** • Linux üzerinde C2, bağımsız worker süreçleriyle mTLS üzerinden gRPC bağlantısı kurar. Üyelik, kaynak raporu, sabit katılımcılı plan hazırlığı ve iptal çalışır. A5 ile QUIC üzerinden doğrulanmış sentetik U8 aktarımı ve PostgreSQL sonuç kaydı eklendi. Android, React ve GGML henüz uygulanmadı.
 
 ## Başlangıç
 
@@ -10,6 +10,7 @@ Bir PC ile üç Android telefon ve bir tableti aynı yerel ağda kullanan, GGML 
 
 | Soru | Belge |
 |---|---|
+| QUIC aktarımını nasıl ölçerim? | [A5 ağ deneyi ve komutları](benchmarks/network/README.md) |
 | İki worker ile nasıl denerim? | [A4 kayıt, plan ve iptal](docs/protocol/membership.md) |
 | Hangi iş hangi sırada tamamlanacak? | [P0 bağımlılıkları ve teslimler](docs/P0.md) |
 | Durum nerede tutulur, hata olursa ne yapılır? | [Sistem mimarisi](docs/architecture/system.md) |
