@@ -174,20 +174,35 @@ async fn action(State(p): State<Panel>, h: HeaderMap, Json(v): Json<Value>) -> R
                 .send(text.into())
                 .map_err(|_| BAD)?;
         }
-        "revoke" | "plan" | "matmul" | "start" | "cancel" => {
+        "revoke" | "plan" | "matmul" | "reduce" | "allreduce" | "start" | "cancel" => {
             if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(BAD);
             }
             if op == "revoke" {
                 p.db.revoke(id).await.map_err(|_| BAD)?;
             } else {
-                let cmd = if matches!(op, "plan" | "matmul") {
+                let cmd = if matches!(op, "plan" | "matmul" | "reduce" | "allreduce") {
                     let addr = v["address"]
                         .as_str()
                         .ok_or(BAD)?
                         .parse::<std::net::SocketAddr>()
                         .map_err(|_| BAD)?;
-                    if op == "matmul" {
+                    if matches!(op, "reduce" | "allreduce") {
+                        let peers = v["peers"]
+                            .as_array()
+                            .filter(|p| (1..=4).contains(&p.len()))
+                            .ok_or(BAD)?;
+                        let ids = peers
+                            .iter()
+                            .map(|v| {
+                                v.as_str().filter(|p| {
+                                    p.len() == 32 && p.bytes().all(|b| b.is_ascii_hexdigit())
+                                })
+                            })
+                            .collect::<Option<Vec<_>>>()
+                            .ok_or(BAD)?;
+                        format!("{op} {id} {addr} {}", ids.join(" "))
+                    } else if op == "matmul" {
                         let peer = v["peer"]
                             .as_str()
                             .filter(|p| p.len() == 32 && p.bytes().all(|b| b.is_ascii_hexdigit()))

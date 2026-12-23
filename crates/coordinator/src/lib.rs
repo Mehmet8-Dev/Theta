@@ -31,8 +31,74 @@ pub fn demo(sessions: Vec<Vec<u8>>) -> ExecutionGraph {
         inner: K as u32,
         columns: N as u32,
         column_offsets: vec![0, 3, N as u32],
+        inner_offsets: vec![],
         sessions,
     }
+}
+
+pub const SUM_CAPABILITY: &str = "theta.sum.v1";
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Gather,
+    Reduce,
+    AllReduce,
+}
+
+impl Mode {
+    pub fn of(g: &ExecutionGraph) -> Self {
+        if g.inner_offsets.is_empty() {
+            Self::Gather
+        } else if g.steps.len() == 4 {
+            Self::AllReduce
+        } else {
+            Self::Reduce
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Gather => "matmul",
+            Self::Reduce => "reduce",
+            Self::AllReduce => "allreduce",
+        }
+    }
+    pub fn wire_bytes(self, rank: usize, count: usize) -> u64 {
+        let output = (M * N * 4) as u64;
+        let per_peer = match self {
+            Self::Gather => WIRE_BYTES,
+            Self::Reduce => INPUT_BYTES + output,
+            Self::AllReduce => INPUT_BYTES + 2 * output,
+        };
+        if rank == 0 {
+            per_peer * (count - 1) as u64
+        } else {
+            per_peer
+        }
+    }
+}
+
+pub fn collective(mode: Mode, sessions: Vec<Vec<u8>>) -> Result<ExecutionGraph> {
+    let n = sessions.len();
+    ensure!((2..=5).contains(&n), "expected 2 to 5 ranks");
+    let mut g = demo(sessions);
+    if mode != Mode::Gather {
+        g.column_offsets.clear();
+        g.inner_offsets = (0..=n)
+            .map(|i| (i * (K / n) + i.min(K % n)) as u32)
+            .collect();
+        g.steps[2].op = Operator::ReduceSum as i32;
+        if mode == Mode::AllReduce {
+            g.steps.push(Step {
+                id: 4,
+                op: Operator::Broadcast as i32,
+                inputs: vec![5],
+                output: 6,
+            });
+        }
+    } else {
+        ensure!(n == 2, "gather requires two ranks");
+    }
+    order(&g)?;
+    Ok(g)
 }
 
 /// The rank and remaining TTL differ per delivery. The ordered identities,
@@ -53,7 +119,9 @@ pub struct Program {
     steps: Vec<Step>,
     pub seed: u32,
     pub rank: usize,
-    pub columns: std::ops::Range<usize>,
+    pub mode: Mode,
+    pub count: usize,
+    pub slice: std::ops::Range<usize>,
 }
 
 impl Program {
@@ -61,32 +129,44 @@ impl Program {
     pub fn compile(req: &Prepare, session: &[u8]) -> Result<Self> {
         let g = req.graph.as_ref().context("missing graph")?;
         ensure!(
-            req.peers.len() == 2
-                && req.rank < 2
+            (2..=5).contains(&req.peers.len())
+                && (req.rank as usize) < req.peers.len()
                 && req.rounds == 1
                 && req.payload_bytes == INPUT_BYTES
                 && !req.hub_addr.is_empty()
-                && req.certificate_sha256.len() == 2
+                && req.certificate_sha256.len() == req.peers.len()
                 && (1..=60000).contains(&req.timeout_ms),
             "invalid graph envelope"
         );
         let rank = req.rank as usize;
         ensure!(
-            g.sessions.len() == 2
+            g.sessions.len() == req.peers.len()
                 && g.sessions[rank] == session
                 && g.sessions
                     .iter()
                     .all(|s| s.len() == 16 && s.iter().any(|v| *v != 0))
-                && g.sessions[0] != g.sessions[1],
+                && g.sessions.iter().collect::<BTreeSet<_>>().len() == g.sessions.len(),
             "stale session"
         );
         ensure!(req.plan_hash == digest(req), "graph hash mismatch");
         let steps = order(g)?;
+        let mode = Mode::of(g);
+        let offsets = if mode == Mode::Gather {
+            &g.column_offsets
+        } else {
+            &g.inner_offsets
+        };
+        ensure!(
+            offsets.len() == req.peers.len() + 1,
+            "wrong partition count"
+        );
         Ok(Self {
+            mode,
+            count: req.peers.len(),
             steps,
             seed: g.seed,
             rank,
-            columns: g.column_offsets[rank] as usize..g.column_offsets[rank + 1] as usize,
+            slice: offsets[rank] as usize..offsets[rank + 1] as usize,
         })
     }
     pub fn steps(&self) -> &[Step] {
@@ -94,14 +174,36 @@ impl Program {
     }
 }
 
-/// B3 accepts one typed pipeline. Step IDs need not follow wire order.
+/// Step IDs need not follow wire order.
 pub fn order(g: &ExecutionGraph) -> Result<Vec<Step>> {
     ensure!(
-        g.steps.len() == 3
-            && (g.rows, g.inner, g.columns) == (M as u32, K as u32, N as u32)
-            && g.column_offsets == [0, 3, 7],
+        (3..=4).contains(&g.steps.len())
+            && (g.rows, g.inner, g.columns) == (M as u32, K as u32, N as u32),
         "unsupported dimensions or partition"
     );
+    let mut ops = vec![Operator::Broadcast, Operator::Matmul];
+    if Mode::of(g) == Mode::Gather {
+        ensure!(
+            g.column_offsets == [0, 3, 7] && g.steps.len() == 3,
+            "invalid gather"
+        );
+        ops.push(Operator::Gather);
+    } else {
+        let offsets = &g.inner_offsets;
+        ensure!(
+            g.column_offsets.is_empty()
+                && (2..=5).contains(&g.sessions.len())
+                && offsets.len() == g.sessions.len() + 1
+                && offsets[0] == 0
+                && offsets.last() == Some(&(K as u32))
+                && offsets.windows(2).all(|w| w[0] < w[1]),
+            "invalid K partition"
+        );
+        ops.push(Operator::ReduceSum);
+        if g.steps.len() == 4 {
+            ops.push(Operator::Broadcast);
+        }
+    }
     let mut ids = BTreeSet::new();
     let mut producers = BTreeSet::from([1, 2]);
     for step in &g.steps {
@@ -118,7 +220,7 @@ pub fn order(g: &ExecutionGraph) -> Result<Vec<Step>> {
     let mut available = BTreeSet::from([1, 2]);
     let mut remaining = g.steps.clone();
     let mut result = vec![];
-    for op in [Operator::Broadcast, Operator::Matmul, Operator::Gather] {
+    for op in ops {
         let index = remaining
             .iter()
             .position(|step| step.inputs.iter().all(|v| available.contains(v)))
@@ -201,5 +303,28 @@ mod tests {
         let mut changed = p;
         changed.graph.as_mut().unwrap().seed += 1;
         assert!(Program::compile(&changed, &[2; 16]).is_err());
+    }
+
+    #[test]
+    fn sum_requires_complete_disjoint_slices_and_unique_sessions() {
+        for offsets in [vec![0, 4, 8], vec![0, 3, 6, 8], vec![0, 2, 4, 6, 7, 8]] {
+            let mut g = collective(
+                Mode::AllReduce,
+                (1..offsets.len()).map(|i| vec![i as u8; 16]).collect(),
+            )
+            .unwrap();
+            assert_eq!(g.inner_offsets, offsets);
+            g.steps.reverse();
+            assert_eq!(order(&g).unwrap()[2].op(), Operator::ReduceSum);
+            g.inner_offsets[1] = 0;
+            assert!(order(&g).is_err());
+            g.inner_offsets = offsets;
+            *g.inner_offsets.last_mut().unwrap() = 7;
+            assert!(order(&g).is_err());
+        }
+        let mut p = request();
+        p.graph = Some(collective(Mode::Reduce, vec![vec![2; 16]; 2]).unwrap());
+        p.plan_hash = digest(&p);
+        assert!(Program::compile(&p, &[2; 16]).is_err());
     }
 }

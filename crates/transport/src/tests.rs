@@ -108,6 +108,6 @@ async fn matrix_frame_binds_step_shape_and_finite_values() {
     assert!(hub.send(1, [1, 1], &[f32::NAN]).await.is_err());
     for (step, shape) in [(2, [4, 8]), (1, [8, 4])] {
         hub.send(1, [4, 8], &[0.; 32]).await.unwrap();
-        assert!(peer.receive(step, shape).await.is_err());
+        assert!(peer.receive_from(0, step, shape).await.is_err());
     }
 }

@@ -1,6 +1,6 @@
-//! Two-rank deterministic F32 demo. Only X and the remote Y slice cross QUIC.
+//! Deterministic F32 column gather and inner-axis SUM.
 use anyhow::{Context, Result, ensure};
-use infer_coordinator::{K, M, N, Program, TENSOR_BUDGET};
+use infer_coordinator::{K, M, Mode, N, Program, TENSOR_BUDGET};
 use infer_protocol::worker::v1::{GraphResult, Operator};
 use infer_tensor::{Layout, Pool, Tensor};
 use infer_transport::Channel;
@@ -27,6 +27,44 @@ fn local_product(pool: &Pool, x: &[f32], seed: u32, columns: Range<usize>) -> Re
         *v = weight;
     }
     Ok(infer_cpu::matmul(pool, &x, &w)?.data().to_vec())
+}
+
+fn partial(pool: &Pool, x: &[f32], seed: u32, inner: Range<usize>) -> Result<Vec<f32>> {
+    let width = inner.len();
+    let mut a = Tensor::zeros(pool, Layout::contiguous(&[M, width])?)?;
+    for (dst, row) in a.data_mut().chunks_exact_mut(width).zip(x.chunks_exact(K)) {
+        dst.copy_from_slice(&row[inner.clone()]);
+    }
+    let mut b = Tensor::zeros(pool, Layout::contiguous(&[width, N])?)?;
+    for (dst, v) in b
+        .data_mut()
+        .iter_mut()
+        .zip(values(seed).skip(M * K + inner.start * N))
+    {
+        *dst = v;
+    }
+    Ok(infer_cpu::matmul(pool, &a, &b)?.data().to_vec())
+}
+
+fn reduce(
+    count: usize,
+    parts: impl IntoIterator<Item = (usize, Vec<f32>)>,
+) -> Result<[f32; M * N]> {
+    let mut slots = vec![None; count];
+    for (rank, part) in parts {
+        ensure!(part.len() == M * N, "wrong contribution size");
+        let slot = slots.get_mut(rank).context("rank outside group")?;
+        ensure!(slot.is_none(), "duplicate contribution");
+        *slot = Some(part);
+    }
+    let mut y = [0f32; M * N];
+    for slot in slots {
+        for (acc, value) in y.iter_mut().zip(slot.context("missing contribution")?) {
+            *acc += value;
+            ensure!(acc.is_finite(), "non-finite sum");
+        }
+    }
+    Ok(y)
 }
 
 fn gather(shards: impl IntoIterator<Item = (Range<usize>, Vec<f32>)>) -> Result<[f32; M * N]> {
@@ -82,51 +120,95 @@ pub async fn execute(
     let pool = Pool::new(TENSOR_BUDGET);
     let hub = program.rank == 0;
     let seed = program.seed;
+    let mut total: Option<[f32; M * N]> = None;
+    let mode = program.mode;
     let mut input = None;
     let mut shard = None;
     let mut report = GraphResult {
         plan_hash: plan_hash.to_vec(),
-        column_start: program.columns.start as u32,
-        column_end: program.columns.end as u32,
+
         ..Default::default()
     };
+    let bounds = (program.slice.start as u32, program.slice.end as u32);
+    if mode == Mode::Gather {
+        (report.column_start, report.column_end) = bounds;
+    } else {
+        (report.inner_start, report.inner_end) = bounds;
+    }
     for step in program.steps() {
         match step.op() {
+            Operator::Broadcast if step.inputs != [1] => {
+                if hub {
+                    link.send(step.id, [M, N], &total.context("missing sum")?)
+                        .await?;
+                } else {
+                    let y: [f32; M * N] = link
+                        .receive_from(0, step.id, [M, N])
+                        .await?
+                        .try_into()
+                        .map_err(|_| anyhow::anyhow!("invalid output length"))?;
+                    report.max_abs_error = Some(verify(seed, &y)?);
+                    report.output_sha256 = checksum(&y);
+                }
+            }
             Operator::Broadcast => {
                 input = Some(if hub {
                     let x: Vec<_> = values(seed).take(M * K).collect();
                     link.send(step.id, [M, K], &x).await?;
                     x
                 } else {
-                    link.receive(step.id, [M, K]).await?
+                    link.receive_from(0, step.id, [M, K]).await?
                 });
             }
             Operator::Matmul => {
                 let x = input.take().context("missing X")?;
-                let columns = program.columns.clone();
+                let slice = program.slice.clone();
+                let product = if mode == Mode::Gather {
+                    local_product
+                } else {
+                    partial
+                };
                 let storage = pool.clone();
                 shard = Some(
-                    tokio::task::spawn_blocking(move || local_product(&storage, &x, seed, columns))
+                    tokio::task::spawn_blocking(move || product(&storage, &x, seed, slice))
                         .await??,
                 );
             }
             Operator::Gather => {
                 let local = shard.take().context("missing product")?;
                 if hub {
-                    let remote = program.columns.end..N;
-                    let data = link.receive(step.id, [M, remote.len()]).await?;
-                    let y = gather([(program.columns.clone(), local), (remote, data)])?;
+                    let remote = program.slice.end..N;
+                    let data = link.receive_from(1, step.id, [M, remote.len()]).await?;
+                    let y = gather([(program.slice.clone(), local), (remote, data)])?;
                     report.max_abs_error = Some(verify(seed, &y)?);
                     report.output_sha256 = checksum(&y);
                 } else {
-                    link.send(step.id, [M, program.columns.len()], &local)
-                        .await?;
+                    link.send(step.id, [M, program.slice.len()], &local).await?;
+                    report.output_sha256 = checksum(&local);
+                }
+            }
+            Operator::ReduceSum => {
+                let local = shard.take().context("missing product")?;
+                if hub {
+                    let mut parts = vec![(0, local)];
+                    for peer in 1..program.count {
+                        parts.push((peer, link.receive_from(peer, step.id, [M, N]).await?));
+                    }
+                    let y = reduce(program.count, parts)?;
+                    report.max_abs_error = Some(verify(seed, &y)?);
+                    report.output_sha256 = checksum(&y);
+                    total = Some(y);
+                } else {
+                    link.send(step.id, [M, N], &local).await?;
                     report.output_sha256 = checksum(&local);
                 }
             }
             Operator::Unspecified => anyhow::bail!("unsupported step"),
         }
         report.completed_steps.push(step.id);
+    }
+    if mode != Mode::Gather {
+        link.seal().await?;
     }
     link.verified().await?;
     let usage = pool.usage();
@@ -158,5 +240,35 @@ mod tests {
         assert!(gather([(0..3, vec![0.; 12])]).is_err());
         assert!(gather([(0..4, vec![0.; 16]), (3..7, vec![0.; 16])]).is_err());
         assert!(gather([(0..7, vec![0.; 27])]).is_err());
+    }
+
+    #[test]
+    fn sum_orders_by_rank_and_rejects_incomplete_or_invalid_parts() {
+        let part = |r, v| (r, vec![v; M * N]);
+        assert_eq!(
+            reduce(3, [part(2, 1.), part(0, 1e10), part(1, -1e10)]).unwrap(),
+            [1.; M * N]
+        );
+        assert!(reduce(2, [part(0, 1.)]).is_err());
+        assert!(reduce(2, [part(0, 1.), part(0, 1.)]).is_err());
+        assert!(reduce(2, [part(0, 1.), part(2, 1.)]).is_err());
+        assert!(reduce(2, [part(0, 1.), (1, vec![0.; 27])]).is_err());
+        for invalid in [f32::NAN, f32::INFINITY, f32::MAX] {
+            assert!(reduce(2, [part(0, invalid), part(1, invalid)]).is_err());
+        }
+    }
+    #[test]
+    fn inner_splits_match_f64_reference() {
+        let pool = Pool::new(TENSOR_BUDGET);
+        let x: Vec<_> = values(42).take(M * K).collect();
+        for splits in [vec![0, 4, 8], vec![0, 3, 6, 8], vec![0, 2, 4, 6, 7, 8]] {
+            let parts = splits
+                .windows(2)
+                .enumerate()
+                .rev()
+                .map(|(i, w)| (i, partial(&pool, &x, 42, w[0]..w[1]).unwrap()));
+            verify(42, &reduce(splits.len() - 1, parts).unwrap()).unwrap();
+            assert_eq!(pool.usage().active_bytes, 0);
+        }
     }
 }

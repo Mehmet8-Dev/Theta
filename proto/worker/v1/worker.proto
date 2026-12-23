@@ -61,6 +61,7 @@ enum Operator {
   OPERATOR_BROADCAST = 1;
   OPERATOR_MATMUL = 2;
   OPERATOR_GATHER = 3;
+  OPERATOR_REDUCE_SUM = 4;
 }
 message Step {
   uint32 id = 1;
@@ -76,6 +77,7 @@ message ExecutionGraph {
   uint32 rows = 5;
   uint32 inner = 6;
   uint32 columns = 7;
+  repeated uint32 inner_offsets = 8; // K boundaries for SUM, exclusive with column_offsets
 }
 message GraphResult {
   bytes plan_hash = 1;
@@ -84,6 +86,8 @@ message GraphResult {
   uint32 column_end = 4;
   fixed64 peak_bytes = 5;
   fixed64 remaining_bytes = 6;
-  optional double max_abs_error = 7; // only the hub verifies the assembled output
+  optional double max_abs_error = 7; // present on every rank that verifies the full output
   bytes output_sha256 = 8;
+  uint32 inner_start = 9;
+  uint32 inner_end = 10;
 }

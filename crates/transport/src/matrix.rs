@@ -1,115 +1,228 @@
-//! One pinned peer, one input broadcast and one output shard per B3 plan.
+//! Pinned star. One QUIC stream per matrix, with bounded, numbered chunks.
 use super::{Channel, frame, rank};
 use anyhow::{Context, Result, ensure};
+use futures_util::future::try_join_all;
 use infer_core::TransferPlan;
 use quinn::Connection;
+use std::collections::BTreeMap;
 
+const CHUNK: usize = 4096; // F32 elements
 pub struct MatrixLink {
     channel: Channel,
-    conn: Connection,
+    peers: BTreeMap<usize, Connection>,
 }
 
 impl Channel {
     pub async fn matrix_link(self) -> Result<MatrixLink> {
+        let count = self.plan.peers.len();
         ensure!(
-            self.plan.peers.len() == 2 && self.route.rounds == 1,
-            "expected a pair"
+            (2..=5).contains(&count) && self.route.rounds == 1,
+            "invalid matrix group"
         );
-        let conn = if self.plan.rank == 0 {
+        let mut peers = BTreeMap::new();
+        if self.plan.rank == 0 {
+            for _ in 1..count {
+                let conn = self
+                    .endpoint
+                    .accept()
+                    .await
+                    .context("listener closed")?
+                    .await?;
+                let id = rank(&conn, &self.route.pins)?;
+                ensure!(
+                    id != 0 && peers.insert(id, conn).is_none(),
+                    "unexpected or duplicate rank"
+                );
+            }
+            self.endpoint.set_server_config(None);
+        } else {
             let conn = self
                 .endpoint
-                .accept()
-                .await
-                .context("listener closed")?
-                .await?;
-            self.endpoint.set_server_config(None);
-            conn
-        } else {
-            self.endpoint
                 .connect(self.route.hub, "worker.infer")?
-                .await?
-        };
-        ensure!(
-            rank(&conn, &self.route.pins)? == 1 - self.plan.rank as usize,
-            "unexpected peer"
-        );
+                .await?;
+            ensure!(rank(&conn, &self.route.pins)? == 0, "unexpected hub");
+            peers.insert(0, conn);
+        }
         Ok(MatrixLink {
             channel: self,
-            conn,
+            peers,
         })
     }
 }
 
-fn header(plan: &TransferPlan, step: u32, reply: bool, shape: [usize; 2]) -> Result<[u8; 72]> {
-    let [m, n] = shape;
-    let len = m
-        .checked_mul(n)
-        .and_then(|v| v.checked_mul(4))
-        .context("shape overflow")?;
+fn elements(plan: &TransferPlan, step: u32, shape: [usize; 2]) -> Result<usize> {
+    let n = shape[0].checked_mul(shape[1]).context("shape overflow")?;
     ensure!(
-        step > 0 && len > 0 && len as u64 <= plan.payload_bytes,
+        step > 0 && n > 0 && n as u64 <= plan.payload_bytes / 4,
         "matrix exceeds reservation"
     );
+    Ok(n)
+}
+
+fn header(
+    plan: &TransferPlan,
+    peer: usize,
+    step: u32,
+    reply: bool,
+    shape: [usize; 2],
+    index: usize,
+    len: usize,
+) -> [u8; 72] {
     let mut h = [0; 72];
-    h[..64].copy_from_slice(&frame::header(plan, 1, 1, reply)[..64]);
-    h[6] = 2; // F32, little-endian payload
+    let leaf = plan.rank.max(peer as u32);
+    h[..64].copy_from_slice(&frame::header(plan, leaf, index as u64 + 1, reply)[..64]);
+    h[6] = 2;
     h[7] = 2;
     h[32..40].copy_from_slice(&u64::from(step).to_be_bytes());
-    h[56..64].copy_from_slice(&(len as u64).to_be_bytes());
-    h[64..68].copy_from_slice(&(m as u32).to_be_bytes());
-    h[68..].copy_from_slice(&(n as u32).to_be_bytes());
-    Ok(h)
+    h[56..64].copy_from_slice(&((len * 4) as u64).to_be_bytes());
+    h[64..68].copy_from_slice(&(shape[0] as u32).to_be_bytes());
+    h[68..].copy_from_slice(&(shape[1] as u32).to_be_bytes());
+    h
 }
 
 impl MatrixLink {
     pub async fn send(&self, step: u32, shape: [usize; 2], values: &[f32]) -> Result<()> {
         let p = &self.channel.plan;
-        let h = header(p, step, p.rank == 1, shape)?;
-        ensure!(values.len() == shape[0] * shape[1], "wrong matrix length");
-        let mut buf = Vec::with_capacity(size_of_val(values));
-        for v in values {
-            ensure!(v.is_finite(), "invalid matrix value");
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-        let mut stream = self.conn.open_uni().await?;
-        stream.write_all(&h).await?;
-        stream.write_all(&buf).await?;
-        stream.finish()?;
+        ensure!(
+            elements(p, step, shape)? == values.len(),
+            "wrong matrix length"
+        );
+        ensure!(values.iter().all(|v| v.is_finite()), "invalid matrix value");
+        try_join_all(self.peers.iter().map(|(&peer, conn)| async move {
+            let mut stream = conn.open_uni().await?;
+            let mut buf = Vec::with_capacity(CHUNK.min(values.len()) * 4);
+            for (index, part) in values.chunks(CHUNK).enumerate() {
+                let h = header(p, peer, step, p.rank != 0, shape, index, part.len());
+                buf.clear();
+                for v in part {
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+                stream.write_all(&h).await?;
+                stream.write_all(&buf).await?;
+            }
+            stream.finish()?;
+            Ok::<_, anyhow::Error>(())
+        }))
+        .await?;
         Ok(())
     }
-    pub async fn receive(&self, step: u32, shape: [usize; 2]) -> Result<Vec<f32>> {
+    pub async fn receive_from(
+        &self,
+        peer: usize,
+        step: u32,
+        shape: [usize; 2],
+    ) -> Result<Vec<f32>> {
         let p = &self.channel.plan;
-        let expected = header(p, step, p.rank == 0, shape)?;
-        let mut stream = self.conn.accept_uni().await?;
-        let mut h = [0; 72];
-        stream.read_exact(&mut h).await?;
-        ensure!(h == expected, "wrong matrix header");
-        let mut bytes = vec![0; shape[0] * shape[1] * 4];
-        stream.read_exact(&mut bytes).await?;
+        let n = elements(p, step, shape)?;
+        let mut stream = self
+            .peers
+            .get(&peer)
+            .context("unknown rank")?
+            .accept_uni()
+            .await?;
+        let mut values = Vec::with_capacity(n);
+        let mut bytes = vec![0; CHUNK.min(n) * 4];
+        for index in 0..n.div_ceil(CHUNK) {
+            let len = (n - values.len()).min(CHUNK);
+            let expected = header(p, peer, step, p.rank == 0, shape, index, len);
+            let mut h = [0; 72];
+            stream.read_exact(&mut h).await?;
+            ensure!(h == expected, "wrong matrix header");
+            stream.read_exact(&mut bytes[..len * 4]).await?;
+            for b in bytes[..len * 4].chunks_exact(4) {
+                let v = f32::from_le_bytes(b.try_into()?);
+                ensure!(v.is_finite(), "invalid matrix value");
+                values.push(v);
+            }
+        }
         ensure!(
             stream.read_chunk(1, true).await?.is_none(),
             "trailing matrix data"
         );
-        bytes
-            .chunks_exact(4)
-            .map(|b| {
-                let v = f32::from_le_bytes(b.try_into()?);
-                ensure!(v.is_finite(), "invalid matrix value");
-                Ok(v)
-            })
-            .collect()
+        Ok(values)
+    }
+
+    /// A leaf seals its contribution after its last step. A second matrix
+    /// instead of this marker fails the run. Wait before closing the broadcast.
+    pub async fn seal(&self) -> Result<()> {
+        for conn in self.peers.values() {
+            if self.channel.plan.rank == 0 {
+                let mut stream = conn.accept_uni().await?;
+                ensure!(
+                    stream.read_to_end(1).await? == [1],
+                    "missing rank confirmation"
+                );
+            } else {
+                let mut stream = conn.open_uni().await?;
+                stream.write_all(&[1]).await?;
+                stream.finish()?;
+            }
+        }
+        Ok(())
     }
     pub async fn verified(self) -> Result<()> {
         if self.channel.plan.rank == 0 {
-            self.conn.close(0u32.into(), b"matrix verified");
+            for conn in self.peers.values() {
+                conn.close(0u32.into(), b"matrix verified");
+            }
             self.channel.endpoint.wait_idle().await;
         } else {
             ensure!(
-                matches!(self.conn.closed().await,quinn::ConnectionError::ApplicationClosed(ref c)
+                matches!(self.peers[&0].closed().await,quinn::ConnectionError::ApplicationClosed(ref c)
                 if c.error_code==0u32.into() && c.reason.as_ref()==b"matrix verified"),
                 "missing verification"
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::cluster;
+
+    #[tokio::test]
+    async fn chunks_bind_identity_shape_length_and_sequence() {
+        let (mut channels, _) = cluster(2, 65536, 1);
+        let (hub, leaf) = tokio::try_join!(
+            channels.remove(0).matrix_link(),
+            channels.remove(0).matrix_link()
+        )
+        .unwrap();
+        let data = vec![1.25; CHUNK + 1];
+        let shape = [1, data.len()];
+        hub.send(1, shape, &data).await.unwrap();
+        assert_eq!(leaf.receive_from(0, 1, shape).await.unwrap(), data);
+        // Corrupt each binding independently on the final chunk.
+        for offset in [6, 8, 24, 32, 47, 48, 52, 63, 64, 68] {
+            let mut stream = hub.peers[&1].open_uni().await.unwrap();
+            let p = &hub.channel.plan;
+            stream
+                .write_all(&header(p, 1, 1, false, shape, 0, CHUNK))
+                .await
+                .unwrap();
+            stream.write_all(&vec![0; 4 * CHUNK]).await.unwrap();
+            let mut last = header(p, 1, 1, false, shape, 1, 1);
+            last[offset] ^= 1;
+            stream.write_all(&last).await.unwrap();
+            stream.write_all(&[0; 4]).await.unwrap();
+            stream.finish().unwrap();
+            assert!(leaf.receive_from(0, 1, shape).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_contribution_cannot_seal_a_rank() {
+        let (mut channels, _) = cluster(2, 128, 1);
+        let (hub, leaf) = tokio::try_join!(
+            channels.remove(0).matrix_link(),
+            channels.remove(0).matrix_link()
+        )
+        .unwrap();
+        leaf.send(3, [4, 7], &[0.; 28]).await.unwrap();
+        hub.receive_from(1, 3, [4, 7]).await.unwrap();
+        leaf.send(3, [4, 7], &[0.; 28]).await.unwrap();
+        assert!(hub.seal().await.is_err());
     }
 }

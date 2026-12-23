@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use infer_coordinator::{CAPABILITY, Program, TENSOR_BUDGET, WIRE_BYTES};
+use infer_coordinator::{CAPABILITY, Program, SUM_CAPABILITY, TENSOR_BUDGET};
 use infer_core::{Epoch, NodeId, PROTOCOL_MAJOR, TransferPlan};
 use infer_protocol::{
     cluster::v1::{cluster_service_client::ClusterServiceClient, *},
@@ -24,6 +24,7 @@ struct Pending {
     channel: Option<DataChannel>,
     rounds: u32,
     reserved: u64,
+    wire_bytes: u64,
     program: Option<Program>,
 }
 pub struct Worker<P> {
@@ -76,6 +77,9 @@ impl<P: Platform> Worker<P> {
             channel,
             rounds: req.rounds,
             reserved,
+            wire_bytes: program
+                .as_ref()
+                .map_or(0, |p| p.mode.wire_bytes(p.rank, p.count)),
             program,
         })
     }
@@ -87,7 +91,7 @@ impl<P: Platform> Worker<P> {
             boot_id: self.boot.clone(),
             capabilities: Some(Capabilities {
                 cpu_threads: std::thread::available_parallelism()?.get() as u32,
-                backends: vec!["cpu".into(), CAPABILITY.into()],
+                backends: vec!["cpu".into(), CAPABILITY.into(), SUM_CAPABILITY.into()],
                 budget: Some(self.platform.resources().0),
             }),
         };
@@ -128,7 +132,7 @@ impl<P: Platform> Worker<P> {
                             outcome.phase = Phase::Completed as i32;
                             outcome.verified = true;
                             outcome.bytes_transferred = if graph.is_some() {
-                                WIRE_BYTES
+                                job.wire_bytes
                             } else {
                                 job.reserved * 2 * job.rounds as u64
                             };

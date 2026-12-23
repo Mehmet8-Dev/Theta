@@ -1,7 +1,9 @@
 //! Freeze rank, session and certificate bindings for the life of a single run.
 use anyhow::{Result, ensure};
 use infer_cluster::{Registry, State};
-use infer_coordinator::{self as graph, CAPABILITY, INPUT_BYTES, TENSOR_BUDGET, WIRE_BYTES};
+use infer_coordinator::{
+    self as graph, CAPABILITY, INPUT_BYTES, Mode, SUM_CAPABILITY, TENSOR_BUDGET,
+};
 use infer_core::{NodeId, SessionId};
 use infer_protocol::worker::v1::{command::Action, *};
 use infer_scheduler::{exclusion, select};
@@ -30,7 +32,7 @@ pub struct Plan {
     rounds: u32,
     elapsed: Vec<u64>,
     graph: Option<ExecutionGraph>,
-    results: [Option<GraphResult>; 2],
+    results: Vec<Option<GraphResult>>,
 }
 impl Plan {
     pub fn bytes(&self) -> u64 {
@@ -39,26 +41,49 @@ impl Plan {
     pub fn new(reg: &Registry, bytes: u64, args: &[&str]) -> Result<Self> {
         Self::build(reg, bytes, args, None)
     }
-    pub fn matmul(reg: &Registry, hub: &str, address: &str, peer: &str) -> Result<Self> {
-        Self::build(reg, INPUT_BYTES, &[hub, address, "1"], Some(peer))
+    pub fn collective(
+        reg: &Registry,
+        hub: &str,
+        address: &str,
+        peers: &[&str],
+        mode: Mode,
+    ) -> Result<Self> {
+        Self::build(reg, INPUT_BYTES, &[hub, address, "1"], Some((mode, peers)))
     }
-    fn build(reg: &Registry, bytes: u64, args: &[&str], peer: Option<&str>) -> Result<Self> {
+    fn build(
+        reg: &Registry,
+        bytes: u64,
+        args: &[&str],
+        group: Option<(Mode, &[&str])>,
+    ) -> Result<Self> {
         let mut ranks = select(reg, bytes, Instant::now())?.participants;
-        if let Some(peer) = peer {
-            ensure!(args[0] != peer, "distinct ranks required");
-            ranks.retain(|(node, _)| {
-                let id = hex::encode(node.as_bytes());
-                id == args[0] || id == peer
-            });
-            ensure!(
-                ranks.len() == 2
-                    && ranks.iter().all(|(node, _)| {
-                        let member = &reg.nodes[node];
-                        member.backends.iter().any(|v| v == CAPABILITY)
-                            && member.budget.usable_bytes() >= INPUT_BYTES + TENSOR_BUDGET as u64
-                    }),
-                "two graph-capable ready workers with enough memory required"
-            );
+        if let Some((mode, peers)) = group {
+            ensure!((1..=4).contains(&peers.len()), "expected 1 to 4 peers");
+            let capability = if mode == Mode::Gather {
+                CAPABILITY
+            } else {
+                SUM_CAPABILITY
+            };
+            let mut eligible = std::mem::take(&mut ranks);
+            for (rank, id) in std::iter::once(args[0])
+                .chain(peers.iter().copied())
+                .enumerate()
+            {
+                let i = eligible
+                    .iter()
+                    .position(|(n, _)| hex::encode(n.as_bytes()) == id)
+                    .ok_or_else(|| anyhow::anyhow!("duplicate or unavailable rank"))?;
+                let member = eligible.swap_remove(i);
+                let m = &reg.nodes[&member.0];
+                let links = if rank == 0 { peers.len() } else { 1 };
+                ensure!(
+                    m.backends.iter().any(|v| v == capability)
+                        && m.budget.usable_bytes()
+                            >= INPUT_BYTES * links as u64 + TENSOR_BUDGET as u64,
+                    "rank {rank} requires {capability} and sufficient memory"
+                );
+                ranks.push(member);
+            }
         }
         ensure!(ranks.len() >= 2, "at least two eligible workers required");
         let mut pins = vec![];
@@ -105,7 +130,7 @@ impl Plan {
         }
         let mut plan = Self {
             graph: None,
-            results: [None, None],
+            results: vec![None; ranks.len()],
             id,
             ranks,
             bytes,
@@ -123,14 +148,14 @@ impl Plan {
             cancelled: false,
             failed: false,
         };
-        if peer.is_some() {
-            let graph = graph::demo(
+        if let Some((mode, _)) = group {
+            let graph = graph::collective(
+                mode,
                 plan.ranks
                     .iter()
                     .map(|(_, s)| s.as_bytes().to_vec())
                     .collect(),
-            );
-            graph::order(&graph)?;
+            )?;
             plan.graph = Some(graph);
             plan.hash = graph::digest(&plan.prepare(reg.epoch.get(), 0));
         }
@@ -162,6 +187,7 @@ impl Plan {
             .map(|r| {
                 r.as_ref().map(|r| {
                     json!({
+                        "inner":[r.inner_start,r.inner_end],
                         "columns": [r.column_start, r.column_end],
                         "steps": r.completed_steps,
                         "peak_bytes": r.peak_bytes,
@@ -172,9 +198,12 @@ impl Plan {
                 })
             })
             .collect();
-        Some(json!({"kind":"matmul","plan_hash":hex::encode(&self.hash),
+        let mode = Mode::of(g);
+        Some(
+            json!({"kind":mode.name(),"inner_offsets":g.inner_offsets,"plan_hash":hex::encode(&self.hash),
             "seed":g.seed,"shape":[g.rows,g.inner,g.columns],
-            "column_offsets":g.column_offsets,"ranks":reports,"wire_bytes":WIRE_BYTES}))
+            "column_offsets":g.column_offsets,"ranks":reports,"wire_bytes":mode.wire_bytes(0,self.ranks.len())}),
+        )
     }
     fn valid_result(&self, r: &Report, rank: u32) -> bool {
         let Some(g) = &self.graph else {
@@ -187,12 +216,23 @@ impl Plan {
             return false;
         };
         let index = rank as usize;
+        let mode = Mode::of(g);
+        let (columns, inner) = if mode == Mode::Gather {
+            (&g.column_offsets[index..=index + 1], &[0, 0][..])
+        } else {
+            (&[0, 0][..], &g.inner_offsets[index..=index + 1])
+        };
         r.elapsed_us.is_empty()
-            && r.bytes_transferred == WIRE_BYTES
+            && r.bytes_transferred == mode.wire_bytes(index, self.ranks.len())
             && result.plan_hash == self.hash
             && result.output_sha256.len() == 32
-            && result.column_start == g.column_offsets[index]
-            && result.column_end == g.column_offsets[index + 1]
+            && [result.column_start, result.column_end] == columns
+            && [result.inner_start, result.inner_end] == inner
+            && (mode != Mode::AllReduce
+                || self.results.iter().flatten().all(|v| {
+                    v.output_sha256 == result.output_sha256
+                        && v.max_abs_error == result.max_abs_error
+                }))
             && result
                 .completed_steps
                 .iter()
@@ -200,7 +240,7 @@ impl Plan {
                 .eq(g.steps.iter().map(|s| s.id))
             && result.remaining_bytes == 0
             && (1..=TENSOR_BUDGET as u64).contains(&result.peak_bytes)
-            && if rank == 0 {
+            && if rank == 0 || mode == Mode::AllReduce {
                 result
                     .max_abs_error
                     .is_some_and(|e| (0.0..=0.00009).contains(&e))
@@ -527,9 +567,10 @@ mod tests {
             remaining_bytes: 0,
             max_abs_error: Some(1e-7),
             output_sha256: vec![3; 32],
+            ..Default::default()
         };
         let mut report = Report {
-            bytes_transferred: WIRE_BYTES,
+            bytes_transferred: graph::WIRE_BYTES,
             graph_result: Some(good.clone()),
             ..Default::default()
         };
@@ -561,6 +602,35 @@ mod tests {
             assert!(!plan.valid_result(&report, 0));
         }
         report.graph_result = None;
+        assert!(!plan.valid_result(&report, 0));
+    }
+
+    #[test]
+    fn allreduce_checks_hub_against_an_earlier_leaf_report() {
+        let mut plan = prepared();
+        plan.graph =
+            Some(graph::collective(Mode::AllReduce, vec![vec![1; 16], vec![2; 16]]).unwrap());
+        let mut report = Report {
+            bytes_transferred: 352,
+            graph_result: Some(GraphResult {
+                plan_hash: plan.hash.clone(),
+                completed_steps: vec![1, 2, 3, 4],
+                inner_start: 4,
+                inner_end: 8,
+                output_sha256: vec![1; 32],
+                peak_bytes: 2048,
+                max_abs_error: Some(1e-7),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(plan.valid_result(&report, 1));
+        plan.results[1] = report.graph_result.clone();
+        let result = report.graph_result.as_mut().unwrap();
+        result.inner_start = 0;
+        result.inner_end = 4;
+        assert!(plan.valid_result(&report, 0));
+        report.graph_result.as_mut().unwrap().output_sha256[0] = 0;
         assert!(!plan.valid_result(&report, 0));
     }
 }

@@ -50,7 +50,9 @@ impl Group {
             .map_or(8192, Plan::bytes);
         match input.split_whitespace().collect::<Vec<_>>().as_slice() {
             ["nodes"] => {}
-            command @ (["plan", _, ..] | ["matmul", _, _, _]) => {
+            command @ (["plan", _, ..]
+            | ["matmul", _, _, _]
+            | ["reduce" | "allreduce", _, _, _, ..]) => {
                 anyhow::ensure!(
                     self.plan.as_ref().is_none_or(Plan::done),
                     "reservation active"
@@ -62,7 +64,15 @@ impl Group {
                     );
                 }
                 let plan = match command {
-                    ["matmul", hub, addr, peer] => Plan::matmul(&self.registry, hub, addr, peer)?,
+                    [op, hub, addr, peers @ ..] if *op != "plan" => {
+                        use infer_coordinator::Mode;
+                        let mode = match *op {
+                            "reduce" => Mode::Reduce,
+                            "allreduce" => Mode::AllReduce,
+                            _ => Mode::Gather,
+                        };
+                        Plan::collective(&self.registry, hub, addr, peers, mode)?
+                    }
                     ["plan", size, args @ ..] => Plan::new(&self.registry, size.parse()?, args)?,
                     _ => unreachable!(),
                 };
@@ -84,7 +94,7 @@ impl Group {
                 .as_mut()
                 .ok_or_else(|| anyhow::anyhow!("no plan"))?
                 .cancel(id)?,
-            _ => anyhow::bail!("expected nodes, plan, matmul HUB ADDR PEER, start or cancel"),
+            _ => anyhow::bail!("expected nodes, plan, matmul, reduce, allreduce, start or cancel"),
         }
         let now = Instant::now();
         let selection = infer_scheduler::select(&self.registry, bytes, now)?;
