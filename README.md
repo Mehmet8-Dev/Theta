@@ -4,7 +4,7 @@ Yerel ağdaki cihazlarla dağıtık AI inference.
 
 Bir PC ile üç Android telefon ve bir tableti aynı yerel ağda kullanan, GGML tabanlı özel inference runtime'ı için çalışma alanı. PC, C2 sunucusunu ve ayrı bir worker sürecini barındırır. Yönetim CLI veya yerel React paneli üzerinden yapılır.
 
-**P0 açık.** Linux süreçleri arasında gRPC kontrolü, mTLS ile QUIC aktarımı, iptal ve PostgreSQL geçmişi çalışıyor. Android ARM64 debug paketi üretildi. Fiziksel Android ve Wi-Fi deneyleri bekliyor. Bu aşamanın yükü sentetik U8 verisi. GGML ile model çalıştırma [sonraki aşamada](docs/architecture/runtime.md).
+**[P0 açık](docs/MVP.md).** Linux süreçleri arasında gRPC kontrolü, mTLS ile QUIC aktarımı, iptal ve PostgreSQL geçmişi çalışıyor. Android ARM64 debug paketi üretildi. Fiziksel Android ve Wi-Fi deneyleri bekliyor. Bu aşamanın yükü sentetik U8 verisi. GGML ile model çalıştırma [sonraki aşamada](docs/architecture/runtime.md).
 
 ## Başlangıç
 
@@ -14,7 +14,8 @@ Bir PC ile üç Android telefon ve bir tableti aynı yerel ağda kullanan, GGML 
 |---|---|
 | QUIC aktarımını nasıl ölçerim? | [A5 ağ deneyi ve komutları](benchmarks/network/README.md) |
 | İki worker ile nasıl denerim? | [A4 kayıt, plan ve iptal](docs/protocol/membership.md) |
-| Hangi iş hangi sırada tamamlanacak? | [P0 bağımlılıkları ve teslimler](docs/P0.md) |
+| Sıradaki işler neler? | [MVP planı · P0-A, B, C ve P1](docs/MVP.md) |
+| Altyapı nasıl doğrulanıyor? | [P0-A iş listesi](docs/P0.md) |
 | Durum nerede tutulur, hata olursa ne yapılır? | [Sistem mimarisi](docs/architecture/system.md) |
 | GGML, Rust ve llama.cpp sınırı nerede? | [Runtime tasarımı](docs/architecture/runtime.md) |
 | Cihaz nasıl katılır, tensor nasıl taşınır? | [v1 protokol taslağı](docs/protocol/v1.md) |
