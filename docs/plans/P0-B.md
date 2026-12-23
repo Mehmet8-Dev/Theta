@@ -2,17 +2,17 @@
 
 [Ana plan](../MVP.md) · [GGML çalışma zamanı](../architecture/runtime.md) · [B2–B3 koşu kanıtı](../architecture/matmul.md)
 
-**Sıradaki iş B4.** B3'te worker'lar çıktının farklı sütunlarını hesapladı. B4'te her worker aynı çıktı elemanına katkı verecek. Bu katkıların doğru toplanması, dağıtık attention ve MLP için gerekli.
+**Sıradaki iş B5.** [B4 koşu sonuçları](../architecture/reduce.md) sabit K dilimleri için referans sağlar. Önce sentetik profillerle ağırlıklı dağılımı karşılaştır.
 
 ## Bileşenler
 
 - [x] **B1 · Tensor abstraction** — CPU üzerinde satır öncelikli F32, 1–4 eksen, shape, stride ve taşma kontrolleri sınandı.
 - [x] **B1 · Memory pool** — Tahsis öncesi bütçe, tekrar kullanım ve iptal sonrası etkin rezervasyon doğrulandı.
 - [x] **B2 · Execution graph** — `crates/coordinator` üç izinli adımı bağımlılıklarına göre sıralar. Döngü, eksik girdi, eski oturum, yinelenen adım ve geçersiz operatör reddedilir.
-- [x] **B3 · Broadcast** — Merkez X[4,8] girdisini bir eşe QUIC ile iletir. Çok eşli genişletme B4'e dahildir.
+- [x] **B3 · Broadcast** — Merkez X[4,8] girdisini bir eşe QUIC ile iletir. B4'te dört eşe kadar genişletildi.
 - [x] **B3 · Distributed matrix multiplication** — İki Linux worker W[8,7] matrisini 3 ve 4 sütuna böldü. Gather sonucu Y[4,7] için 28 değer doğrulandı. En büyük mutlak hata yaklaşık 7,21 × 10⁻⁸ oldu.
-- [ ] **B4 · Reduce** — Her rank'ın kısmi sonucunu merkezde bir kez topla.
-- [ ] **B4 · All-Reduce** — Toplamı tüm rank'lara gönder ve her rank'ın sonucu doğruladığını kaydet.
+- [x] **B4 · Reduce** — Merkez, katkıları sabit rank sırasıyla birer kez topladı.
+- [x] **B4 · All-Reduce** — 2, 3 ve 5 rank gruplarında her katılımcı toplamı doğruladı.
 - [ ] **B5 · Weighted partitioning** — Ölçülen işlem süresi, ağ maliyeti, bellek ve hizalamaya göre dilim seç.
 - [ ] **B6 · Node failure handling** — Hesap ve toplama sırasında kaybolan rank'ın grubunu güvenli biçimde durdur.
 - [ ] **B7 · Collective benchmark** — Broadcast, Reduce ve All-Reduce maliyetlerini ayrı raporla.
@@ -35,4 +35,4 @@
 | B6 · `tests/fault-injection` | B4 | Hazırlık, matmul, Reduce ve son dağıtımda birer kopma yarat. Tek terminal kayıt oluşmalı. Eski paketler yeni plana girmemeli. Etkin rezervasyon başlangıç değerine dönmeli. |
 | B7 · `benchmarks/collectives` | B4–B6, fiziksel seri için A12 | PC loopback, PC + bir Android ve uygun çoklu gruplarda aynı yükleri çalıştır. İşlem başına p50/p95/p99, taşınan byte, hata paydası ve tepe bellek raporla. U8 ağ deneyini referans olarak ayrı tut. |
 
-**Regresyon** — Depo kökünde `cargo test --locked -p infer-coordinator -p infer-collectives -p infer-cpu -p infer-tensor -p infer-transport` ve `tests/integration/c2-restart.sh --matmul` B1–B3'ü denetler. B4 için yeni çoklu rank kabul testi eklenecek.
+**Regresyon** — Depo kökünde `cargo test --locked -p infer-coordinator -p infer-collectives -p infer-cpu -p infer-tensor -p infer-transport` ve `tests/integration/c2-restart.sh --matmul` B1–B3'ü denetler. B4 için `tests/integration/c2-restart.sh --sum` çalıştır.
