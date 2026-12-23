@@ -1,5 +1,7 @@
 """Isolated browser, four peers and a hub. Run via c2-restart.sh --web."""
 import os
+import sys
+import time
 import subprocess as sp
 from contextlib import ExitStack
 from pathlib import Path
@@ -22,17 +24,26 @@ with ExitStack() as stack:
     root = Path(os.environ["C2_DATA_DIR"])
     addr, hub = endpoint(), endpoint()
     identities = []
-    for i in range(5):
+    n0 = "--n0" in sys.argv
+    for i in range(2 if n0 else 5):
         pem = root / f"{i}.pem"
         with listen("pair") as (proc, invite):
             identities.append((approve(proc, invite, pem), pem))
     launch(server, C2_GRPC_ADDR=addr)
+    for _ in range(80):
+        if (root / "control.sock").exists():
+            break
+        time.sleep(.25)
     wait_until(lambda _: True)
     workers = [launch(server.parent / "worker-daemon", addr, pem,
                       **({"WORKER_QUIC_ADDR": hub} if i == 0 else {}))
                for i, (_, pem) in enumerate(identities)]
-    ready(5)
+    ready(len(workers))
     node = identities[0][0]
+    if n0:
+        sp.run(["python3", "-B", "benchmarks/network/experiment.py", "N0", node, hub,
+                "--peers", "1"], check=True)
+        sys.exit(0)
     sp.run(["node", "apps/dashboard/check.mjs", node, hub, endpoint(),
             str((server.parent / "infer-cli").resolve())], check=True, timeout=75)
     run = cli("plan", "16777216", node, hub, "1000")["plan"]

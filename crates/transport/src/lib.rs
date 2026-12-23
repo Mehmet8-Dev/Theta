@@ -197,6 +197,7 @@ impl Channel {
     }
 
     async fn hub(&self) -> Result<Vec<u64>> {
+        let setup = Instant::now();
         let mut peers = Vec::new();
         while peers.len() + 1 < self.route.pins.len() {
             let incoming = self.endpoint.accept().await.context("listener closed")?;
@@ -210,7 +211,13 @@ impl Channel {
         }
         // No more handshakes during the run.
         self.endpoint.set_server_config(None);
+        let setup_us = setup.elapsed().as_micros();
         let mut samples = vec![];
+        let mut trace = String::from(
+            "iteration,elapsed_us,verify_us,last_rank,setup_us,buffer_bytes,seed,offset_us\n",
+        );
+        let reserved = required(&self.plan)?;
+        let seed = self.plan.plan_hash[0] ^ self.plan.run_id.as_bytes()[0];
         for seq in 1..=self.route.rounds as u64 {
             for (rank, _, data) in &mut peers {
                 let pattern = frame::pattern(&self.plan, *rank, seq);
@@ -219,21 +226,43 @@ impl Channel {
                 }
             }
             let start = Instant::now();
-            try_join_all(peers.iter_mut().map(|(r, c, buf)| async move {
+            let arrivals = try_join_all(peers.iter_mut().map(|(r, c, buf)| async move {
                 frame::send(c, &self.plan, *r, seq, false, buf).await?;
-                frame::receive(c.accept_uni().await?, &self.plan, *r, seq, true, buf).await
+                frame::receive(c.accept_uni().await?, &self.plan, *r, seq, true, buf).await?;
+                Ok::<_, anyhow::Error>((start.elapsed(), *r))
             }))
             .await?;
             let us = start.elapsed().as_micros() as u64;
             for (r, _, buf) in &peers {
                 frame::verify(buf, &frame::pattern(&self.plan, *r, seq))?;
             }
+            let verify_us = start.elapsed().as_micros().saturating_sub(us as u128);
+            let rank = arrivals.iter().max().context("empty group")?.1;
+            let offset = setup.elapsed().as_micros();
+            use std::fmt::Write;
+            writeln!(
+                trace,
+                "{seq},{us},{verify_us},{rank},{setup_us},{reserved},{seed},{offset}"
+            )?;
             samples.push(us);
         }
         for (_, conn, _) in peers {
             conn.close(0u32.into(), b"verified");
         }
         self.endpoint.wait_idle().await;
+        if let Some(dir) = std::env::var_os("WORKER_BENCH_DIR") {
+            let id = self
+                .plan
+                .run_id
+                .as_bytes()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>();
+            let path = std::path::PathBuf::from(dir).join(format!("{id}.csv"));
+            if let Err(e) = tokio::fs::write(path, trace).await {
+                eprintln!("benchmark trace unavailable: {e}");
+            }
+        }
         Ok(samples)
     }
     async fn leaf(&self) -> Result<Vec<u64>> {
