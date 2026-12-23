@@ -103,3 +103,7 @@ export DATABASE_URL="postgres://infer:${POSTGRES_PASSWORD}@127.0.0.1:15432/infer
 ```
 
 Yeni operatör anahtarı üret. Yedekten sonraki sertifika iptallerini yeniden uygula. C2'yi yukarıdaki gibi başlat, CLI kabuğunda da aynı C2_DATA_DIR değerini kullan. Worker'ı geri yüklenen PEM ile aç. Eski etcd lease'lerini yükleme. Yeni epoch, geçmiş ve yeni heartbeat sonrası Ready durumunu kontrol et. Android anahtarı cihazdan taşınmaz. CA kayıpsa yeni kümede yeniden eşleştirme gerekir.
+
+## Lisans
+
+Theta kaynak kodu [GNU Affero General Public License v3.0](LICENSE) kapsamında yayımlanır. SPDX kimliği `AGPL-3.0-only` olarak belirlenmiştir. [Kaynak kodu](https://github.com/Mehmet8-Dev/Theta) herkese açıktır. Üçüncü taraf bağımlılıkların ve model ağırlıklarının lisanslarını ayrı kontrol et.
