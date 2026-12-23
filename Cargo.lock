@@ -193,6 +193,7 @@ dependencies = [
  "base64 0.22.1",
  "hex",
  "infer-cluster",
+ "infer-coordinator",
  "infer-core",
  "infer-discovery",
  "infer-identity",

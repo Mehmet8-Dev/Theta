@@ -7,6 +7,7 @@ pub struct Outcome {
     pub members: Vec<String>,
     pub state: &'static str,
     pub bytes: i64,
+    pub graph_summary: Option<String>,
     pub elapsed: Vec<u64>,
 }
 impl Store {
@@ -19,9 +20,9 @@ impl Store {
             .fetch_one(&mut *tx)
             .await?;
         let created = sqlx::query(
-            "INSERT INTO runs(run_id,request_id,plan_hash,epoch,status,ended_at)
-            VALUES ($1::uuid,$1::uuid,$2,$3,$4,CASE WHEN $4='Preparing' THEN NULL ELSE now() END)
-            ON CONFLICT(run_id) DO UPDATE SET status=excluded.status,ended_at=excluded.ended_at
+            "INSERT INTO runs(run_id,request_id,plan_hash,epoch,status,ended_at,graph_summary)
+            VALUES ($1::uuid,$1::uuid,$2,$3,$4,CASE WHEN $4='Preparing' THEN NULL ELSE now() END, $5::jsonb)
+            ON CONFLICT(run_id) DO UPDATE SET status=excluded.status,ended_at=excluded.ended_at,graph_summary=excluded.graph_summary
             WHERE runs.epoch=excluded.epoch AND runs.plan_hash=excluded.plan_hash
               AND runs.status='Preparing' AND excluded.ended_at IS NOT NULL",
         )
@@ -29,6 +30,7 @@ impl Store {
         .bind(&outcome.hash)
         .bind(epoch)
         .bind(outcome.state)
+        .bind(&outcome.graph_summary)
         .execute(&mut *tx)
         .await?;
         if created.rows_affected() > 0 {

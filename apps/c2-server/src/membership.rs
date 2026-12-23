@@ -50,8 +50,7 @@ impl Group {
             .map_or(8192, Plan::bytes);
         match input.split_whitespace().collect::<Vec<_>>().as_slice() {
             ["nodes"] => {}
-            ["plan", size, args @ ..] => {
-                bytes = size.parse()?;
+            command @ (["plan", _, ..] | ["matmul", _, _, _]) => {
                 anyhow::ensure!(
                     self.plan.as_ref().is_none_or(Plan::done),
                     "reservation active"
@@ -62,7 +61,12 @@ impl Group {
                         "previous result pending"
                     );
                 }
-                let plan = Plan::new(&self.registry, bytes, args)?;
+                let plan = match command {
+                    ["matmul", hub, addr, peer] => Plan::matmul(&self.registry, hub, addr, peer)?,
+                    ["plan", size, args @ ..] => Plan::new(&self.registry, size.parse()?, args)?,
+                    _ => unreachable!(),
+                };
+                bytes = plan.bytes();
                 // Publish only after membership and the recovery marker are durable.
                 if let Some(outcome) = plan.outcome() {
                     db.save_run(self.registry.epoch.get() as i64, &outcome)
@@ -80,7 +84,7 @@ impl Group {
                 .as_mut()
                 .ok_or_else(|| anyhow::anyhow!("no plan"))?
                 .cancel(id)?,
-            _ => anyhow::bail!("expected nodes, plan BYTES or cancel PLAN_ID"),
+            _ => anyhow::bail!("expected nodes, plan, matmul HUB ADDR PEER, start or cancel"),
         }
         let now = Instant::now();
         let selection = infer_scheduler::select(&self.registry, bytes, now)?;

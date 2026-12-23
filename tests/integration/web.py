@@ -1,4 +1,5 @@
 """Isolated browser, four peers and a hub. Run via c2-restart.sh --web."""
+import json
 import os
 import sys
 import time
@@ -25,7 +26,8 @@ with ExitStack() as stack:
     addr, hub = endpoint(), endpoint()
     identities = []
     n0 = "--n0" in sys.argv
-    for i in range(2 if n0 else 5):
+    matmul = "--matmul" in sys.argv
+    for i in range(2 if n0 or matmul else 5):
         pem = root / f"{i}.pem"
         with listen("pair") as (proc, invite):
             identities.append((approve(proc, invite, pem), pem))
@@ -40,6 +42,25 @@ with ExitStack() as stack:
                for i, (_, pem) in enumerate(identities)]
     ready(len(workers))
     node = identities[0][0]
+    if matmul:
+        peer = identities[1][0]
+        plan = cli("matmul", node, hub, peer)["plan"]
+        assert plan["participants"] == [node, peer]
+        wait_until(lambda s: s["plan"]["state"] == "Prepared")
+        cli("start", plan["id"])
+        cli("start", plan["id"])
+        result = wait_until(lambda s: s["plan"]["state"] in ("Completed", "Failed"))["plan"]
+        assert result["state"] == "Completed" and result["id"] == plan["id"], result
+        g = result["graph"]
+        assert g["shape"] == [4, 8, 7] and g["seed"] == 42 and g["wire_bytes"] == 192
+        assert g["plan_hash"] == plan["graph"]["plan_hash"]
+        assert [r["columns"] for r in g["ranks"]] == [[0, 3], [3, 7]]
+        assert 0 <= g["ranks"][0]["max_abs_error"] <= 9e-5
+        for r in g["ranks"]:
+            assert r["remaining_bytes"] == 0 and 0 < r["peak_bytes"] <= 65536
+            assert r["steps"] == [1, 2, 3] and len(r["output_sha256"]) == 64
+        print(json.dumps(result), flush=True)
+        sys.exit(0)
     if n0:
         sp.run(["python3", "-B", "benchmarks/network/experiment.py", "N0", node, hub,
                 "--peers", "1"], check=True)

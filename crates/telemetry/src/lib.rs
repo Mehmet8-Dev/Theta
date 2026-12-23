@@ -51,6 +51,10 @@ impl Metrics {
         }
         if status == "Completed" {
             let elapsed = p["elapsed_us"].as_array().unwrap();
+            if let Some(total) = p["graph"]["wire_bytes"].as_u64() {
+                self.bytes += total;
+                return;
+            }
             self.bytes += 2 * bytes * elapsed.len() as u64;
             self.rtt = elapsed.last().and_then(Value::as_u64).unwrap_or(0);
         }

@@ -1,6 +1,7 @@
 //! Freeze rank, session and certificate bindings for the life of a single run.
 use anyhow::{Result, ensure};
 use infer_cluster::{Registry, State};
+use infer_coordinator::{self as graph, CAPABILITY, INPUT_BYTES, TENSOR_BUDGET, WIRE_BYTES};
 use infer_core::{NodeId, SessionId};
 use infer_protocol::worker::v1::{command::Action, *};
 use infer_scheduler::{exclusion, select};
@@ -28,13 +29,37 @@ pub struct Plan {
     pins: Vec<Vec<u8>>,
     rounds: u32,
     elapsed: Vec<u64>,
+    graph: Option<ExecutionGraph>,
+    results: [Option<GraphResult>; 2],
 }
 impl Plan {
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
     pub fn new(reg: &Registry, bytes: u64, args: &[&str]) -> Result<Self> {
+        Self::build(reg, bytes, args, None)
+    }
+    pub fn matmul(reg: &Registry, hub: &str, address: &str, peer: &str) -> Result<Self> {
+        Self::build(reg, INPUT_BYTES, &[hub, address, "1"], Some(peer))
+    }
+    fn build(reg: &Registry, bytes: u64, args: &[&str], peer: Option<&str>) -> Result<Self> {
         let mut ranks = select(reg, bytes, Instant::now())?.participants;
+        if let Some(peer) = peer {
+            ensure!(args[0] != peer, "distinct ranks required");
+            ranks.retain(|(node, _)| {
+                let id = hex::encode(node.as_bytes());
+                id == args[0] || id == peer
+            });
+            ensure!(
+                ranks.len() == 2
+                    && ranks.iter().all(|(node, _)| {
+                        let member = &reg.nodes[node];
+                        member.backends.iter().any(|v| v == CAPABILITY)
+                            && member.budget.usable_bytes() >= INPUT_BYTES + TENSOR_BUDGET as u64
+                    }),
+                "two graph-capable ready workers with enough memory required"
+            );
+        }
         ensure!(ranks.len() >= 2, "at least two eligible workers required");
         let mut pins = vec![];
         let (hub, rounds) = match args {
@@ -78,7 +103,9 @@ impl Plan {
             hash.update(node.as_bytes());
             hash.update(session.as_bytes());
         }
-        Ok(Self {
+        let mut plan = Self {
+            graph: None,
+            results: [None, None],
             id,
             ranks,
             bytes,
@@ -95,7 +122,91 @@ impl Plan {
             running: false,
             cancelled: false,
             failed: false,
-        })
+        };
+        if peer.is_some() {
+            let graph = graph::demo(
+                plan.ranks
+                    .iter()
+                    .map(|(_, s)| s.as_bytes().to_vec())
+                    .collect(),
+            );
+            graph::order(&graph)?;
+            plan.graph = Some(graph);
+            plan.hash = graph::digest(&plan.prepare(reg.epoch.get(), 0));
+        }
+        Ok(plan)
+    }
+    fn prepare(&self, epoch: u64, rank: u32) -> Prepare {
+        Prepare {
+            graph: self.graph.clone(),
+            run_id: self.id.clone(),
+            epoch,
+            rank,
+            peers: self.ranks.iter().map(|p| p.0.as_bytes().to_vec()).collect(),
+            timeout_ms: self
+                .deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u32,
+            plan_hash: self.hash.clone(),
+            payload_bytes: self.bytes,
+            hub_addr: self.hub.clone(),
+            certificate_sha256: self.pins.clone(),
+            rounds: self.rounds,
+        }
+    }
+    fn summary(&self) -> Option<Value> {
+        let g = self.graph.as_ref()?;
+        let reports: Vec<_> = self
+            .results
+            .iter()
+            .map(|r| {
+                r.as_ref().map(|r| {
+                    json!({
+                        "columns": [r.column_start, r.column_end],
+                        "steps": r.completed_steps,
+                        "peak_bytes": r.peak_bytes,
+                        "remaining_bytes": r.remaining_bytes,
+                        "max_abs_error": r.max_abs_error,
+                        "output_sha256": hex::encode(&r.output_sha256)
+                    })
+                })
+            })
+            .collect();
+        Some(json!({"kind":"matmul","plan_hash":hex::encode(&self.hash),
+            "seed":g.seed,"shape":[g.rows,g.inner,g.columns],
+            "column_offsets":g.column_offsets,"ranks":reports,"wire_bytes":WIRE_BYTES}))
+    }
+    fn valid_result(&self, r: &Report, rank: u32) -> bool {
+        let Some(g) = &self.graph else {
+            return r.graph_result.is_none()
+                && r.bytes_transferred == self.expected(rank)
+                && r.elapsed_us.len() == if rank == 0 { self.rounds as usize } else { 0 }
+                && r.elapsed_us.iter().all(|v| *v <= 60_000_000);
+        };
+        let Some(result) = &r.graph_result else {
+            return false;
+        };
+        let index = rank as usize;
+        r.elapsed_us.is_empty()
+            && r.bytes_transferred == WIRE_BYTES
+            && result.plan_hash == self.hash
+            && result.output_sha256.len() == 32
+            && result.column_start == g.column_offsets[index]
+            && result.column_end == g.column_offsets[index + 1]
+            && result
+                .completed_steps
+                .iter()
+                .copied()
+                .eq(g.steps.iter().map(|s| s.id))
+            && result.remaining_bytes == 0
+            && (1..=TENSOR_BUDGET as u64).contains(&result.peak_bytes)
+            && if rank == 0 {
+                result
+                    .max_abs_error
+                    .is_some_and(|e| (0.0..=0.00009).contains(&e))
+            } else {
+                result.max_abs_error.is_none()
+            }
     }
     pub fn start(&mut self, id: &str) -> Result<()> {
         ensure!(
@@ -191,6 +302,7 @@ impl Plan {
                 .map(|p| hex::encode(p.0.as_bytes()))
                 .collect(),
             state: self.state(),
+            graph_summary: self.summary().map(|v| v.to_string()),
             elapsed: if self.state() == "Completed" {
                 self.elapsed.clone()
             } else {
@@ -199,7 +311,7 @@ impl Plan {
         })
     }
     pub fn status(&self) -> Value {
-        json!({"id":hex::encode(&self.id),"bytes":self.bytes,"participants":self.ranks.iter().map(|p|hex::encode(p.0.as_bytes())).collect::<Vec<_>>(),
+        json!({"id":hex::encode(&self.id),"graph":self.summary(),"bytes":self.bytes,"participants":self.ranks.iter().map(|p|hex::encode(p.0.as_bytes())).collect::<Vec<_>>(),
             "state":self.state(),"hub":self.hub,"rounds":self.rounds,"elapsed_us":if self.state()=="Completed"{self.elapsed.as_slice()}else{&[]}})
     }
     fn expected(&self, rank: u32) -> u64 {
@@ -241,11 +353,11 @@ impl Plan {
                         if !self.cancelled
                             && self.started.contains(&node)
                             && r.verified
-                            && r.bytes_transferred == self.expected(rank)
-                            && r.elapsed_us.len()
-                                == if rank == 0 { self.rounds as usize } else { 0 }
-                            && r.elapsed_us.iter().all(|v| *v <= 60_000_000)
+                            && self.valid_result(r, rank)
                         {
+                            if let Some(result) = &r.graph_result {
+                                self.results[rank as usize] = Some(result.clone());
+                            }
                             self.finished.insert(node);
                             if rank == 0 {
                                 self.elapsed.clone_from(&r.elapsed_us);
@@ -286,22 +398,7 @@ impl Plan {
             if !self.sent.insert(node) {
                 return None;
             }
-            Action::Prepare(Prepare {
-                graph: None,
-                run_id: self.id.clone(),
-                epoch,
-                rank,
-                peers: self.ranks.iter().map(|p| p.0.as_bytes().to_vec()).collect(),
-                timeout_ms: self
-                    .deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_millis() as u32,
-                plan_hash: self.hash.clone(),
-                payload_bytes: self.bytes,
-                hub_addr: self.hub.clone(),
-                certificate_sha256: self.pins.clone(),
-                rounds: self.rounds,
-            })
+            Action::Prepare(self.prepare(epoch, rank))
         };
         Some(Command {
             action: Some(action),
@@ -415,5 +512,55 @@ mod tests {
         }
         assert_eq!(plan.state(), "Failed");
         assert!(plan.terminal().unwrap().elapsed.is_empty());
+    }
+
+    #[test]
+    fn graph_reports_require_complete_steps_bound_to_the_assigned_slice() {
+        let mut plan = prepared();
+        plan.graph = Some(graph::demo(vec![vec![1; 16], vec![2; 16]]));
+        let good = GraphResult {
+            plan_hash: plan.hash.clone(),
+            completed_steps: vec![1, 2, 3],
+            column_start: 0,
+            column_end: 3,
+            peak_bytes: 2016,
+            remaining_bytes: 0,
+            max_abs_error: Some(1e-7),
+            output_sha256: vec![3; 32],
+        };
+        let mut report = Report {
+            bytes_transferred: WIRE_BYTES,
+            graph_result: Some(good.clone()),
+            ..Default::default()
+        };
+        assert!(plan.valid_result(&report, 0));
+        assert!(!plan.valid_result(&report, 1));
+        for bad in [
+            GraphResult {
+                completed_steps: vec![1, 2, 2],
+                ..good.clone()
+            },
+            GraphResult {
+                plan_hash: vec![1; 32],
+                ..good.clone()
+            },
+            GraphResult {
+                remaining_bytes: 4,
+                ..good.clone()
+            },
+            GraphResult {
+                column_end: 4,
+                ..good.clone()
+            },
+            GraphResult {
+                max_abs_error: Some(f64::NAN),
+                ..good
+            },
+        ] {
+            report.graph_result = Some(bad);
+            assert!(!plan.valid_result(&report, 0));
+        }
+        report.graph_result = None;
+        assert!(!plan.valid_result(&report, 0));
     }
 }
