@@ -10,6 +10,10 @@ message Prepare {
   repeated bytes peers = 5; // Ordered by rank, including the receiving worker.
   fixed64 payload_bytes = 6;
   fixed32 timeout_ms = 7;
+  // Empty for a control-only rehearsal. The hub always owns rank zero.
+  string hub_addr = 8;
+  repeated bytes certificate_sha256 = 9;
+  fixed32 rounds = 10;
 }
 message Start {
   bytes run_id = 1;
@@ -47,4 +51,5 @@ message Report {
   bool verified = 6;
   Phase phase = 7;
   string reason = 8;
+  repeated fixed64 elapsed_us = 9; // hub aggregate round trips, verification excluded
 }

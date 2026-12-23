@@ -125,6 +125,7 @@ impl Plan {
                 timeout_ms: 60000,
                 plan_hash: self.hash.clone(),
                 payload_bytes: self.bytes,
+                ..Default::default()
             })
         };
         Some(Command {

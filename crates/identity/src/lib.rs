@@ -95,7 +95,11 @@ fn issue<T: HasPublic>(
                     .build(&builder.x509v3_context(None, None))?;
                 builder.append_extension(san)?;
             } else {
-                eku.client_auth();
+                eku.client_auth().server_auth();
+                let san = SubjectAlternativeName::new()
+                    .dns("worker.infer")
+                    .build(&builder.x509v3_context(None, None))?;
+                builder.append_extension(san)?;
             }
             builder.append_extension(eku.build()?)?;
         }

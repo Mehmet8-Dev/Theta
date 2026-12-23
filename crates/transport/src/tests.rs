@@ -1,0 +1,97 @@
+use super::*;
+use infer_core::{Epoch, NodeId, RunId};
+use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair};
+
+pub(super) fn cluster(n: usize, size: u64, rounds: u32) -> (Vec<Channel>, Pool) {
+    let mut ca = CertificateParams::default();
+    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let root = KeyPair::generate().unwrap();
+    let ca = ca.self_signed(&root).unwrap();
+    let mut pins = vec![];
+    let mut bundles = vec![];
+    for i in 0..n {
+        let private = KeyPair::generate().unwrap();
+        let mut leaf = CertificateParams::new(vec!["worker.infer".into()]).unwrap();
+        leaf.distinguished_name
+            .push(rcgen::DnType::CommonName, format!("node-{i}"));
+        leaf.extended_key_usages = vec![
+            ExtendedKeyUsagePurpose::ClientAuth,
+            ExtendedKeyUsagePurpose::ServerAuth,
+        ];
+        let cert = leaf.signed_by(&private, &ca, &root).unwrap();
+        pins.push(Sha256::digest(cert.der()).to_vec());
+        bundles.push(format!(
+            "{}{}{}",
+            private.serialize_pem(),
+            cert.pem(),
+            ca.pem()
+        ));
+    }
+    let mut channels = vec![];
+    let pool = Pool::new(2 * (n - 1) as u64 * size);
+    let mut hub = "127.0.0.1:0".parse().unwrap();
+    for (i, pem) in bundles.iter().enumerate() {
+        let p = TransferPlan {
+            run_id: RunId::try_from(&[8; 16][..]).unwrap(),
+            epoch: Epoch::new(4).unwrap(),
+            rank: i as u32,
+            plan_hash: [2; 32],
+            peers: (1..=n)
+                .map(|k| NodeId::try_from(&[k as u8; 16][..]).unwrap())
+                .collect(),
+            payload_bytes: size,
+            timeout_ms: 30000,
+        };
+        let channel = Channel::prepare(
+            p,
+            Route {
+                hub,
+                pins: pins.clone(),
+                rounds,
+            },
+            pem.as_bytes(),
+            &pool,
+        )
+        .unwrap();
+        if i == 0 {
+            hub = channel.endpoint.local_addr().unwrap();
+        }
+        channels.push(channel);
+    }
+    (channels, pool)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn loopback_star_reuses_connections() {
+    for (n, bytes) in [(3, 8192), (2, 16 << 20)] {
+        let (channels, pool) = cluster(n, bytes, 2);
+        let results = try_join_all(channels.into_iter().map(|c| c.run(Duration::from_secs(30))))
+            .await
+            .unwrap();
+        assert_eq!(results[0].len(), 2);
+        assert_eq!(pool.available(), 2 * (n - 1) * bytes as usize);
+    }
+}
+
+#[tokio::test]
+async fn cancellation_and_timeout_release_all_budget() {
+    let (mut channels, pool) = cluster(2, 8192, 1);
+    assert_eq!(pool.available(), 0);
+    assert!(pool.reserve(1).is_err());
+    let pending = tokio::spawn(channels.pop().unwrap().run(Duration::from_secs(5)));
+    tokio::task::yield_now().await;
+    pending.abort();
+    let _ = pending.await;
+    assert_eq!(pool.available(), 8192);
+    let task = channels.pop().unwrap().run(Duration::from_millis(50));
+    assert!(task.await.is_err());
+    assert_eq!(pool.available(), 16384);
+}
+
+#[tokio::test]
+async fn wrong_pin_is_rejected_despite_shared_ca() {
+    let (mut channels, _) = cluster(2, 8192, 1);
+    channels[1].route.pins[0] = vec![0; 32];
+    let result = try_join_all(channels.into_iter().map(|c| c.run(Duration::from_secs(3)))).await;
+    assert!(result.is_err());
+}

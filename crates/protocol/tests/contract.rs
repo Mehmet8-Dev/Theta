@@ -63,6 +63,7 @@ fn validate_transfer_before_admission() {
         peers: vec![vec![1; 16], vec![2; 16]],
         payload_bytes: 8192,
         timeout_ms: 5000,
+        ..Default::default()
     };
     let check = |req: &Prepare| validate_prepare(req, worker.node_id, epoch, worker.budget);
     assert_eq!(check(&plan).unwrap().payload_bytes, 8192);

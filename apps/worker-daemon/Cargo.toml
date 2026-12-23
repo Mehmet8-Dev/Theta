@@ -18,3 +18,4 @@ tonic.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
 hex = "0.4"
+infer-transport = {path="../../crates/transport"}
