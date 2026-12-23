@@ -81,6 +81,16 @@ fn header(
 }
 
 impl MatrixLink {
+    /// Cumulative QUIC datagram payload across this rank's connections.
+    pub fn udp_bytes(&self) -> (u64, u64) {
+        self.peers
+            .values()
+            .map(|c| c.stats())
+            .fold((0, 0), |(tx, rx), s| {
+                (tx + s.udp_tx.bytes, rx + s.udp_rx.bytes)
+            })
+    }
+
     pub async fn send(&self, step: u32, shape: [usize; 2], values: &[f32]) -> Result<()> {
         let p = &self.channel.plan;
         ensure!(

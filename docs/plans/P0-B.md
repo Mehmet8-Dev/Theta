@@ -2,7 +2,7 @@
 
 [Ana plan](../MVP.md) · [GGML çalışma zamanı](../architecture/runtime.md) · [B2–B3 koşu kanıtı](../architecture/matmul.md)
 
-**Sıradaki iş B7.** [B4](../architecture/reduce.md) ve [B5](../architecture/weighted.md) Linux koşularını regresyon testi olarak koru. Fiziksel B5 kabulü A11 profillerini bekliyor.
+**B7 Linux ölçümleri tamamlandı.** [B4](../architecture/reduce.md) ve [B5](../architecture/weighted.md) Linux koşularını regresyon testi olarak koru. Fiziksel B5 kabulü A11 profillerini bekliyor.
 
 ## Bileşenler
 
@@ -16,7 +16,8 @@
 - [x] **B5 · Weighted partitioning** — Sentetik işlem ve ağ maliyetleri, bellek sınırı ve blok hizasıyla dilim seçimi doğrulandı.
 - [ ] **B5 · Fiziksel kabul** — A11 cihaz ölçümleriyle eşit ve ağırlıklı planları karşılaştır.
 - [x] **B6 · Node failure handling** — [Linux süreç testi](../../tests/fault-injection/README.md) dört aşamada kayıp, rezervasyon iadesi ve yeni planla kurtarmayı doğruladı.
-- [ ] **B7 · Collective benchmark** — Broadcast, Reduce ve All-Reduce maliyetlerini ayrı raporla.
+- [x] **B7 · Collective benchmark** — [Linux loopback](../../benchmarks/collectives/README.md) serisinde üç işlem, iki yük ve üç grup boyutunda 3600 tur doğrulandı.
+- [ ] **B7 · Fiziksel kabul** — A12 sonrasında aynı yükleri PC ve Android gruplarında ölç.
 
 ## B4 · İlk uygulama ve test sırası
 

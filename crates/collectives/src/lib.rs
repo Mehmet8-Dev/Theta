@@ -64,21 +64,33 @@ fn reduce(
     count: usize,
     parts: impl IntoIterator<Item = (usize, Vec<f32>)>,
 ) -> Result<[f32; M * N]> {
+    let mut y = [0.; M * N];
+    reduce_into(count, parts, &mut y)?;
+    Ok(y)
+}
+
+/// Sum complete, equally sized contributions in rank order.
+pub fn reduce_into(
+    count: usize,
+    parts: impl IntoIterator<Item = (usize, Vec<f32>)>,
+    y: &mut [f32],
+) -> Result<()> {
+    ensure!(count > 0 && !y.is_empty(), "empty reduction");
     let mut slots = vec![None; count];
     for (rank, part) in parts {
-        ensure!(part.len() == M * N, "wrong contribution size");
+        ensure!(part.len() == y.len(), "wrong contribution size");
         let slot = slots.get_mut(rank).context("rank outside group")?;
         ensure!(slot.is_none(), "duplicate contribution");
         *slot = Some(part);
     }
-    let mut y = [0f32; M * N];
+    y.fill(0.);
     for slot in slots {
         for (acc, value) in y.iter_mut().zip(slot.context("missing contribution")?) {
             *acc += value;
             ensure!(acc.is_finite(), "non-finite sum");
         }
     }
-    Ok(y)
+    Ok(())
 }
 
 fn gather(shards: impl IntoIterator<Item = (Range<usize>, Vec<f32>)>) -> Result<[f32; M * N]> {

@@ -943,6 +943,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "infer-coordinator",
+ "infer-core",
  "infer-cpu",
  "infer-protocol",
  "infer-tensor",

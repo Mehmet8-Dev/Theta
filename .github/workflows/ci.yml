@@ -28,6 +28,9 @@ jobs:
       - run: tests/integration/c2-restart.sh --sum
       - run: tests/integration/c2-restart.sh --weighted
       - run: tests/integration/c2-restart.sh --faults
+      - run: python3 -B -m unittest discover -s benchmarks/collectives
+      - run: cargo build --locked -p infer-collectives --example collective-bench
+      - run: python3 -B benchmarks/collectives/run.py --debug --sizes 8192 --warmup 1 --samples 2
       - uses: actions/setup-node@v4
         with:
           node-version: 22

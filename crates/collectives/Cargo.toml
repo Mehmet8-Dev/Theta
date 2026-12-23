@@ -21,3 +21,10 @@ tokio.workspace = true
 
 [features]
 fault-injection = []
+
+[dev-dependencies]
+infer-core.workspace = true
+
+[[example]]
+name = "collective-bench"
+path = "../../benchmarks/collectives/rank.rs"
