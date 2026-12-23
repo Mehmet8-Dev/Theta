@@ -34,11 +34,10 @@ impl Pool {
         self.0.available_permits()
     }
     fn reserve(&self, bytes: u64) -> Result<OwnedSemaphorePermit> {
-        Ok(self
-            .0
+        self.0
             .clone()
             .try_acquire_many_owned(bytes.try_into()?)
-            .context("buffer budget exhausted")?)
+            .context("buffer budget exhausted")
     }
 }
 

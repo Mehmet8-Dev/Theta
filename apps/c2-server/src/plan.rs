@@ -1,4 +1,5 @@
-//! P0 permits one in-memory reservation. No Start or data transfer before A5.
+//! Freeze rank, session and certificate bindings for the life of a single run.
+use anyhow::{Result, ensure};
 use infer_cluster::{Registry, State};
 use infer_core::{NodeId, SessionId};
 use infer_protocol::worker::v1::{command::Action, *};
@@ -18,20 +19,61 @@ pub struct Plan {
     deadline: Instant,
     sent: BTreeSet<NodeId>,
     ready: BTreeSet<NodeId>,
+    started: BTreeSet<NodeId>,
+    finished: BTreeSet<NodeId>,
     cancelled: bool,
+    failed: bool,
+    running: bool,
+    hub: String,
+    pins: Vec<Vec<u8>>,
+    rounds: u32,
+    elapsed: Vec<u64>,
 }
 impl Plan {
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
-    pub fn new(reg: &Registry, bytes: u64) -> anyhow::Result<Self> {
-        let ranks = select(reg, bytes, Instant::now())?.participants;
-        anyhow::ensure!(ranks.len() >= 2, "at least two eligible workers required");
+    pub fn new(reg: &Registry, bytes: u64, args: &[&str]) -> Result<Self> {
+        let mut ranks = select(reg, bytes, Instant::now())?.participants;
+        ensure!(ranks.len() >= 2, "at least two eligible workers required");
+        let mut pins = vec![];
+        let (hub, rounds) = match args {
+            [] => (String::new(), 0u32),
+            [node, address, rounds] => {
+                let addr = address.parse::<std::net::SocketAddr>()?;
+                ensure!(
+                    addr.port() != 0 && !addr.ip().is_unspecified() && !addr.ip().is_multicast(),
+                    "invalid hub"
+                );
+                let rounds = rounds.parse::<u32>()?;
+                ensure!((1..=1000).contains(&rounds), "round count must be 1..1000");
+                let index = ranks
+                    .iter()
+                    .position(|(id, _)| hex::encode(id.as_bytes()) == *node)
+                    .ok_or_else(|| anyhow::anyhow!("hub unavailable"))?;
+                ranks.swap(0, index);
+                ensure!(
+                    reg.nodes[&ranks[0].0].budget.usable_bytes()
+                        >= bytes * (ranks.len() as u64 - 1),
+                    "hub budget exceeded"
+                );
+                for (id, _) in &ranks {
+                    pins.push(hex::decode(&reg.nodes[id].fingerprint)?);
+                }
+                (addr.to_string(), rounds)
+            }
+            _ => anyhow::bail!("plan BYTES [HUB_NODE IP:PORT ROUNDS]"),
+        };
         let id = hex::decode(infer_identity::random::<16>()?)?;
         let mut hash = Sha256::new();
         hash.update(&id);
         hash.update(reg.epoch.get().to_be_bytes());
         hash.update(bytes.to_be_bytes());
+        hash.update(hub.as_bytes());
+        hash.update(rounds.to_be_bytes());
+        for pin in &pins {
+            hash.update(pin);
+        }
         for (node, session) in &ranks {
             hash.update(node.as_bytes());
             hash.update(session.as_bytes());
@@ -41,42 +83,128 @@ impl Plan {
             ranks,
             bytes,
             hash: hash.finalize().to_vec(),
+            hub,
+            pins,
+            rounds,
             deadline: Instant::now() + Duration::from_secs(60),
             sent: BTreeSet::new(),
             ready: BTreeSet::new(),
+            started: BTreeSet::new(),
+            finished: BTreeSet::new(),
+            elapsed: vec![],
+            running: false,
             cancelled: false,
+            failed: false,
         })
     }
-    pub fn cancel(&mut self, id: &str) -> anyhow::Result<()> {
-        anyhow::ensure!(hex::encode(&self.id) == id, "incorrect plan ID");
-        self.cancelled = true;
+    pub fn start(&mut self, id: &str) -> Result<()> {
+        ensure!(
+            hex::encode(&self.id) == id && self.rounds > 0,
+            "invalid data plan"
+        );
+        if self.running {
+            return Ok(());
+        }
+        ensure!(self.state() == "Prepared", "not prepared");
+        self.running = true;
         Ok(())
     }
+    pub fn cancel(&mut self, id: &str) -> Result<()> {
+        ensure!(hex::encode(&self.id) == id, "incorrect plan ID");
+        if !self.done() {
+            self.cancelled = true;
+        }
+        Ok(())
+    }
+    fn abort(&mut self) {
+        if !self.cancelled {
+            self.failed = true;
+        }
+        self.cancelled = true;
+    }
     pub fn reconcile(&mut self, reg: &Registry, now: Instant) {
+        if self.done() {
+            return;
+        }
+        let mut invalid = now >= self.deadline;
         for &(id, sid) in &self.ranks {
             let Some(m) = reg.nodes.get(&id) else {
-                self.cancelled = true;
                 self.sent.remove(&id);
+                invalid = true;
                 continue;
             };
             if m.session != sid || matches!(m.state(now), State::Offline | State::Revoked) {
-                self.cancelled = true;
+                invalid = true;
                 self.sent.remove(&id);
             }
             if exclusion(m, self.bytes, now).is_some() {
-                self.cancelled = true;
+                invalid = true;
             }
         }
-        if now >= self.deadline {
-            self.cancelled = true;
+        if invalid {
+            self.abort()
         }
     }
     pub fn done(&self) -> bool {
-        self.cancelled && self.sent.is_empty()
+        if self.cancelled {
+            self.sent.is_empty()
+        } else {
+            self.finished.len() == self.ranks.len()
+        }
+    }
+    fn state(&self) -> &'static str {
+        if self.cancelled {
+            if !self.sent.is_empty() {
+                "Cancelling"
+            } else if self.failed {
+                "Failed"
+            } else {
+                "Cancelled"
+            }
+        } else if self.done() {
+            "Completed"
+        } else if self.running {
+            "Running"
+        } else if self.ready.len() == self.ranks.len() {
+            "Prepared"
+        } else {
+            "Preparing"
+        }
+    }
+    pub fn terminal(&self) -> Option<infer_storage::postgres::Outcome> {
+        if self.rounds == 0 || !self.done() {
+            return None;
+        }
+        Some(infer_storage::postgres::Outcome {
+            id: hex::encode(&self.id),
+            hash: self.hash.clone(),
+            bytes: self.bytes as i64,
+            members: self
+                .ranks
+                .iter()
+                .map(|p| hex::encode(p.0.as_bytes()))
+                .collect(),
+            state: self.state(),
+            elapsed: if self.state() == "Completed" {
+                self.elapsed.clone()
+            } else {
+                vec![]
+            },
+        })
     }
     pub fn status(&self) -> Value {
         json!({"id":hex::encode(&self.id),"bytes":self.bytes,"participants":self.ranks.iter().map(|p|hex::encode(p.0.as_bytes())).collect::<Vec<_>>(),
-        "state":if self.done(){"Cancelled"}else if self.cancelled{"Cancelling"}else if self.ready.len()==self.ranks.len(){"Prepared"}else{"Preparing"}})
+            "state":self.state(),"hub":self.hub,"rounds":self.rounds,"elapsed_us":if self.state()=="Completed"{self.elapsed.as_slice()}else{&[]}})
+    }
+    fn expected(&self, rank: u32) -> u64 {
+        self.bytes
+            * self.rounds as u64
+            * 2
+            * if rank == 0 {
+                self.ranks.len() as u64 - 1
+            } else {
+                1
+            }
     }
     pub fn advance(
         &mut self,
@@ -85,7 +213,13 @@ impl Plan {
         epoch: u64,
         report: Option<&Report>,
     ) -> Option<Command> {
+        if self.done() {
+            return None;
+        }
         let rank = self.ranks.iter().position(|p| *p == (node, session))? as u32;
+        if self.finished.contains(&node) {
+            return None;
+        }
         if let Some(r) = report {
             if r.epoch == epoch
                 && r.run_id == self.id
@@ -96,9 +230,29 @@ impl Plan {
                     Phase::Ready => {
                         self.ready.insert(node);
                     }
-                    Phase::Cancelled | Phase::Rejected | Phase::Failed => {
-                        self.cancelled = true;
+                    Phase::Completed => {
                         self.sent.remove(&node);
+                        if !self.cancelled
+                            && self.started.contains(&node)
+                            && r.verified
+                            && r.bytes_transferred == self.expected(rank)
+                            && r.elapsed_us.len()
+                                == if rank == 0 { self.rounds as usize } else { 0 }
+                            && r.elapsed_us.iter().all(|v| *v <= 60_000_000)
+                        {
+                            self.finished.insert(node);
+                            if rank == 0 {
+                                self.elapsed.clone_from(&r.elapsed_us);
+                            }
+                        } else {
+                            self.abort();
+                        }
+                        return None;
+                    }
+                    Phase::Cancelled | Phase::Rejected | Phase::Failed => {
+                        self.abort();
+                        self.sent.remove(&node);
+                        return None;
                     }
                     _ => {}
                 }
@@ -113,6 +267,15 @@ impl Plan {
                 epoch,
                 reason: "reservation ended".into(),
             })
+        } else if self.running {
+            if !self.started.insert(node) {
+                return None;
+            }
+            Action::Start(Start {
+                run_id: self.id.clone(),
+                epoch,
+                plan_hash: self.hash.clone(),
+            })
         } else {
             if !self.sent.insert(node) {
                 return None;
@@ -122,14 +285,128 @@ impl Plan {
                 epoch,
                 rank,
                 peers: self.ranks.iter().map(|p| p.0.as_bytes().to_vec()).collect(),
-                timeout_ms: 60000,
+                timeout_ms: self
+                    .deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis() as u32,
                 plan_hash: self.hash.clone(),
                 payload_bytes: self.bytes,
-                ..Default::default()
+                hub_addr: self.hub.clone(),
+                certificate_sha256: self.pins.clone(),
+                rounds: self.rounds,
             })
         };
         Some(Command {
             action: Some(action),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use infer_core::{BootId, Budget, Epoch, Registration};
+
+    fn prepared() -> Plan {
+        let now = Instant::now();
+        let mut reg = Registry::new(Epoch::new(3).unwrap());
+        for i in 1..=2 {
+            let id = NodeId::try_from(&[i; 16][..]).unwrap();
+            let session = SessionId::try_from(&[i; 16][..]).unwrap();
+            let budget = Budget {
+                available_bytes: 16384,
+                user_limit_bytes: 16384,
+                reserve_bytes: 0,
+            };
+            reg.register(
+                Registration {
+                    node_id: id,
+                    boot_id: BootId::try_from(&[i; 16][..]).unwrap(),
+                    budget,
+                    cpu_threads: 2,
+                },
+                session,
+                hex::encode([i; 32]),
+                vec![],
+                now,
+            );
+            reg.pulse(id, session, 1, budget, Default::default(), now)
+                .unwrap();
+        }
+        let mut plan =
+            Plan::new(&reg, 8192, &[&hex::encode([1; 16]), "127.0.0.1:4444", "1"]).unwrap();
+        let id = hex::encode(&plan.id);
+        assert!(plan.start(&id).is_err());
+        for (i, (node, sid)) in plan.ranks.clone().into_iter().enumerate() {
+            plan.advance(node, sid, 3, None).unwrap();
+            let r = Report {
+                run_id: plan.id.clone(),
+                rank: i as u32,
+                epoch: 3,
+                phase: Phase::Ready as i32,
+                ..Default::default()
+            };
+            plan.advance(node, sid, 3, Some(&r));
+        }
+        plan.start(&id).unwrap();
+        plan.start(&id).unwrap();
+        for (node, sid) in plan.ranks.clone() {
+            assert!(matches!(
+                plan.advance(node, sid, 3, None).unwrap().action,
+                Some(Action::Start(_))
+            ));
+            assert!(plan.advance(node, sid, 3, None).is_none());
+        }
+        plan
+    }
+    #[test]
+    fn late_results_cannot_undo_cancellation() {
+        let mut plan = prepared();
+        let id = hex::encode(&plan.id);
+        plan.cancel(&id).unwrap();
+        plan.cancel(&id).unwrap();
+        for (i, (node, sid)) in plan.ranks.clone().into_iter().enumerate() {
+            let r = Report {
+                run_id: plan.id.clone(),
+                rank: i as u32,
+                epoch: 3,
+                phase: Phase::Cancelled as i32,
+                ..Default::default()
+            };
+            plan.advance(node, sid, 3, Some(&r));
+        }
+        assert_eq!(plan.state(), "Cancelled");
+        let late = Report {
+            run_id: plan.id.clone(),
+            epoch: 3,
+            phase: Phase::Completed as i32,
+            verified: true,
+            elapsed_us: vec![42],
+            bytes_transferred: 16384,
+            ..Default::default()
+        };
+        let (hub, sid) = plan.ranks[0];
+        assert!(plan.advance(hub, sid, 3, Some(&late)).is_none());
+        assert_eq!(plan.state(), "Cancelled");
+        assert!(plan.terminal().unwrap().elapsed.is_empty());
+    }
+    #[test]
+    fn unverified_completion_cannot_succeed() {
+        let mut plan = prepared();
+        for (i, (node, sid)) in plan.ranks.clone().into_iter().enumerate() {
+            let r = Report {
+                run_id: plan.id.clone(),
+                rank: i as u32,
+                epoch: 3,
+                phase: Phase::Completed as i32,
+                verified: i == 0,
+                elapsed_us: if i == 0 { vec![42] } else { vec![] },
+                bytes_transferred: 16384,
+                ..Default::default()
+            };
+            plan.advance(node, sid, 3, Some(&r));
+        }
+        assert_eq!(plan.state(), "Failed");
+        assert!(plan.terminal().unwrap().elapsed.is_empty());
     }
 }

@@ -1,4 +1,4 @@
-//! P0 worker: register, report fresh Linux resources and reserve a plan until cancelled.
+//! P0 worker: keep the control loop responsive during bounded QUIC benchmarks.
 use anyhow::{Context, Result, ensure};
 use infer_core::{Epoch, NodeId, PROTOCOL_MAJOR, TransferPlan};
 use infer_identity::{Credentials, enrolled_root, random};
@@ -6,6 +6,7 @@ use infer_protocol::{
     cluster::v1::{cluster_service_client::ClusterServiceClient, *},
     worker::v1::{command::Action, *},
 };
+use infer_transport::{Channel as DataChannel, Pool, Route};
 use std::{env, fs, path::Path, time::Duration};
 use tokio::{
     sync::mpsc,
@@ -13,7 +14,17 @@ use tokio::{
 };
 use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
 
+struct Pending {
+    plan: TransferPlan,
+    until: Instant,
+    channel: Option<DataChannel>,
+    rounds: u32,
+    reserved: u64,
+}
 struct Worker {
+    pem: Vec<u8>,
+    hub: Option<std::net::SocketAddr>,
+    pool: Pool,
     node: NodeId,
     boot: Vec<u8>,
     channel: Endpoint,
@@ -29,6 +40,45 @@ impl Worker {
             user_limit_bytes: b.user_limit_bytes,
             reserve_bytes: b.reserve_bytes,
         }
+    }
+    fn prepare(&self, plan: TransferPlan, req: &Prepare, budget: &Budget) -> Result<Pending> {
+        let until = Instant::now() + Duration::from_millis(plan.timeout_ms.into());
+        let mut reserved = plan.payload_bytes;
+        let channel = if req.hub_addr.is_empty() {
+            ensure!(
+                req.rounds == 0 && req.certificate_sha256.is_empty(),
+                "incomplete route"
+            );
+            None
+        } else {
+            let hub = req.hub_addr.parse()?;
+            if plan.rank == 0 {
+                ensure!(self.hub == Some(hub), "hub address not enabled locally");
+            }
+            reserved = infer_transport::required(&plan)?;
+            ensure!(
+                reserved <= infer_core::Budget::from(budget).usable_bytes(),
+                "insufficient buffer budget"
+            );
+            let route = Route {
+                hub,
+                pins: req.certificate_sha256.clone(),
+                rounds: req.rounds,
+            };
+            Some(DataChannel::prepare(
+                plan.clone(),
+                route,
+                &self.pem,
+                &self.pool,
+            )?)
+        };
+        Ok(Pending {
+            plan,
+            until,
+            channel,
+            rounds: req.rounds,
+            reserved,
+        })
     }
     async fn session(&self) -> Result<()> {
         let mut client = ClusterServiceClient::new(self.channel.connect().await?);
@@ -59,7 +109,8 @@ impl Worker {
         .await??
         .into_inner();
         eprintln!("registered epoch={}", epoch.get());
-        let mut held: Option<(TransferPlan, Instant)> = None;
+        let mut held: Option<Pending> = None;
+        let mut transfer = tokio::task::JoinSet::<Result<Vec<u64>>>::new();
         let mut report = None;
         for seq in 1u64.. {
             let budget = self.resources();
@@ -69,13 +120,26 @@ impl Worker {
                 charging,
                 temperature_millicelsius: infer_resource_manager::temperature(),
             };
-            if let Some((p, until)) = &held {
-                if *until <= Instant::now()
-                    || infer_core::Budget::from(&budget)
-                        .check_payload(p.payload_bytes)
-                        .is_err()
+            if let Some(job) = &held {
+                if job.until <= Instant::now()
+                    || job.reserved > infer_core::Budget::from(&budget).usable_bytes()
                 {
-                    report = Some(reply(p, seq, Phase::Failed));
+                    transfer.shutdown().await;
+                    report = Some(reply(&job.plan, seq, Phase::Failed));
+                    held = None;
+                } else if let Some(result) = transfer.try_join_next() {
+                    let mut outcome = reply(&job.plan, seq, Phase::Failed);
+                    match result {
+                        Ok(Ok(samples)) => {
+                            outcome.phase = Phase::Completed as i32;
+                            outcome.verified = true;
+                            outcome.bytes_transferred = job.reserved * 2 * job.rounds as u64;
+                            outcome.elapsed_us = samples;
+                        }
+                        Ok(Err(e)) => eprintln!("QUIC transfer failed: {e}"),
+                        Err(_) => eprintln!("transfer task interrupted"),
+                    }
+                    report = Some(outcome);
                     held = None;
                 }
             }
@@ -99,22 +163,41 @@ impl Worker {
                     let plan =
                         infer_protocol::validate_prepare(&req, self.node, epoch, (&budget).into())?;
                     ensure!(held.is_none(), "already reserved");
-                    eprintln!("prepared rank={}", plan.rank);
-                    report = Some(reply(&plan, seq + 1, Phase::Ready));
-                    let until = Instant::now() + Duration::from_millis(plan.timeout_ms.into());
-                    held = Some((plan, until));
-                }
-                Some(Action::Cancel(cancel)) => {
-                    epoch.require(cancel.epoch)?;
-                    if let Some((p, _)) = &held {
-                        if cancel.run_id == p.run_id.as_bytes() {
-                            report = Some(reply(p, seq + 1, Phase::Cancelled));
-                            held = None;
-                            eprintln!("cancelled");
+                    match self.prepare(plan.clone(), &req, &budget) {
+                        Ok(job) => {
+                            report = Some(reply(&plan, seq + 1, Phase::Ready));
+                            held = Some(job);
+                        }
+                        Err(e) => {
+                            eprintln!("reservation rejected: {e}");
+                            report = Some(reply(&plan, seq + 1, Phase::Rejected));
                         }
                     }
                 }
-                Some(Action::Start(_)) => anyhow::bail!("data plane not enabled"),
+                Some(Action::Cancel(cancel)) => {
+                    epoch.require(cancel.epoch)?;
+                    if let Some(job) = &held {
+                        if cancel.run_id == job.plan.run_id.as_bytes() {
+                            transfer.shutdown().await;
+                            report = Some(reply(&job.plan, seq + 1, Phase::Cancelled));
+                            held = None;
+                        }
+                    }
+                }
+                Some(Action::Start(start)) => {
+                    epoch.require(start.epoch)?;
+                    let job = held.as_mut().context("start without a reservation")?;
+                    ensure!(
+                        job.plan.run_id.as_bytes() == start.run_id.as_slice()
+                            && job.plan.plan_hash == start.plan_hash.as_slice(),
+                        "plan mismatch"
+                    );
+                    if let Some(channel) = job.channel.take() {
+                        transfer.spawn(
+                            channel.run(job.until.saturating_duration_since(Instant::now())),
+                        );
+                    }
+                }
                 None => {}
             }
             sleep(Duration::from_millis(session.heartbeat_ms.into())).await;
@@ -148,16 +231,23 @@ async fn main() -> Result<()> {
     let tls = ClientTlsConfig::new()
         .domain_name("c2.infer")
         .ca_certificate(Certificate::from_pem(enrolled_root(&pem)?))
-        .identity(Identity::from_pem(cred.cert.to_pem()?, pem));
+        .identity(Identity::from_pem(cred.cert.to_pem()?, pem.clone()));
     let channel =
         Endpoint::from_shared(format!("https://{}", addr.parse::<std::net::SocketAddr>()?))?
             .connect_timeout(Duration::from_secs(5))
             .tls_config(tls)?;
+    let limit = bytes("WORKER_LIMIT_MIB", 256)?;
     let worker = Worker {
+        pool: Pool::new(limit),
+        pem,
+        hub: env::var("WORKER_QUIC_ADDR")
+            .ok()
+            .map(|s| s.parse())
+            .transpose()?,
         node,
         boot: hex::decode(random::<16>()?)?,
         channel,
-        limit: bytes("WORKER_LIMIT_MIB", 256)?,
+        limit,
         reserve: bytes("WORKER_RESERVE_MIB", 16)?,
     };
     loop {

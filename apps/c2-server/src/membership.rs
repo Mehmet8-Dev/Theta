@@ -33,6 +33,7 @@ struct Group {
     registry: Registry,
     leases: BTreeMap<NodeId, (Gateway, Lease)>,
     plan: Option<Plan>,
+    recorded: Option<String>,
 }
 impl Group {
     fn reconcile(&mut self) {
@@ -49,14 +50,25 @@ impl Group {
             .map_or(8192, Plan::bytes);
         match input.split_whitespace().collect::<Vec<_>>().as_slice() {
             ["nodes"] => {}
-            ["plan", size] => {
+            ["plan", size, args @ ..] => {
                 bytes = size.parse()?;
                 anyhow::ensure!(
                     self.plan.as_ref().is_none_or(Plan::done),
                     "reservation active"
                 );
-                self.plan = Some(Plan::new(&self.registry, bytes)?);
+                if let Some(outcome) = self.plan.as_ref().and_then(Plan::terminal) {
+                    anyhow::ensure!(
+                        self.recorded.as_ref() == Some(&outcome.id),
+                        "previous result pending"
+                    );
+                }
+                self.plan = Some(Plan::new(&self.registry, bytes, args)?);
             }
+            ["start", id] => self
+                .plan
+                .as_mut()
+                .ok_or_else(|| anyhow::anyhow!("no plan"))?
+                .start(id)?,
             ["cancel", id] => self
                 .plan
                 .as_mut()
@@ -270,6 +282,29 @@ impl ClusterService for Service {
 }
 
 impl Service {
+    async fn persist(&self) -> super::Result<()> {
+        let outcome = {
+            let g = self.group.lock().await;
+            let Some(o) = g.plan.as_ref().and_then(Plan::terminal) else {
+                return Ok(());
+            };
+            if g.recorded.as_ref() == Some(&o.id) {
+                return Ok(());
+            }
+            o
+        };
+        self.db.finish_run(self.epoch as i64, &outcome).await?;
+        let mut group = self.group.lock().await;
+        if group
+            .plan
+            .as_ref()
+            .and_then(Plan::terminal)
+            .is_some_and(|current| current.id == outcome.id)
+        {
+            group.recorded = Some(outcome.id);
+        }
+        Ok(())
+    }
     async fn recheck(&self) -> super::Result<()> {
         // Invalidate even a silent stream when credentials change.
         loop {
@@ -295,6 +330,7 @@ impl Service {
                 }
             }
             self.group.lock().await.reconcile();
+            self.persist().await?;
         }
     }
     async fn admin(&self, listener: tokio::net::UnixListener) -> super::Result<()> {
@@ -307,11 +343,19 @@ impl Service {
                 let result = if input.len() > 256 || self.check().is_err() {
                     json!({"error":"unavailable"})
                 } else {
-                    self.group
+                    if self.persist().await.is_err() {
+                        return Err(std::io::Error::other("result unavailable"));
+                    }
+                    let data = self
+                        .group
                         .lock()
                         .await
                         .admin(&input)
-                        .unwrap_or_else(|e| json!({"error":e.to_string()}))
+                        .unwrap_or_else(|e| json!({"error":e.to_string()}));
+                    if self.persist().await.is_err() {
+                        return Err(std::io::Error::other("result unavailable"));
+                    }
+                    data
                 };
                 stream.write_all(result.to_string().as_bytes()).await
             };
@@ -352,6 +396,7 @@ pub async fn run(
             registry: Registry::new(Epoch::new(epoch as u64)?),
             leases: BTreeMap::new(),
             plan: None,
+            recorded: None,
         })),
     };
     let socket = dir.join("control.sock");

@@ -2,6 +2,8 @@
 #[cfg(feature = "postgres")]
 pub mod postgres {
     mod enrollment;
+    mod outcome;
+    pub use outcome::Outcome;
     use sqlx::{Error, PgPool, postgres::PgPoolOptions};
     use std::time::Duration;
     #[derive(Clone)]
