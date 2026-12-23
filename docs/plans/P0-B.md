@@ -2,7 +2,7 @@
 
 [Ana plan](../MVP.md) · [GGML çalışma zamanı](../architecture/runtime.md) · [B2–B3 koşu kanıtı](../architecture/matmul.md)
 
-**Sıradaki iş B6.** [B4](../architecture/reduce.md) ve [B5](../architecture/weighted.md) Linux koşularını regresyon testi olarak koru. Fiziksel B5 kabulü A11 profillerini bekliyor.
+**Sıradaki iş B7.** [B4](../architecture/reduce.md) ve [B5](../architecture/weighted.md) Linux koşularını regresyon testi olarak koru. Fiziksel B5 kabulü A11 profillerini bekliyor.
 
 ## Bileşenler
 
@@ -15,7 +15,7 @@
 - [x] **B4 · All-Reduce** — 2, 3 ve 5 rank gruplarında her katılımcı toplamı doğruladı.
 - [x] **B5 · Weighted partitioning** — Sentetik işlem ve ağ maliyetleri, bellek sınırı ve blok hizasıyla dilim seçimi doğrulandı.
 - [ ] **B5 · Fiziksel kabul** — A11 cihaz ölçümleriyle eşit ve ağırlıklı planları karşılaştır.
-- [ ] **B6 · Node failure handling** — Hesap ve toplama sırasında kaybolan rank'ın grubunu güvenli biçimde durdur.
+- [x] **B6 · Node failure handling** — [Linux süreç testi](../../tests/fault-injection/README.md) dört aşamada kayıp, rezervasyon iadesi ve yeni planla kurtarmayı doğruladı.
 - [ ] **B7 · Collective benchmark** — Broadcast, Reduce ve All-Reduce maliyetlerini ayrı raporla.
 
 ## B4 · İlk uygulama ve test sırası
@@ -36,4 +36,4 @@
 | B6 · `tests/fault-injection` | B4 | Hazırlık, matmul, Reduce ve son dağıtımda birer kopma yarat. Tek terminal kayıt oluşmalı. Eski paketler yeni plana girmemeli. Etkin rezervasyon başlangıç değerine dönmeli. |
 | B7 · `benchmarks/collectives` | B4–B6, fiziksel seri için A12 | PC loopback, PC + bir Android ve uygun çoklu gruplarda aynı yükleri çalıştır. İşlem başına p50/p95/p99, taşınan byte, hata paydası ve tepe bellek raporla. U8 ağ deneyini referans olarak ayrı tut. |
 
-**Regresyon** — Depo kökünde `cargo test --locked -p infer-coordinator -p infer-collectives -p infer-cpu -p infer-tensor -p infer-transport` ve `tests/integration/c2-restart.sh --matmul` B1–B3'ü denetler. B4 için `tests/integration/c2-restart.sh --sum`, B5 için `tests/integration/c2-restart.sh --weighted` çalıştır.
+**Regresyon** — Depo kökünde `cargo test --locked -p infer-coordinator -p infer-collectives -p infer-cpu -p infer-tensor -p infer-transport` ve `tests/integration/c2-restart.sh --matmul` B1–B3'ü denetler. B4 için `tests/integration/c2-restart.sh --sum`, B5 için `tests/integration/c2-restart.sh --weighted` ve B6 için `tests/integration/c2-restart.sh --faults` çalıştır.
