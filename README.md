@@ -4,7 +4,7 @@ Yerel ağdaki cihazlarla dağıtık AI inference.
 
 Bir PC ile üç Android telefon ve bir tableti aynı yerel ağda kullanan, GGML tabanlı özel inference runtime'ı için çalışma alanı. PC, C2 sunucusunu ve ayrı bir worker sürecini barındırır. Yönetim CLI veya yerel React paneli üzerinden yapılır.
 
-**[P0 açık](docs/MVP.md).** Linux süreçleri arasında gRPC kontrolü, mTLS ile QUIC aktarımı, iptal ve PostgreSQL geçmişi çalışıyor. Android ARM64 debug paketi üretildi. Fiziksel Android ve Wi-Fi deneyleri bekliyor. Bu aşamanın yükü sentetik U8 verisi. GGML ile model çalıştırma [sonraki aşamada](docs/architecture/runtime.md).
+**[P0 açık](docs/MVP.md).** Linux süreçleri arasında gRPC kontrolü, mTLS ile QUIC aktarımı, iptal ve PostgreSQL geçmişi çalışıyor. Android ARM64 debug paketi üretildi. Fiziksel Android ve Wi-Fi deneyleri bekliyor. Ağ deneyleri sentetik U8 verisi taşıyor. [B1](docs/architecture/runtime.md#b1--yerel-f32-çarpımı) ile tek cihazda GGML F32 matris çarpımı çalışıyor. Dağıtık hesaplama ve model çalıştırma henüz açık.
 
 ## Başlangıç
 
@@ -25,9 +25,11 @@ Bir PC ile üç Android telefon ve bir tableti aynı yerel ağda kullanan, GGML 
 
 ## Derleme ve test
 
-Depo kökünde Rust 1.88 veya uyumlu daha yeni bir sürüm ve bir sistem bağlayıcısı, pkg-config ve OpenSSL geliştirme dosyaları ile çalıştır.
+Depo kökünde Rust 1.88 veya uyumlu daha yeni bir sürüm ve bir sistem bağlayıcısı, pkg-config ve OpenSSL geliştirme dosyaları ile çalıştır. GGML için CMake, Make ve C/C++ derleyicileri gerekir. İlk derlemeden önce ve GGML sürümü değiştiğinde sabitlenmiş alt modülü al.
 
 ```sh
+git submodule update --init third_party/ggml
+cargo test --locked -p infer-tensor -p infer-cpu
 cargo fmt --all --check
 cargo check --workspace --all-targets --all-features --locked
 cargo test --workspace --all-features --locked

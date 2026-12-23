@@ -13,7 +13,7 @@
 | backends/cpu, cuda, vulkan | aynı GGML revizyonunun cihaz yetenekleri ve buffer yönetimi |
 | [llama.cpp](https://github.com/ggml-org/llama.cpp) | mimari ve tokenizer davranışı için kaynak okuma, bağımsız referans çıktısı |
 
-llama.cpp sunucusu veya RPC katmanı ürünün zorunlu bağımlılığı olmayacak. İlk entegrasyonda GGML commit'i, derleyici seçenekleri, desteklenen backend'ler ve llama.cpp referans commit'i kayda alınır. Kaynak taşınırsa lisans, telif bildirimi ve dosya kökeni incelenip korunur. Bu iskelet üçüncü taraf kodu içermez.
+llama.cpp sunucusu veya RPC katmanı ürünün zorunlu bağımlılığı olmayacak. İlk entegrasyonda GGML commit'i, derleyici seçenekleri, desteklenen backend'ler ve llama.cpp referans commit'i kayda alınır. Kaynak taşınırsa lisans, telif bildirimi ve dosya kökeni incelenip korunur. GGML, kendi [MIT lisansını](https://github.com/ggml-org/ggml/blob/1b7fc2e968acd728a254926a97e673ce375e0942/LICENSE) koruyan bir Git alt modülüdür. llama.cpp referans sürümü C1'de modelle birlikte sabitlenecek.
 
 ## R1 · Yerel doğruluk referansı
 
@@ -42,3 +42,30 @@ Bir rank koparsa etkilenen grup durur. Parça hash'i, plan sürümü, katman, to
 ## R4 · Strateji kararı
 
 PC CPU+GPU referansını aynı GGUF, context, prompt ve üretim uzunluğu ile kıyasla. TTFT, tokenlar arası p95 gecikme, üretim hızı ve doruk bellek ayrı raporlanır. Tensor paralelliği öncelikli deneydir. PC'ye sığmayan modelin çalışabilmesi kapasite kazanımıdır. Hız iddiası yalnızca iki tarafta da çalışan aynı modelle yapılır. Alternatif katman yerleşimi için yeni bir ADR açılır.
+
+## B1 · Yerel F32 çarpımı
+
+[GGML v1.3.0](https://github.com/ggml-org/ggml/tree/1b7fc2e968acd728a254926a97e673ce375e0942) alt modül olarak sabitlendi. [CMake ayarları](../../backends/ggml/CMakeLists.txt) statik CPU kütüphaneleri üretir. Yerel işlemciye özel derleme, OpenMP ve harici BLAS kapalıdır. Bu yol tek iş parçacıklı doğruluk referansıdır.
+
+- [Tensor](../../crates/tensor/src/lib.rs) 1–4 eksenli, sıfır boyut içermeyen, satır öncelikli F32 veriyi sahiplenir. Stride eleman sayısıyla ifade edilir. Çarpım yalnızca iki boyutlu tensör kabul eder.
+- [Havuz](../../crates/tensor/src/pool.rs) etkin ve önbellekteki tamponların toplamını sınırlar. Aynı boyutlu tamponlar yeniden tahsiste sıfırlanır. İptalde etkin kullanım başlangıç değerine döner. Boş tamponlar için `Pool::trim` kullanılabilir. Limit süreç RSS'ini, GGML'nin iç kontrol nesnelerini ve QUIC bütçesini kapsamaz.
+- [CPU adaptörü](../../backends/cpu/src/lib.rs) X[M,K] ve W[K,N] alır. W'yi [GGML çağrısı](../../backends/ggml/bridge.c) için [N,K] biçiminde hazırlar. Çıktı, dönüştürülmüş ağırlıklar, hizalı grafik alanı ve istenen geçici çalışma belleği havuzdan alınır. Yerel hesaplama grafiği tek matris çarpımına aittir. B2'deki dağıtık yürütme grafiği ayrı bir iştir.
+- `matmul_cancellable` hazırlıkta, en fazla 32 satırlık yerel çağrıların arasında ve dönüşte iptali kontrol eder. Devam eden bir C çağrısı bitmeden kaynakları bırakmaz. Async worker bu senkron fonksiyonu ileride ayrı bir hesaplama iş parçacığında çalıştırmalı.
+
+### Doğrulama
+
+```sh
+git submodule update --init third_party/ggml
+cargo test --locked -p infer-tensor -p infer-cpu -- --nocapture
+cargo test --release --locked -p infer-tensor -p infer-cpu
+```
+
+[CPU testleri](../../backends/cpu/tests/matmul.rs) sabit tohumlu F32 girdiler için bağımsız F64 skaler çarpımı kullanır. Linux'ta X[4,8] × W[8,7] örneğinde en büyük mutlak hata yaklaşık 7,21 × 10⁻⁸ çıktı. Her eleman için kabul koşulu `abs(y-ref) <= 1e-5 + 1e-5 * abs(ref)`. NaN ve sonsuz değerler reddedilir. İlk blok sonrası iptal, arena tahsisinde bütçe tükenmesi ve ardından tekrar kullanım da sınanır.
+
+Android ARM64 için Linux üzerinde NDK 27.3.13750724, API 24 ve Rust hedefi kurulu olmalı. Aşağıdaki komut yalnızca test programını derler. APK entegrasyonu ve fiziksel cihaz ölçümü A11 kapsamında açık.
+
+```sh
+export NDK="$ANDROID_HOME/ndk/27.3.13750724"
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
+cargo test --no-run --locked --target aarch64-linux-android -p infer-cpu
+```

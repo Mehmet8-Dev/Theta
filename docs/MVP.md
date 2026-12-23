@@ -5,7 +5,7 @@
 | Bölüm | Durum | Kapanış kanıtı |
 |---|---|---|
 | P0-A · Altyapı | Linux doğrulandı, fiziksel kabul açık | [K01–K11](acceptance.md), cihaz profilleri ve Wi-Fi raporu |
-| P0-B · Dağıtık hesaplama | Planlandı | İki ve daha fazla worker ile sayısal doğruluk, iptal ve maliyet raporu |
+| P0-B · Dağıtık hesaplama | B1 yerel testleri geçti, sırada B2 | İki ve daha fazla worker ile sayısal doğruluk, iptal ve maliyet raporu |
 | P0-C · AI inference | Planlandı | Aynı GGUF ile yerel ve dağıtık yanıt, doğruluk ve performans raporu |
 | P1 · İleri seviye | P0 sonrasında | Ölçülen darboğaza göre ayrı tasarım kararı |
 
@@ -31,7 +31,7 @@ Eski [P0 listesi](P0.md) A1–A9 altyapı işlerini kapsar. [R1–R4](architectu
 
 | İş | Uygulama | Kabul testi |
 |---|---|---|
-| [ ] B1 · Tensor ve bellek havuzu | `crates/tensor`, `backends/ggml`, `backends/cpu`. Önce contiguous F32, shape, stride, dtype, cihaz ve sahiplik. GGML revizyonunu sabitle. Belleği tahsis öncesi bütçele. | Sabit küçük matris CPU sonucuyla eşleşir. Boyut taşması, hatalı stride ve yetersiz bütçe reddedilir. İptal sonrası kullanım başlangıç değerine döner. |
+| [x] [B1 · Tensor ve bellek havuzu](architecture/runtime.md#b1--yerel-f32-çarpımı) | `crates/tensor`, `backends/ggml`, `backends/cpu`. Önce contiguous F32, shape, stride, dtype, cihaz ve sahiplik. GGML revizyonunu sabitle. Belleği tahsis öncesi bütçele. | Sabit küçük matris CPU sonucuyla eşleşir. Boyut taşması, hatalı stride ve yetersiz bütçe reddedilir. İptal sonrası kullanım başlangıç değerine döner. |
 | [ ] B2 · Yürütme grafiği | `crates/coordinator`, `worker`, `proto/worker/v1`. Yalnız izinli tensor işlemlerini taşı. Plan özeti, epoch, rank, adım, girdi/çıktı kimlikleri ve son tarih ekle. | Döngü, eksik girdi, eski epoch, yinelenen adım ve desteklenmeyen operatör testleri. Genel amaçlı kod çalıştırma yok. |
 | [ ] B3 · Broadcast ve dağıtık matmul | Aynı PC'de iki worker. Merkez X'i dağıtır. Her rank kendi W sütunlarını kullanır. Merkez çıktı dilimlerini plan sırasıyla birleştirir. | Aşağıdaki ilk demo tek cihaz referansıyla eşleşir. Sırası değişen yanıt doğru konuma gider. Eksik dilim başarı üretemez. |
 | [ ] B4 · Reduce ve All-Reduce | `crates/collectives` ile PC merkezli SUM, ardından broadcast. Ortak boyuta göre bölünmüş matmul katkılarını sabit rank sırasıyla F32 topla. QUIC çerçevesinde dtype, shape, parça sırası ve byte doğrula. | 2, 3 ve 5 rank için her katılımcının sonucu referansla eşleşir. Tekrarlanan katkı iki kez toplanmaz. Büyük tensorlar sınırlı parçalara ayrılır. |
