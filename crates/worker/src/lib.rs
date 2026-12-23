@@ -1,0 +1,203 @@
+use anyhow::{Context, Result, ensure};
+use infer_core::{Epoch, NodeId, PROTOCOL_MAJOR, TransferPlan};
+use infer_protocol::{
+    cluster::v1::{cluster_service_client::ClusterServiceClient, *},
+    worker::v1::{command::Action, *},
+};
+use infer_transport::{Channel as DataChannel, Pool, Route};
+use std::time::Duration;
+use tokio::{
+    sync::mpsc,
+    time::{Instant, sleep, timeout},
+};
+use tonic::transport::Channel;
+
+pub trait Platform: Send + Sync {
+    fn resources(&self) -> (Budget, Health);
+    fn prepare(&self, plan: TransferPlan, route: Route, pool: &Pool) -> Result<DataChannel>;
+    fn event(&self, _state: &str) {}
+}
+struct Pending {
+    plan: TransferPlan,
+    until: Instant,
+    channel: Option<DataChannel>,
+    rounds: u32,
+    reserved: u64,
+}
+pub struct Worker<P> {
+    pub platform: P,
+    pub pool: Pool,
+    pub node: NodeId,
+    pub boot: Vec<u8>,
+}
+impl<P: Platform> Worker<P> {
+    fn prepare(&self, plan: TransferPlan, req: &Prepare, budget: &Budget) -> Result<Pending> {
+        let until = Instant::now() + Duration::from_millis(plan.timeout_ms.into());
+        let mut reserved = plan.payload_bytes;
+        let channel = if req.hub_addr.is_empty() {
+            ensure!(
+                req.rounds == 0 && req.certificate_sha256.is_empty(),
+                "incomplete route"
+            );
+            None
+        } else {
+            let hub = req.hub_addr.parse()?;
+            reserved = infer_transport::required(&plan)?;
+            ensure!(
+                reserved <= infer_core::Budget::from(budget).usable_bytes(),
+                "insufficient buffer budget"
+            );
+            let route = Route {
+                hub,
+                pins: req.certificate_sha256.clone(),
+                rounds: req.rounds,
+            };
+            Some(self.platform.prepare(plan.clone(), route, &self.pool)?)
+        };
+        Ok(Pending {
+            plan,
+            until,
+            channel,
+            rounds: req.rounds,
+            reserved,
+        })
+    }
+    pub async fn session(&self, channel: Channel) -> Result<()> {
+        let mut client = ClusterServiceClient::new(channel);
+        let req = RegisterRequest {
+            protocol_major: PROTOCOL_MAJOR,
+            node_id: self.node.as_bytes().to_vec(),
+            boot_id: self.boot.clone(),
+            capabilities: Some(Capabilities {
+                cpu_threads: std::thread::available_parallelism()?.get() as u32,
+                backends: vec!["cpu".into()],
+                budget: Some(self.platform.resources().0),
+            }),
+        };
+        let max_wait = Duration::from_secs(5);
+        let session = timeout(max_wait, client.register(req)).await??.into_inner();
+        let epoch = Epoch::new(session.epoch)?;
+        ensure!(
+            session.heartbeat_ms > 0
+                && session.heartbeat_ms < session.lease_ms
+                && session.lease_ms <= 30000,
+            "invalid lease"
+        );
+        let (tx, rx) = mpsc::channel(1);
+        let mut acks = timeout(
+            max_wait,
+            client.heartbeat(tokio_stream::wrappers::ReceiverStream::new(rx)),
+        )
+        .await??
+        .into_inner();
+        self.platform.event("ready");
+        let mut held: Option<Pending> = None;
+        let mut transfer = tokio::task::JoinSet::<Result<Vec<u64>>>::new();
+        let mut report = None;
+        for seq in 1u64.. {
+            let (budget, health) = self.platform.resources();
+            if let Some(job) = &held {
+                if job.until <= Instant::now()
+                    || job.reserved > infer_core::Budget::from(&budget).usable_bytes()
+                {
+                    transfer.shutdown().await;
+                    report = Some(reply(&job.plan, seq, Phase::Failed));
+                    self.platform.event("failed");
+                    held = None;
+                } else if let Some(result) = transfer.try_join_next() {
+                    let mut outcome = reply(&job.plan, seq, Phase::Failed);
+                    match result {
+                        Ok(Ok(samples)) => {
+                            outcome.phase = Phase::Completed as i32;
+                            outcome.verified = true;
+                            outcome.bytes_transferred = job.reserved * 2 * job.rounds as u64;
+                            outcome.elapsed_us = samples;
+                        }
+                        Ok(Err(e)) => eprintln!("QUIC transfer failed: {e}"),
+                        Err(_) => eprintln!("transfer task interrupted"),
+                    }
+                    self.platform.event(if outcome.verified {
+                        "completed"
+                    } else {
+                        "failed"
+                    });
+                    report = Some(outcome);
+                    held = None;
+                }
+            }
+            let pulse = Pulse {
+                session_id: session.session_id.clone(),
+                seq,
+                budget: Some(budget),
+                health: Some(health),
+                report: report.take(),
+                epoch: epoch.get(),
+            };
+            let ack = timeout(max_wait, async {
+                tx.send(pulse).await?;
+                acks.message().await?.context("stream closed")
+            })
+            .await??;
+            epoch.require(ack.epoch)?;
+            ensure!(ack.ack_seq == seq, "stale ack");
+            match ack.command.and_then(|c| c.action) {
+                Some(Action::Prepare(req)) => {
+                    let plan =
+                        infer_protocol::validate_prepare(&req, self.node, epoch, (&budget).into())?;
+                    ensure!(held.is_none(), "already reserved");
+                    match self.prepare(plan.clone(), &req, &budget) {
+                        Ok(job) => {
+                            report = Some(reply(&plan, seq + 1, Phase::Ready));
+                            held = Some(job);
+                            self.platform.event("prepared");
+                        }
+                        Err(e) => {
+                            eprintln!("reservation rejected: {e}");
+                            self.platform.event("failed");
+                            report = Some(reply(&plan, seq + 1, Phase::Rejected));
+                        }
+                    }
+                }
+                Some(Action::Cancel(cancel)) => {
+                    epoch.require(cancel.epoch)?;
+                    if let Some(job) = &held {
+                        if cancel.run_id == job.plan.run_id.as_bytes() {
+                            transfer.shutdown().await;
+                            self.platform.event("cancelled");
+                            report = Some(reply(&job.plan, seq + 1, Phase::Cancelled));
+                            held = None;
+                        }
+                    }
+                }
+                Some(Action::Start(start)) => {
+                    epoch.require(start.epoch)?;
+                    let job = held.as_mut().context("start without a reservation")?;
+                    ensure!(
+                        job.plan.run_id.as_bytes() == start.run_id.as_slice()
+                            && job.plan.plan_hash == start.plan_hash.as_slice(),
+                        "plan mismatch"
+                    );
+                    if let Some(channel) = job.channel.take() {
+                        self.platform.event("running");
+                        transfer.spawn(
+                            channel.run(job.until.saturating_duration_since(Instant::now())),
+                        );
+                    }
+                }
+                None => {}
+            }
+            sleep(Duration::from_millis(session.heartbeat_ms.into())).await;
+        }
+        Ok(())
+    }
+}
+fn reply(plan: &TransferPlan, seq: u64, phase: Phase) -> Report {
+    Report {
+        run_id: plan.run_id.as_bytes().to_vec(),
+        epoch: plan.epoch.get(),
+        rank: plan.rank,
+        seq,
+        phase: phase as i32,
+        ..Default::default()
+    }
+}

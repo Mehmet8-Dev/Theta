@@ -1,0 +1,163 @@
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  background: #f2f5f6;
+  color: #162f39;
+  font: 15px/1.5 system-ui;
+}
+main {
+  max-width: 1120px;
+  margin: auto;
+  padding: 16px 4%;
+}
+header,
+.bar,
+h2,
+button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+header {
+  padding-bottom: 16px;
+  border-bottom: 1px solid #d6dfe1;
+}
+strong {
+  font-size: 21px;
+}
+header button,
+.bar button {
+  margin-left: auto;
+}
+h1 {
+  font-size: clamp(22px, 4vw, 32px);
+  letter-spacing: -1px;
+  margin: 30px 0 5px;
+}
+h2 {
+  font-size: 18px;
+  margin: 0 0 18px;
+}
+p,
+span,
+label,
+th {
+  color: #586e78;
+}
+.ok,
+svg {
+  color: #00745a;
+}
+section,
+.login {
+  background: white;
+  border: 1px solid #dfe6e8;
+  border-radius: 16px;
+  padding: 22px;
+  overflow: auto;
+  margin-bottom: 18px;
+}
+.login {
+  max-width: 400px;
+  margin: 15vh auto;
+  padding: 38px;
+}
+.login h1 {
+  margin: 0;
+}
+button,
+input,
+select {
+  font: inherit;
+  border-radius: 9px;
+  padding: 10px 14px;
+  border: 1px solid #d9e3e6;
+  background: white;
+  color: inherit;
+}
+input,
+select {
+  display: block;
+  width: 100%;
+  margin: 5px 0 14px;
+  color: #162f39;
+}
+button {
+  background: #006c57;
+  color: white;
+  cursor: pointer;
+  border: none;
+  font-weight: 600;
+  display: inline-flex;
+}
+button svg {
+  color: inherit;
+}
+button:hover {
+  filter: brightness(0.92);
+}
+button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.light,
+aside {
+  background: #eef4f5;
+  color: #24434c;
+}
+.danger,
+[role="alert"] {
+  background: #ffe9e7;
+  color: #9c3023;
+}
+aside,
+[role="alert"] {
+  padding: 14px;
+  border-radius: 10px;
+  margin: 10px 0;
+}
+code {
+  overflow-wrap: anywhere;
+}
+.grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+}
+.row {
+  background: white;
+  color: inherit;
+  justify-content: space-between;
+  width: 100%;
+  border-top: 1px solid #edf0f1;
+  border-radius: 0;
+  padding: 16px 0;
+}
+table {
+  width: 100%;
+  text-align: left;
+  white-space: nowrap;
+  border-collapse: collapse;
+}
+th,
+td {
+  padding: 11px 8px;
+  border-bottom: 1px solid #edf0f1;
+  font-size: 14px;
+}
+img {
+  max-width: 100%;
+}
+@media (max-width: 760px) {
+  .grid {
+    display: block;
+  }
+  header span {
+    display: none;
+  }
+  section {
+    padding: 15px;
+  }
+}

@@ -1,0 +1,6 @@
+global:
+  scrape_interval: 2s
+scrape_configs:
+  - job_name: infer
+    static_configs:
+      - targets: ['127.0.0.1:18081']

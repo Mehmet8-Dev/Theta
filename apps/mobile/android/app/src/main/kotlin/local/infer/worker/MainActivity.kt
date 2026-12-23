@@ -1,0 +1,191 @@
+package local.infer.worker
+
+import android.app.ActivityManager
+import android.content.*
+import android.os.BatteryManager
+import android.security.keystore.*
+import android.util.Base64
+import androidx.annotation.Keep
+import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.MethodChannel
+import java.io.*
+import java.net.*
+import java.security.*
+import java.security.cert.CertificateFactory
+import java.security.cert.X509Certificate
+import java.security.spec.ECGenParameterSpec
+import java.util.UUID
+import javax.net.ssl.*
+import org.bouncycastle.asn1.x500.X500Name
+import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder
+import org.bouncycastle.pkcs.jcajce.JcaPKCS10CertificationRequestBuilder
+import org.json.JSONObject
+import kotlin.concurrent.thread
+
+private fun keyStore() = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+private fun encode(data: ByteArray) = Base64.encodeToString(data, Base64.NO_WRAP)
+private fun parseCert(text: String) = CertificateFactory.getInstance("X.509")
+    .generateCertificate(Base64.decode(text, Base64.DEFAULT).inputStream()) as X509Certificate
+
+@Keep
+class NativeWorker(private val ctx: Context, private val alias: String, val notifyState: (String) -> Unit) {
+    companion object { init { System.loadLibrary("infer_mobile_ffi") } }
+    external fun start(config: String): Boolean
+    external fun stop()
+    fun event(state: String) = notifyState(state)
+    fun sign(bytes: ByteArray): ByteArray? = runCatching {
+        Signature.getInstance("SHA256withECDSA").run {
+            initSign(keyStore().getKey(alias, null) as PrivateKey)
+            update(bytes)
+            sign()
+        }
+    }.getOrNull()
+    fun available(): Long {
+        val info = ActivityManager.MemoryInfo()
+        ctx.getSystemService(ActivityManager::class.java).getMemoryInfo(info)
+        return info.availMem
+    }
+    private fun level(name: String) = ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        ?.getIntExtra(name, -1) ?: -1
+    fun battery() = ctx.getSystemService(BatteryManager::class.java)
+        .getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY).let { if (it in 0..100) it else -1 }
+    fun charging() = level(BatteryManager.EXTRA_PLUGGED).coerceAtMost(1)
+    fun temperature() = level(BatteryManager.EXTRA_TEMPERATURE).let { if (it == -1) Int.MIN_VALUE else it * 100 }
+}
+
+class MainActivity : FlutterActivity() {
+    private val prefs by lazy { getSharedPreferences("identity", MODE_PRIVATE) }
+    private lateinit var channel: MethodChannel
+    private var worker: NativeWorker? = null
+    private var visible = false
+    private var pairing = false
+    private var chargingOnly = true
+    private val power = object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context, intent: Intent) {
+            if (chargingOnly && worker != null && worker?.charging() != 1) halt("power")
+        }
+    }
+
+    private fun halt(reason: String) {
+        val old = worker ?: return
+        worker = null
+        old.stop()
+        channel.invokeMethod("event", reason)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        visible = true
+        registerReceiver(power, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+    }
+    override fun onPause() {
+        visible = false
+        halt("paused")
+        unregisterReceiver(power)
+        super.onPause()
+    }
+
+    override fun configureFlutterEngine(engine: FlutterEngine) {
+        super.configureFlutterEngine(engine)
+        channel = MethodChannel(engine.dartExecutor.binaryMessenger, "local.infer.worker/v1")
+        channel.setMethodCallHandler { call, result ->
+            try {
+                when (call.method) {
+                    "status" -> result.success(prefs.getString("node", null))
+                    "pair" -> {
+                        check(!pairing && worker == null)
+                        val doc = JSONObject(call.arguments as String)
+                        pairing = true
+                        thread {
+                            val outcome = runCatching { enroll(doc) }
+                            runOnUiThread {
+                                pairing = false
+                                outcome.fold({ result.success(it) }, { result.error("pair", "Eşleşme başarısız", null) })
+                            }
+                        }
+                    }
+                    "start" -> {
+                        check(visible && !pairing && worker == null)
+                        val alias = requireNotNull(prefs.getString("alias", null))
+                        chargingOnly = call.argument<Boolean>("charging") ?: true
+                        lateinit var current: NativeWorker
+                        current = NativeWorker(applicationContext, alias) { state ->
+                            runOnUiThread {
+                                if (worker === current) {
+                                    if (state == "error") worker = null
+                                    channel.invokeMethod("event", state)
+                                }
+                            }
+                        }
+                        check(!chargingOnly || current.charging() == 1)
+                        val data = JSONObject(prefs.all).put("mib", call.argument<Int>("mib"))
+                            .put("boot", UUID.randomUUID().toString().replace("-", ""))
+                        check(current.start(data.toString()))
+                        worker = current
+                        result.success(true)
+                    }
+                    "stop" -> { halt("paused"); result.success(null) }
+                    else -> result.notImplemented()
+                }
+            } catch (e: Exception) { result.error("state", "Cihaz koşullarını kontrol edin", null) }
+        }
+    }
+
+    private fun enroll(doc: JSONObject): String {
+        require(doc.getInt("v") == 1)
+        val address = doc.getString("address")
+        val host = address.substringBeforeLast(':')
+        val port = address.substringAfterLast(':').toInt()
+        val ca = parseCert(doc.getString("ca"))
+        val roots = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
+            load(null, null)
+            setCertificateEntry("ca", ca)
+        }
+        val trust = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply { init(roots) }
+        val tls = SSLContext.getInstance("TLS").apply { init(null, trust.trustManagers, null) }
+        val alias = UUID.randomUUID().toString()
+        val pair = KeyPairGenerator.getInstance("EC", "AndroidKeyStore").run {
+            initialize(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN)
+                .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
+                .setDigests(KeyProperties.DIGEST_SHA256).build())
+            generateKeyPair()
+        }
+        try {
+            val csr = JcaPKCS10CertificationRequestBuilder(X500Name("CN=worker"), pair.public)
+                .build(JcaContentSignerBuilder("SHA256withECDSA").build(pair.private)).encoded
+            val digest = MessageDigest.getInstance("SHA-256").digest(csr).joinToString("") { "%02x".format(it) }
+            runOnUiThread { channel.invokeMethod("event", digest) }
+            val data = JSONObject().put("csr", encode(csr)).put("code", doc.getString("code")).toString().toByteArray()
+            val cert = Socket().use { raw ->
+                raw.connect(InetSocketAddress(host.removeSurrounding("[", "]"), port), 8000)
+                raw.soTimeout = 130000
+                (tls.socketFactory.createSocket(raw, "c2.infer", port, true) as SSLSocket).use { socket ->
+                    socket.sslParameters = socket.sslParameters.apply { endpointIdentificationAlgorithm = "HTTPS" }
+                    socket.startHandshake()
+                    DataOutputStream(socket.outputStream).apply { writeInt(data.size); write(data); flush() }
+                    val input = DataInputStream(socket.inputStream)
+                    val size = input.readInt()
+                    require(size in 1..8192)
+                    val bytes = ByteArray(size)
+                    input.readFully(bytes)
+                    parseCert(JSONObject(String(bytes)).getString("certificate"))
+                }
+            }
+            cert.verify(ca.publicKey)
+            cert.checkValidity()
+            require(cert.publicKey.encoded.contentEquals(pair.public.encoded))
+            val node = cert.subjectX500Principal.name.removePrefix("CN=")
+            require(node.matches(Regex("[a-f0-9]{32}")))
+            val old = prefs.getString("alias", null)
+            check(prefs.edit().putString("alias", alias).putString("node", node)
+                .putString("address", "$host:18444").putString("cert", encode(cert.encoded))
+                .putString("ca", encode(ca.encoded)).commit())
+            if (old != null) runCatching { keyStore().deleteEntry(old) }
+            return node
+        } catch (e: Exception) {
+            keyStore().deleteEntry(alias)
+            throw e
+        }
+    }
+}

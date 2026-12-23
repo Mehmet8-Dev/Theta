@@ -1,0 +1,426 @@
+import { useState, useEffect } from "react";
+import { createRoot } from "react-dom/client";
+import {
+  Network,
+  LogOut,
+  Plus,
+  Activity,
+  History,
+  Monitor,
+} from "lucide-react";
+import "./style.css";
+
+type Worker = {
+  id: string;
+  state: string;
+  threads: number;
+  backends: string[];
+  available_bytes: number;
+  limit_bytes: number;
+  usable_bytes: number;
+  battery_percent?: number;
+  charging?: boolean;
+  temperature_millicelsius?: number;
+  excluded?: string;
+};
+type Snapshot = {
+  online: boolean;
+  epoch: number;
+  nodes: Worker[];
+  plan?: {
+    state: string;
+    id: string;
+    participants: string[];
+    bytes: number;
+    rounds: number;
+    elapsed_us: number[];
+  };
+  history?: [string, string, string, number, number, number][];
+  pairing?: {
+    qr?: string;
+    fingerprint?: string;
+    result?: boolean;
+    pending?: boolean;
+  };
+};
+const mib = (n: number) =>
+  Number.isFinite(n) ? Math.floor(n / 1048576) + " MiB" : "—";
+const size = (n: number) =>
+  n >= 1048576 ? mib(n) : n ? n / 1024 + " KiB" : "—";
+async function request(path: string, body?: object, csrf = "") {
+  const response = await fetch(
+    "/api/" + path,
+    body
+      ? {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-csrf-token": csrf },
+          body: JSON.stringify(body),
+        }
+      : {},
+  );
+  if (!response.ok) throw new Error(String(response.status));
+  return response.json();
+}
+function App() {
+  const [auth, setAuth] = useState(""),
+    [error, setError] = useState(""),
+    [busy, setBusy] = useState(false);
+  const [snapshot, update] = useState<Snapshot>(),
+    [last, setLast] = useState(0),
+    [now, tick] = useState(Date.now());
+  const [show, setShow] = useState(false),
+    [selected, select] = useState(""),
+    [hub, setHub] = useState("");
+  const [address, setAddress] = useState("127.0.0.1:19444"),
+    [pairAddr, setPairAddr] = useState("127.0.0.1:18443");
+  useEffect(() => {
+    request("session")
+      .then((v) => setAuth(v.csrf))
+      .catch(() => {});
+  }, []);
+  useEffect(() => {
+    if (!auth) {
+      update(undefined);
+      setShow(false);
+      return;
+    }
+    const stream = new EventSource("/api/events");
+    stream.onmessage = (e) => {
+      update(JSON.parse(e.data));
+      setLast(Date.now());
+    };
+    stream.onerror = () => {
+      request("session").catch((e) => {
+        if (e.message === "401") setAuth("");
+      });
+    };
+    const timer = setInterval(() => tick(Date.now()), 1000);
+    return () => {
+      stream.close();
+      clearInterval(timer);
+    };
+  }, [auth]);
+  async function send(action: string, params: object = {}) {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      const reply = await request(
+        action === "login" ? "login" : "action",
+        { ...params, action },
+        auth,
+      );
+      if (action === "login") setAuth(reply.csrf);
+      if (action === "logout") setAuth("");
+    } catch (e) {
+      if (e instanceof Error && e.message === "401") {
+        setAuth("");
+        setError("Oturum açmak için anahtarı kontrol edin.");
+      } else
+        setError(
+          "İşlem gerçekleşmedi. Adresi, kaynak sınırlarını ve küme durumunu kontrol edin.",
+        );
+    } finally {
+      setBusy(false);
+    }
+  }
+  const warning = error && <p role="alert">{error}</p>;
+  if (!auth)
+    return (
+      <main className="login">
+        <Network size={36} />
+        <h1>Infer</h1>
+        <p>Yerel küme yönetimi</p>
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            send("login", {
+              token: new FormData(e.currentTarget).get("token"),
+            });
+          }}
+        >
+          <label>
+            Operatör anahtarı
+            <input name="token" type="password" required />
+          </label>
+          <button disabled={busy}>Giriş yap</button>
+        </form>
+        {warning}
+      </main>
+    );
+  const nodes = snapshot?.nodes ?? [],
+    ready = nodes.filter((n) => n.state === "Ready"),
+    p = snapshot?.plan,
+    q = snapshot?.pairing;
+  const age = Math.max(0, Math.floor((now - last) / 1000)),
+    live = snapshot?.online && age < 4,
+    locked = busy || !live;
+  const active =
+    p && ["Preparing", "Prepared", "Running", "Cancelling"].includes(p.state);
+  const detail = nodes.find((n) => n.id === selected);
+  return (
+    <main>
+      <header>
+        <Network />
+        <strong>Infer</strong>
+        <span> / Küme yönetimi</span>
+        <button className="light" onClick={() => send("logout")}>
+          <LogOut size={16} />
+          Çıkış
+        </button>
+      </header>
+      <div className="bar">
+        <h1>Genel bakış</h1>
+        <button onClick={() => setShow(!show)}>
+          <Plus size={17} />
+          {show ? "Kapat" : "Cihaz eşleştir"}
+        </button>
+      </div>
+      <p className={live ? "ok" : "warning"}>
+        {live ? "● Canlı · Lider " + snapshot.epoch : "Bağlantı bekleniyor"} ·{" "}
+        {last ? age + " sn önce güncellendi" : "Veri bekleniyor"}
+      </p>
+      {warning}
+      {show && (
+        <section>
+          <h2>Eşleştirme</h2>
+          {q?.qr ? (
+            <>
+              <p>Telefonla okutun · Davet 120 saniye geçerli</p>
+              <img
+                width="290"
+                src={"data:image/svg+xml;base64," + q.qr}
+                alt="Eşleştirme QR"
+              />
+            </>
+          ) : q?.fingerprint ? (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                send("approve", {
+                  code: new FormData(e.currentTarget).get("code"),
+                });
+              }}
+            >
+              <code>{q.fingerprint}</code>
+              <label>
+                Cihazdaki ilk 12 hane
+                <input name="code" pattern="[a-f0-9]{12}" required />
+              </label>
+              <button disabled={locked}>Onayla</button>
+              <button
+                type="button"
+                className="light"
+                onClick={() => send("reject")}
+              >
+                Reddet
+              </button>
+            </form>
+          ) : (
+            <>
+              <p>
+                {q?.result === undefined
+                  ? "PC’nin erişilebilir IP adresini ve eşleştirme portunu girin."
+                  : q.result
+                    ? "Eşleştirildi"
+                    : "Davet sona erdi veya reddedildi."}
+              </p>
+              <label>
+                Davet adresi
+                <input
+                  value={pairAddr}
+                  onChange={(e) => setPairAddr(e.target.value)}
+                />
+              </label>
+              <button
+                disabled={locked || q?.pending}
+                onClick={() => send("pair", { address: pairAddr })}
+              >
+                Davet oluştur
+              </button>
+            </>
+          )}
+        </section>
+      )}
+      <div className="grid">
+        <section>
+          <h2>
+            <Monitor /> Cihazlar · {ready.length} hazır
+          </h2>
+          {!nodes.length && <p>Bağlı worker yok.</p>}
+          {nodes.map((n) => (
+            <button
+              className="row"
+              key={n.id}
+              onClick={() => select(n.id === selected ? "" : n.id)}
+            >
+              <code>{n.id.slice(0, 10)}</code>
+              <span>{mib(n.usable_bytes)}</span>
+              <b className={n.state === "Ready" ? "ok" : ""}>{n.state}</b>
+            </button>
+          ))}
+          {detail && (
+            <aside>
+              <code>{detail.id}</code>
+              <p>
+                {detail.threads} iş parçacığı · {detail.backends?.join(", ")}
+              </p>
+              <p>
+                Boş {mib(detail.available_bytes)} · Limit{" "}
+                {mib(detail.limit_bytes)}
+              </p>
+              <p>
+                Pil {detail.battery_percent ?? "—"}{" "}
+                {detail.charging ? "⚡" : ""} ·{" "}
+                {detail.temperature_millicelsius != null
+                  ? detail.temperature_millicelsius / 1000 + " °C"
+                  : "Sıcaklık yok"}
+              </p>
+              {detail.excluded && <p>{String(detail.excluded)}</p>}
+              <button
+                disabled={locked}
+                className="danger"
+                onClick={() =>
+                  confirm("Sertifika iptal edilsin mi?") &&
+                  send("revoke", { id: detail.id })
+                }
+              >
+                Sertifikayı iptal et
+              </button>
+            </aside>
+          )}
+        </section>
+        <section>
+          <h2>
+            <Activity /> Ağ testi
+          </h2>
+          {p && (
+            <aside>
+              <b>{p.state}</b> · {size(p.bytes)} · {p.rounds} tur ·{" "}
+              {p.participants.length} cihaz
+              <p>
+                <code>{p.id}</code>
+              </p>
+              {p.state === "Completed" && (
+                <p>Son tur {p.elapsed_us.at(-1)} µs</p>
+              )}
+              {p.state === "Prepared" && (
+                <button
+                  disabled={locked}
+                  onClick={() => send("start", { id: p.id })}
+                >
+                  Başlat
+                </button>
+              )}
+              {active && (
+                <button
+                  disabled={locked}
+                  className="light"
+                  onClick={() => send("cancel", { id: p.id })}
+                >
+                  İptal et
+                </button>
+              )}
+            </aside>
+          )}
+          {!active && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const data = new FormData(e.currentTarget);
+                send("plan", {
+                  id: hub,
+                  address,
+                  rounds: Number(data.get("rounds")),
+                  bytes: Number(data.get("bytes")),
+                });
+              }}
+            >
+              <label>
+                PC worker
+                <select
+                  value={hub}
+                  required
+                  onChange={(e) => setHub(e.target.value)}
+                >
+                  <option value="">Merkez seçin</option>
+                  {ready.map((n) => (
+                    <option key={n.id} value={n.id}>
+                      {n.id}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                QUIC adresi
+                <input
+                  required
+                  value={address}
+                  onChange={(e) => setAddress(e.target.value)}
+                />
+              </label>
+              <div className="grid">
+                <label>
+                  Yük
+                  <select name="bytes">
+                    <option value="8192">8 KiB</option>
+                    <option value="16777216">16 MiB</option>
+                  </select>
+                </label>
+                <label>
+                  Tur
+                  <input
+                    type="number"
+                    min="1"
+                    max="1000"
+                    name="rounds"
+                    defaultValue="5"
+                    required
+                  />
+                </label>
+              </div>
+              <button disabled={locked || ready.length < 2}>
+                Plan hazırla
+              </button>
+            </form>
+          )}
+        </section>
+      </div>
+      <section>
+        <h2>
+          <History /> Koşu geçmişi
+        </h2>
+        {snapshot?.history?.length ? (
+          <table>
+            <thead>
+              <tr>
+                {["Koşu", "Durum", "Bitiş (UTC)", "Yük", "Tur", "Ort. RTT"].map(
+                  (v) => (
+                    <th key={v}>{v}</th>
+                  ),
+                )}
+              </tr>
+            </thead>
+            <tbody>
+              {snapshot.history.map(([id, status, time, bytes, count, avg]) => (
+                <tr key={id}>
+                  <td>
+                    <code title={id}>{id.slice(0, 12)}</code>
+                  </td>
+                  <td>{status}</td>
+                  <td>{time}</td>
+                  <td>{size(bytes)}</td>
+                  <td>{count}</td>
+                  <td>{count ? avg + " µs" : "—"}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        ) : (
+          <p>Henüz kayıt yok.</p>
+        )}
+      </section>
+    </main>
+  );
+}
+createRoot(document.getElementById("root")!).render(<App />);

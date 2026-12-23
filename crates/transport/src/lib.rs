@@ -96,6 +96,34 @@ fn rank(conn: &Connection, pins: &[Vec<u8>]) -> Result<usize> {
 impl Channel {
     /// The PEM bundle contains the worker key, leaf and cluster root, in that order.
     pub fn prepare(plan: TransferPlan, route: Route, pem: &[u8], pool: &Pool) -> Result<Self> {
+        let certs = CertificateDer::pem_slice_iter(pem).collect::<Result<Vec<_>, _>>()?;
+        Self::open(
+            plan,
+            route,
+            certs,
+            Some(PrivateKeyDer::from_pem_slice(pem)?),
+            None,
+            pool,
+        )
+    }
+    pub fn mobile(
+        plan: TransferPlan,
+        route: Route,
+        certs: Vec<CertificateDer<'static>>,
+        resolver: Arc<dyn rustls::client::ResolvesClientCert>,
+        pool: &Pool,
+    ) -> Result<Self> {
+        ensure!(plan.rank != 0, "mobile worker cannot act as hub");
+        Self::open(plan, route, certs, None, Some(resolver), pool)
+    }
+    fn open(
+        plan: TransferPlan,
+        route: Route,
+        certs: Vec<CertificateDer<'static>>,
+        key: Option<PrivateKeyDer<'static>>,
+        resolver: Option<Arc<dyn rustls::client::ResolvesClientCert>>,
+        pool: &Pool,
+    ) -> Result<Self> {
         let bytes = required(&plan)?;
         ensure!(
             (1..=1000).contains(&route.rounds) && route.pins.len() == plan.peers.len(),
@@ -107,7 +135,6 @@ impl Channel {
                 "invalid certificate list"
             );
         }
-        let certs = CertificateDer::pem_slice_iter(pem).collect::<Result<Vec<_>, _>>()?;
         ensure!(certs.len() == 2, "expected leaf and CA");
         ensure!(
             route.pins[plan.rank as usize][..] == Sha256::digest(&certs[0])[..],
@@ -116,7 +143,7 @@ impl Channel {
         let mut roots = RootCertStore::empty();
         roots.add(certs[1].clone())?;
         let chain = vec![certs[0].clone()];
-        let key = PrivateKeyDer::from_pem_slice(pem)?;
+
         let reservation = pool.reserve(bytes)?;
         #[allow(
             deprecated,
@@ -132,17 +159,21 @@ impl Channel {
             let mut tls = rustls::ServerConfig::builder_with_provider(provider)
                 .with_protocol_versions(&[&rustls::version::TLS13])?
                 .with_client_cert_verifier(verifier)
-                .with_single_cert(chain, key)?;
+                .with_single_cert(chain, key.context("hub key")?)?;
             tls.alpn_protocols = vec![ALPN.to_vec()];
             let mut config =
                 quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
             config.transport_config(limits());
             Endpoint::server(config, route.hub)?
         } else {
-            let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+            let builder = rustls::ClientConfig::builder_with_provider(provider)
                 .with_protocol_versions(&[&rustls::version::TLS13])?
-                .with_root_certificates(roots)
-                .with_client_auth_cert(chain, key)?;
+                .with_root_certificates(roots);
+            let mut tls = if let Some(r) = resolver {
+                builder.with_client_cert_resolver(r)
+            } else {
+                builder.with_client_auth_cert(chain, key.context("client key")?)?
+            };
             tls.alpn_protocols = vec![ALPN.to_vec()];
             let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
             config.transport_config(limits());

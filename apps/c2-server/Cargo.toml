@@ -10,7 +10,6 @@ workspace = true
 
 [dependencies]
 infer-storage = { path = "../../crates/storage", features = ["postgres"] }
-tokio.workspace = true
 axum = "0.8"
 base64 = "0.22"
 serde_json = "1"
@@ -27,3 +26,7 @@ tonic.workspace = true
 tokio-stream = { workspace = true, features = ["net"] }
 hex = "0.4"
 sha2 = "0.10"
+infer-telemetry = {path="../../crates/telemetry"}
+tower-http = {version="0.6",features=["fs"]}
+async-stream = "0.3"
+tokio = {workspace=true,features=["process"]}

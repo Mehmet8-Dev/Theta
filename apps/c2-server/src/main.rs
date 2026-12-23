@@ -3,6 +3,7 @@ mod lease;
 mod membership;
 mod pairing;
 mod plan;
+mod web;
 use axum::{Router, extract::State, http::StatusCode, routing::get};
 use infer_storage::postgres::Store;
 use lease::{Gateway, Lease};
@@ -112,6 +113,7 @@ async fn main() -> Result<()> {
         .route("/readyz", get(ready))
         .with_state(rx);
     tokio::select! {
+        result=web::run(url.clone(),port("C2_WEB_PORT",18081)?)=>result,
         _=supervise(url,gw,tx)=>Err("supervisor stopped".into()),
         result=axum::serve(listener,app).into_future()=>Ok(result?),
         _=tokio::signal::ctrl_c()=>Ok(()),

@@ -1,6 +1,6 @@
 # A3 · PC üzerinde cihaz eşleştirme
 
-İlk sürümde C2 yönetim komutları PostgreSQL'e doğrudan bağlanır. Her çalıştırmada tek cihaz için geçici bir TLS dinleyicisi açılır. Worker anahtarı istemcide üretilir. [A4 gRPC oturumları](membership.md) yeni sertifika paketlerini kullanır. A5 itibarıyla yeni worker sertifikaları istemci yetkisine ek olarak QUIC sunucusu için worker.infer adını taşır. Önceden eşleşmiş merkez worker sertifikasını yenile. Android Keystore henüz uygulanmadı.
+İlk sürümde C2 yönetim komutları PostgreSQL'e doğrudan bağlanır. Her çalıştırmada tek cihaz için geçici bir TLS dinleyicisi açılır. Worker anahtarı istemcide üretilir. [A4 gRPC oturumları](membership.md) yeni sertifika paketlerini kullanır. A5 itibarıyla yeni worker sertifikaları istemci yetkisine ek olarak QUIC sunucusu için worker.infer adını taşır. Önceden eşleşmiş merkez worker sertifikasını yenile. Android için [Keystore eşleştirmesi](../../apps/mobile/README.md) fiziksel doğrulama bekliyor.
 
 ## Yerel deneme
 
