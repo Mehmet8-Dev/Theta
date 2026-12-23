@@ -99,6 +99,28 @@ class _WorkerPageState extends State<WorkerPage> {
     }
   }
 
+  Future<void> discover() async {
+    setState(() => busy = true);
+    try {
+      final names = await bridge.invokeListMethod<String>('discover') ?? [];
+      if (!mounted) return;
+      final message = names.isEmpty
+          ? 'Açık davet bulunamadı. QR ile deneyin.'
+          : 'Bulunan davetler · QR ile doğrulayın\n${names.join("\n")}';
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(message)));
+    } on PlatformException {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Ağ taranamadı. QR ile deneyin.')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
   Future<void> scan() async {
     bool done = false;
     final text = await Navigator.push<String>(
@@ -200,6 +222,10 @@ class _WorkerPageState extends State<WorkerPage> {
             icon: const Icon(Icons.qr_code_scanner),
             onPressed: locked ? null : scan,
             label: Text(node == null ? 'QR ile eşleştir' : 'Yeniden eşleştir'),
+          ),
+          TextButton(
+            onPressed: locked ? null : discover,
+            child: const Text('Yerel ağda davet ara'),
           ),
           ExpansionTile(
             title: const Text('Davet kodunu elle gir'),

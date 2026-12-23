@@ -3,6 +3,10 @@ package local.infer.worker
 import android.app.ActivityManager
 import android.content.*
 import android.os.BatteryManager
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
+import android.os.Handler
+import android.os.Looper
 import android.security.keystore.*
 import android.util.Base64
 import androidx.annotation.Keep
@@ -86,12 +90,35 @@ class MainActivity : FlutterActivity() {
         super.onPause()
     }
 
+    // Show only untrusted service names. The signed connection still requires a QR.
+    private fun discover(result: MethodChannel.Result) {
+        val nsd = getSystemService(NsdManager::class.java)
+        val found = java.util.concurrent.ConcurrentSkipListSet<String>()
+        val listener = object : NsdManager.DiscoveryListener {
+            override fun onDiscoveryStarted(type: String) {}
+            override fun onDiscoveryStopped(type: String) {}
+            override fun onStartDiscoveryFailed(type: String, code: Int) {}
+            override fun onStopDiscoveryFailed(type: String, code: Int) {}
+            override fun onServiceFound(info: NsdServiceInfo) {
+                val name = info.serviceName
+                if (found.size < 16 && name.matches(Regex("infer-[a-f0-9]{16}"))) found.add(name)
+            }
+            override fun onServiceLost(info: NsdServiceInfo) { found.remove(info.serviceName) }
+        }
+        nsd.discoverServices("_infer-pair._tcp.", NsdManager.PROTOCOL_DNS_SD, listener)
+        Handler(Looper.getMainLooper()).postDelayed({
+            runCatching { nsd.stopServiceDiscovery(listener) }
+            result.success(found.toList())
+        }, 3500)
+    }
+
     override fun configureFlutterEngine(engine: FlutterEngine) {
         super.configureFlutterEngine(engine)
         channel = MethodChannel(engine.dartExecutor.binaryMessenger, "local.infer.worker/v1")
         channel.setMethodCallHandler { call, result ->
             try {
                 when (call.method) {
+                    "discover" -> discover(result)
                     "status" -> result.success(prefs.getString("node", null))
                     "pair" -> {
                         check(!pairing && worker == null)
