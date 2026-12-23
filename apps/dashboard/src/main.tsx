@@ -34,8 +34,18 @@ type Snapshot = {
     bytes: number;
     rounds: number;
     elapsed_us: number[];
+    graph?: {
+      kind: "matmul";
+      wire_bytes: number;
+      ranks: ({
+        max_abs_error: number | null;
+        peak_bytes: number;
+        remaining_bytes: number;
+        columns: [number, number];
+      } | null)[];
+    } | null;
   };
-  history?: [string, string, string, number, number, number][];
+  history?: [string, string, string, number, number, number, string | null][];
   pairing?: {
     qr?: string;
     fingerprint?: string;
@@ -71,6 +81,7 @@ function App() {
   const [show, setShow] = useState(false),
     [selected, select] = useState(""),
     [hub, setHub] = useState("");
+  const [matrix, setMatrix] = useState(false);
   const [address, setAddress] = useState("127.0.0.1:19444"),
     [pairAddr, setPairAddr] = useState("127.0.0.1:18443");
   useEffect(() => {
@@ -292,18 +303,39 @@ function App() {
         </section>
         <section>
           <h2>
-            <Activity /> Ağ testi
+            <Activity /> Koşu yönetimi
           </h2>
           {p && (
             <aside>
-              <b>{p.state}</b> · {size(p.bytes)} · {p.rounds} tur ·{" "}
-              {p.participants.length} cihaz
+              <b>{p.state}</b> ·{" "}
+              {p.graph
+                ? "F32 MatMul"
+                : size(p.bytes) + " · " + p.rounds + " tur"}{" "}
+              · {p.participants.length} cihaz
               <p>
                 <code>{p.id}</code>
               </p>
-              {p.state === "Completed" && (
-                <p>Son tur {p.elapsed_us.at(-1)} µs</p>
-              )}
+              {p.state === "Completed" &&
+                (p.graph ? (
+                  <>
+                    <p>Doğrulanan çıktı · 4 × 7 · {p.graph.wire_bytes} B</p>
+                    <p>
+                      En büyük mutlak hata ·{" "}
+                      {p.graph.ranks[0]?.max_abs_error?.toExponential(3)}
+                    </p>
+                    {p.graph.ranks.map(
+                      (rank, i) =>
+                        rank && (
+                          <div key={i}>
+                            Rank {i} · Sütun [{rank.columns.join(", ")}) · Tepe{" "}
+                            {rank.peak_bytes} B · Kalan {rank.remaining_bytes} B
+                          </div>
+                        ),
+                    )}
+                  </>
+                ) : (
+                  <p>Son tur {p.elapsed_us.at(-1)} µs</p>
+                ))}
               {p.state === "Prepared" && (
                 <button
                   disabled={locked}
@@ -328,6 +360,10 @@ function App() {
               onSubmit={(e) => {
                 e.preventDefault();
                 const data = new FormData(e.currentTarget);
+                if (matrix) {
+                  send("matmul", { id: hub, address, peer: data.get("peer") });
+                  return;
+                }
                 send("plan", {
                   id: hub,
                   address,
@@ -337,6 +373,19 @@ function App() {
               }}
             >
               <label>
+                İşlem
+                <select
+                  value={matrix ? "matmul" : "network"}
+                  onChange={(e) => {
+                    setMatrix(e.target.value === "matmul");
+                    setHub("");
+                  }}
+                >
+                  <option value="network">Ağ testi</option>
+                  <option value="matmul">Dağıtık matris çarpımı</option>
+                </select>
+              </label>
+              <label>
                 PC worker
                 <select
                   value={hub}
@@ -344,11 +393,15 @@ function App() {
                   onChange={(e) => setHub(e.target.value)}
                 >
                   <option value="">Merkez seçin</option>
-                  {ready.map((n) => (
-                    <option key={n.id} value={n.id}>
-                      {n.id}
-                    </option>
-                  ))}
+                  {ready
+                    .filter(
+                      (n) => !matrix || n.backends.includes("theta.matmul.v1"),
+                    )
+                    .map((n) => (
+                      <option key={n.id} value={n.id}>
+                        {n.id}
+                      </option>
+                    ))}
                 </select>
               </label>
               <label>
@@ -359,26 +412,49 @@ function App() {
                   onChange={(e) => setAddress(e.target.value)}
                 />
               </label>
-              <div className="grid">
-                <label>
-                  Yük
-                  <select name="bytes">
-                    <option value="8192">8 KiB</option>
-                    <option value="16777216">16 MiB</option>
-                  </select>
-                </label>
-                <label>
-                  Tur
-                  <input
-                    type="number"
-                    min="1"
-                    max="1000"
-                    name="rounds"
-                    defaultValue="5"
-                    required
-                  />
-                </label>
-              </div>
+              {matrix ? (
+                <>
+                  <label>
+                    İkinci worker
+                    <select key={hub} name="peer" required defaultValue="">
+                      <option value="">Eş seçin</option>
+                      {ready
+                        .filter(
+                          (n) =>
+                            n.id !== hub &&
+                            n.backends.includes("theta.matmul.v1"),
+                        )
+                        .map((n) => (
+                          <option key={n.id} value={n.id}>
+                            {n.id}
+                          </option>
+                        ))}
+                    </select>
+                  </label>
+                  <p>F32 · X[4,8] × W[8,7] · 3 + 4 sütun · Tohum 42</p>
+                </>
+              ) : (
+                <div className="grid">
+                  <label>
+                    Yük
+                    <select name="bytes">
+                      <option value="8192">8 KiB</option>
+                      <option value="16777216">16 MiB</option>
+                    </select>
+                  </label>
+                  <label>
+                    Tur
+                    <input
+                      type="number"
+                      min="1"
+                      max="1000"
+                      name="rounds"
+                      defaultValue="5"
+                      required
+                    />
+                  </label>
+                </div>
+              )}
               <button disabled={locked || ready.length < 2}>
                 Plan hazırla
               </button>
@@ -402,18 +478,20 @@ function App() {
               </tr>
             </thead>
             <tbody>
-              {snapshot.history.map(([id, status, time, bytes, count, avg]) => (
-                <tr key={id}>
-                  <td>
-                    <code title={id}>{id.slice(0, 12)}</code>
-                  </td>
-                  <td>{status}</td>
-                  <td>{time}</td>
-                  <td>{size(bytes)}</td>
-                  <td>{count}</td>
-                  <td>{count ? avg + " µs" : "—"}</td>
-                </tr>
-              ))}
+              {snapshot.history.map(
+                ([id, status, time, bytes, count, avg, kind]) => (
+                  <tr key={id}>
+                    <td>
+                      <code title={id}>{id.slice(0, 12)}</code>
+                    </td>
+                    <td>{status}</td>
+                    <td>{time}</td>
+                    <td>{kind === "matmul" ? "F32 MatMul" : size(bytes)}</td>
+                    <td>{kind === "matmul" ? "—" : count}</td>
+                    <td>{count ? avg + " µs" : "—"}</td>
+                  </tr>
+                ),
+              )}
             </tbody>
           </table>
         ) : (

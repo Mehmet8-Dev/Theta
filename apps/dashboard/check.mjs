@@ -85,6 +85,18 @@ try {
   expect(await (await api.get(base + "/metrics")).text()).toContain(
     "infer_transfer_bytes_total 327680",
   );
+  await label("İşlem").selectOption("matmul");
+  await label("PC worker").selectOption(node);
+  await label("QUIC adresi").fill(hub);
+  await label("İkinci worker").selectOption({ index: 1 });
+  await button("Plan hazırla").click();
+  await check("Prepared");
+  await button("Başlat").click();
+  await check("Doğrulanan çıktı");
+  await check("En büyük mutlak hata");
+  await expect(page.locator("tbody tr")).toHaveCount(2);
+  await expect(page.locator("tbody")).toContainText("F32 MatMul");
+  console.log("B3: browser matmul verified");
   cut = true;
   for (const stream of streams) stream.destroy();
   await check("Bağlantı bekleniyor");

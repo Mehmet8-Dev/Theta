@@ -52,10 +52,12 @@ impl Store {
 }
 
 impl Store {
-    pub async fn history(&self) -> Result<Vec<(String, String, String, i64, i64, i64)>, Error> {
+    pub async fn history(
+        &self,
+    ) -> Result<Vec<(String, String, String, i64, i64, i64, Option<String>)>, Error> {
         sqlx::query_as("SELECT replace(r.run_id::text,'-',''), r.status, to_char(r.ended_at at time zone 'UTC','YYYY-MM-DD HH24:MI:SS'),
-            coalesce(max(b.payload_bytes),0)::bigint,count(b.seq),coalesce(avg(b.elapsed_us),0)::bigint
-            FROM (SELECT run_id,status,ended_at FROM runs WHERE ended_at IS NOT NULL ORDER BY ended_at DESC LIMIT 40) r
+            coalesce(max(b.payload_bytes),0)::bigint,count(b.seq),coalesce(avg(b.elapsed_us),0)::bigint, max(r.graph_summary->>'kind')
+            FROM (SELECT run_id,status,ended_at,graph_summary FROM runs WHERE ended_at IS NOT NULL ORDER BY ended_at DESC LIMIT 40) r
             LEFT JOIN benchmark_samples b USING(run_id) GROUP BY r.run_id,r.status,r.ended_at ORDER BY ended_at DESC")
             .fetch_all(&self.0).await
     }

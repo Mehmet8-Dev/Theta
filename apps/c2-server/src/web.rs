@@ -174,24 +174,32 @@ async fn action(State(p): State<Panel>, h: HeaderMap, Json(v): Json<Value>) -> R
                 .send(text.into())
                 .map_err(|_| BAD)?;
         }
-        "revoke" | "plan" | "start" | "cancel" => {
+        "revoke" | "plan" | "matmul" | "start" | "cancel" => {
             if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(BAD);
             }
             if op == "revoke" {
                 p.db.revoke(id).await.map_err(|_| BAD)?;
             } else {
-                let cmd = if op == "plan" {
+                let cmd = if matches!(op, "plan" | "matmul") {
                     let addr = v["address"]
                         .as_str()
                         .ok_or(BAD)?
                         .parse::<std::net::SocketAddr>()
                         .map_err(|_| BAD)?;
-                    format!(
-                        "plan {} {id} {addr} {}",
-                        v["bytes"].as_u64().ok_or(BAD)?,
-                        v["rounds"].as_u64().ok_or(BAD)?
-                    )
+                    if op == "matmul" {
+                        let peer = v["peer"]
+                            .as_str()
+                            .filter(|p| p.len() == 32 && p.bytes().all(|b| b.is_ascii_hexdigit()))
+                            .ok_or(BAD)?;
+                        format!("matmul {id} {addr} {peer}")
+                    } else {
+                        format!(
+                            "plan {} {id} {addr} {}",
+                            v["bytes"].as_u64().ok_or(BAD)?,
+                            v["rounds"].as_u64().ok_or(BAD)?
+                        )
+                    }
                 } else {
                     format!("{op} {id}")
                 };
