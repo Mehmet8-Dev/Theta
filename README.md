@@ -1,8 +1,8 @@
 # Dağıtık AI inference
 
-Bir PC ile üç Android telefon ve bir tableti aynı yerel ağda kullanan, GGML tabanlı özel inference runtime'ı için çalışma alanı. PC, C2 sunucusunu ve ayrı bir worker sürecini barındırır. C2, tarayıcıdan yönetilir. Android cihaz bir istemci, bir worker veya ikisi birden olabilir.
+Bir PC ile üç Android telefon ve bir tableti aynı yerel ağda kullanan, GGML tabanlı özel inference runtime'ı için çalışma alanı. PC, C2 sunucusunu ve ayrı bir worker sürecini barındırır. C2 şu anda yerel CLI ile yönetilir. Web paneli A7 kapsamındadır. Android cihaz bir istemci, bir worker veya ikisi birden olabilir.
 
-**Mevcut durum** • A1 alan tipleri, v1 Tonic/Prost sözleşmeleri ve A2 yerel C2 altyapısı çalışıyor. C2 şimdilik yalnızca sağlık ve hazır olma uçlarını sunar. Kayıt ve heartbeat akışı test sunucusunda doğrulanır. Android, React, gerçek worker bağlantısı, QUIC ve GGML aşamaları henüz uygulanmadı.
+**Mevcut durum** • Linux üzerinde C2, bağımsız worker süreçleriyle mTLS üzerinden gRPC bağlantısı kurar. Üyelik, kaynak raporu, sabit katılımcılı plan hazırlığı ve iptal çalışır. QUIC veri aktarımı, Android, React ve GGML henüz uygulanmadı.
 
 ## Başlangıç
 
@@ -10,6 +10,7 @@ Bir PC ile üç Android telefon ve bir tableti aynı yerel ağda kullanan, GGML 
 
 | Soru | Belge |
 |---|---|
+| İki worker ile nasıl denerim? | [A4 kayıt, plan ve iptal](docs/protocol/membership.md) |
 | Hangi iş hangi sırada tamamlanacak? | [P0 bağımlılıkları ve teslimler](docs/P0.md) |
 | Durum nerede tutulur, hata olursa ne yapılır? | [Sistem mimarisi](docs/architecture/system.md) |
 | GGML, Rust ve llama.cpp sınırı nerede? | [Runtime tasarımı](docs/architecture/runtime.md) |

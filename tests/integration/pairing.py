@@ -1,6 +1,7 @@
 """Run only against the disposable database created by c2-restart.sh."""
 from pathlib import Path
 import json
+from membership import exercise
 import os
 import socket
 import subprocess as sp
@@ -71,6 +72,10 @@ with tempfile.TemporaryDirectory() as root:
         node = approve(proc, invite, first)
     with listen("renew") as (proc, invite):
         assert approve(proc, invite, second, first) == node
+    peer = Path(root) / "peer.pem"
+    with listen("pair") as (proc, invite):
+        peer_id = approve(proc, invite, peer)
+    exercise(server, endpoint(), endpoint().split(":")[1], second, peer, peer_id)
     with listen("renew") as (proc, invite):
         reject(invite, first, bad)
         sp.run([server, "revoke", node], check=True)

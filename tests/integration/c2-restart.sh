@@ -2,7 +2,7 @@
 # Disposable Compose project. Does not touch the development database.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-cargo build --locked -p c2-server -p infer-cli
+cargo build --locked -p c2-server -p infer-cli -p worker-daemon
 binary="${CARGO_TARGET_DIR:-target}/debug/c2-server"
 tmp=$(mktemp -d)
 project="infer-test-$(openssl rand -hex 6)"
@@ -64,5 +64,6 @@ compose start postgres
 await_probe "$second" readyz epoch=4
 test "$(sql 'SELECT count(*) FROM nodes')" = 1
 test "$(sql 'SELECT count(*) FROM audit_events')" = 4
-timeout 60 python3 tests/integration/pairing.py
+kill "$other"; wait "$other" || true; other=''
+timeout 120 python3 -B tests/integration/pairing.py
 echo 'K02 / K08: persisted membership, exclusive leadership, interrupted run and lease recovery passed'

@@ -1,6 +1,6 @@
 # A3 · PC üzerinde cihaz eşleştirme
 
-İlk sürümde C2 yönetim komutları PostgreSQL'e doğrudan bağlanır. Her çalıştırmada tek cihaz için geçici bir TLS dinleyicisi açılır. Worker anahtarı istemcide üretilir. Android Keystore ve sürekli gRPC/QUIC oturumları sonraki entegrasyonlardır.
+İlk sürümde C2 yönetim komutları PostgreSQL'e doğrudan bağlanır. Her çalıştırmada tek cihaz için geçici bir TLS dinleyicisi açılır. Worker anahtarı istemcide üretilir. [A4 gRPC oturumları](membership.md) yeni sertifika paketlerini kullanır. Android Keystore ve QUIC sonraki entegrasyonlardır.
 
 ## Yerel deneme
 
