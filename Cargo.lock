@@ -950,6 +950,10 @@ version = "0.1.0"
 [[package]]
 name = "infer-cpu"
 version = "0.1.0"
+dependencies = [
+ "infer-ggml",
+ "infer-tensor",
+]
 
 [[package]]
 name = "infer-cuda"
@@ -966,6 +970,9 @@ dependencies = [
 [[package]]
 name = "infer-ggml"
 version = "0.1.0"
+dependencies = [
+ "infer-tensor",
+]
 
 [[package]]
 name = "infer-identity"

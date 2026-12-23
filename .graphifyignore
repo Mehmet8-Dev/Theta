@@ -9,3 +9,4 @@ apps/dashboard/dist/
 apps/dashboard/node_modules/
 .codex/
 target/
+third_party/ggml/

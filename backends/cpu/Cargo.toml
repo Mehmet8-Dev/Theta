@@ -8,3 +8,7 @@ license.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+infer-tensor = { path = "../../crates/tensor" }
+infer-ggml = { path = "../ggml" }
