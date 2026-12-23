@@ -1,4 +1,5 @@
 //! Freeze ordered ranks and sessions before any worker is asked to reserve memory.
+pub mod partition;
 use infer_cluster::{Member, Registry, State};
 use infer_core::{Error, MAX_PAYLOAD_BYTES, NodeId, SessionId};
 use std::{collections::BTreeMap, time::Instant};
