@@ -1,5 +1,6 @@
 //! Local C2 bootstrap. No worker commands are accepted until A3/A4.
 mod lease;
+mod pairing;
 use axum::{Router, extract::State, http::StatusCode, routing::get};
 use infer_storage::postgres::Store;
 use lease::{Gateway, Lease};
@@ -81,6 +82,10 @@ fn port(key: &str, default: u16) -> Result<u16> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let url = env::var("DATABASE_URL").map_err(|_| "DATABASE_URL is required")?;
+    let args: Vec<_> = env::args().skip(1).collect();
+    if !args.is_empty() {
+        return pairing::run(&url, &args).await.map_err(Into::into);
+    }
     let gw = Gateway::local(port("ETCD_PORT", 12379)?)?;
     let listener =
         tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port("C2_PORT", 18080)?))

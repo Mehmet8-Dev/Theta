@@ -1,6 +1,7 @@
 //! Database drivers are selected by each binary, independently of the wire protocol.
 #[cfg(feature = "postgres")]
 pub mod postgres {
+    mod enrollment;
     use sqlx::{Error, PgPool, postgres::PgPoolOptions};
     use std::time::Duration;
     #[derive(Clone)]
