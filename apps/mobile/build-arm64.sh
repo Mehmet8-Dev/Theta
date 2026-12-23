@@ -2,6 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 ndk="${NDK:-${ANDROID_HOME:?Set ANDROID_HOME}/ndk/27.3.13750724}"
+export NDK="$ndk"
 bin="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
 export CC_aarch64_linux_android="$bin/aarch64-linux-android24-clang"
 export AR_aarch64_linux_android="$bin/llvm-ar"

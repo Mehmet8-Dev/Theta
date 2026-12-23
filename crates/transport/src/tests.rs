@@ -95,3 +95,19 @@ async fn wrong_pin_is_rejected_despite_shared_ca() {
     let result = try_join_all(channels.into_iter().map(|c| c.run(Duration::from_secs(3)))).await;
     assert!(result.is_err());
 }
+
+#[tokio::test]
+async fn matrix_frame_binds_step_shape_and_finite_values() {
+    let (mut channels, _) = cluster(2, 128, 1);
+    let (hub, peer) = tokio::try_join!(
+        channels.remove(0).matrix_link(),
+        channels.remove(0).matrix_link()
+    )
+    .unwrap();
+    assert!(hub.send(1, [4, 9], &[0.; 36]).await.is_err());
+    assert!(hub.send(1, [1, 1], &[f32::NAN]).await.is_err());
+    for (step, shape) in [(2, [4, 8]), (1, [8, 4])] {
+        hub.send(1, [4, 8], &[0.; 32]).await.unwrap();
+        assert!(peer.receive(step, shape).await.is_err());
+    }
+}

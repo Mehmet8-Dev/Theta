@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, ensure};
+use infer_coordinator::{CAPABILITY, Program, TENSOR_BUDGET, WIRE_BYTES};
 use infer_core::{Epoch, NodeId, PROTOCOL_MAJOR, TransferPlan};
 use infer_protocol::{
     cluster::v1::{cluster_service_client::ClusterServiceClient, *},
@@ -23,6 +24,7 @@ struct Pending {
     channel: Option<DataChannel>,
     rounds: u32,
     reserved: u64,
+    program: Option<Program>,
 }
 pub struct Worker<P> {
     pub platform: P,
@@ -31,8 +33,19 @@ pub struct Worker<P> {
     pub boot: Vec<u8>,
 }
 impl<P: Platform> Worker<P> {
-    fn prepare(&self, plan: TransferPlan, req: &Prepare, budget: &Budget) -> Result<Pending> {
+    fn prepare(
+        &self,
+        plan: TransferPlan,
+        req: &Prepare,
+        budget: &Budget,
+        session: &[u8],
+    ) -> Result<Pending> {
         let until = Instant::now() + Duration::from_millis(plan.timeout_ms.into());
+        let program = req
+            .graph
+            .as_ref()
+            .map(|_| Program::compile(req, session))
+            .transpose()?;
         let mut reserved = plan.payload_bytes;
         let channel = if req.hub_addr.is_empty() {
             ensure!(
@@ -43,6 +56,9 @@ impl<P: Platform> Worker<P> {
         } else {
             let hub = req.hub_addr.parse()?;
             reserved = infer_transport::required(&plan)?;
+            if program.is_some() {
+                reserved += TENSOR_BUDGET as u64;
+            }
             ensure!(
                 reserved <= infer_core::Budget::from(budget).usable_bytes(),
                 "insufficient buffer budget"
@@ -60,6 +76,7 @@ impl<P: Platform> Worker<P> {
             channel,
             rounds: req.rounds,
             reserved,
+            program,
         })
     }
     pub async fn session(&self, channel: Channel) -> Result<()> {
@@ -70,7 +87,7 @@ impl<P: Platform> Worker<P> {
             boot_id: self.boot.clone(),
             capabilities: Some(Capabilities {
                 cpu_threads: std::thread::available_parallelism()?.get() as u32,
-                backends: vec!["cpu".into()],
+                backends: vec!["cpu".into(), CAPABILITY.into()],
                 budget: Some(self.platform.resources().0),
             }),
         };
@@ -92,7 +109,7 @@ impl<P: Platform> Worker<P> {
         .into_inner();
         self.platform.event("ready");
         let mut held: Option<Pending> = None;
-        let mut transfer = tokio::task::JoinSet::<Result<Vec<u64>>>::new();
+        let mut transfer = tokio::task::JoinSet::<Result<(Vec<u64>, Option<GraphResult>)>>::new();
         let mut report = None;
         for seq in 1u64.. {
             let (budget, health) = self.platform.resources();
@@ -107,10 +124,15 @@ impl<P: Platform> Worker<P> {
                 } else if let Some(result) = transfer.try_join_next() {
                     let mut outcome = reply(&job.plan, seq, Phase::Failed);
                     match result {
-                        Ok(Ok(samples)) => {
+                        Ok(Ok((samples, graph))) => {
                             outcome.phase = Phase::Completed as i32;
                             outcome.verified = true;
-                            outcome.bytes_transferred = job.reserved * 2 * job.rounds as u64;
+                            outcome.bytes_transferred = if graph.is_some() {
+                                WIRE_BYTES
+                            } else {
+                                job.reserved * 2 * job.rounds as u64
+                            };
+                            outcome.graph_result = graph;
                             outcome.elapsed_us = samples;
                         }
                         Ok(Err(e)) => eprintln!("QUIC transfer failed: {e}"),
@@ -145,7 +167,7 @@ impl<P: Platform> Worker<P> {
                     let plan =
                         infer_protocol::validate_prepare(&req, self.node, epoch, (&budget).into())?;
                     ensure!(held.is_none(), "already reserved");
-                    match self.prepare(plan.clone(), &req, &budget) {
+                    match self.prepare(plan.clone(), &req, &budget, &session.session_id) {
                         Ok(job) => {
                             report = Some(reply(&plan, seq + 1, Phase::Ready));
                             held = Some(job);
@@ -179,9 +201,26 @@ impl<P: Platform> Worker<P> {
                     );
                     if let Some(channel) = job.channel.take() {
                         self.platform.event("running");
-                        transfer.spawn(
-                            channel.run(job.until.saturating_duration_since(Instant::now())),
-                        );
+                        let program = job.program.take();
+                        let hash = job.plan.plan_hash;
+                        let until = job.until;
+                        transfer.spawn(async move {
+                            if let Some(program) = program {
+                                let report = tokio::time::timeout_at(
+                                    until,
+                                    infer_collectives::execute(channel, program, hash),
+                                )
+                                .await??;
+                                Ok((vec![], Some(report)))
+                            } else {
+                                Ok((
+                                    channel
+                                        .run(until.saturating_duration_since(Instant::now()))
+                                        .await?,
+                                    None,
+                                ))
+                            }
+                        });
                     }
                 }
                 None => {}

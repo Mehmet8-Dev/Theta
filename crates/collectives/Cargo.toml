@@ -8,3 +8,13 @@ license.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+anyhow = "1"
+infer-coordinator = { path = "../coordinator" }
+infer-cpu = { path = "../../backends/cpu" }
+infer-protocol.workspace = true
+infer-tensor = { path = "../tensor" }
+infer-transport = { path = "../transport" }
+sha2 = "0.10"
+tokio.workspace = true

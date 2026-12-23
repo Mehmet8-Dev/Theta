@@ -1,9 +1,11 @@
 //! A bounded, per-plan QUIC star. The TLS root authenticates the cluster;
 //! the fingerprint list from the control plane assigns each connection its rank.
 mod frame;
+mod matrix;
 use anyhow::{Context, Result, ensure};
 use futures_util::future::try_join_all;
 use infer_core::{MAX_PAYLOAD_BYTES, TransferPlan};
+pub use matrix::MatrixLink;
 use quinn::{
     Connection, Endpoint, TransportConfig,
     crypto::rustls::{QuicClientConfig, QuicServerConfig},

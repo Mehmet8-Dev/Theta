@@ -3,7 +3,7 @@ use anyhow::{Result, ensure};
 use infer_core::{MAX_PAYLOAD_BYTES, TransferPlan};
 use quinn::{Connection, RecvStream};
 
-fn header(p: &TransferPlan, rank: u32, seq: u64, response: bool) -> [u8; 68] {
+pub(super) fn header(p: &TransferPlan, rank: u32, seq: u64, response: bool) -> [u8; 68] {
     let mut h = [0; 68];
     h[..8].copy_from_slice(b"INFR\x01\x01\x01\x01");
     h[5] += u8::from(response);

@@ -17,3 +17,5 @@ tonic.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
 infer-transport = {path="../transport"}
+infer-coordinator = { path = "../coordinator" }
+infer-collectives = { path = "../collectives" }
