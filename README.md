@@ -15,7 +15,7 @@ Bir PC ile üç Android telefon ve bir tableti aynı yerel ağda kullanan, GGML 
 | İki worker tek bir matrisi nasıl çarpar? | [Grafik, dağıtık F32 çarpımı ve kabul kaydı](docs/architecture/matmul.md) |
 | QUIC aktarımını nasıl ölçerim? | [A5 ağ deneyi ve komutları](benchmarks/network/README.md) |
 | İki worker ile nasıl denerim? | [A4 kayıt, plan ve iptal](docs/protocol/membership.md) |
-| Sıradaki işler neler? | [MVP planı · P0-A, B, C ve P1](docs/MVP.md) |
+| Sıradaki işler neler? | [Ana plan](docs/MVP.md) · [Altyapı](docs/plans/P0-A.md) · [Hesaplama](docs/plans/P0-B.md) · [Inference](docs/plans/P0-C.md) · [P1](docs/plans/P1.md) |
 | Altyapı nasıl doğrulanıyor? | [P0-A iş listesi](docs/P0.md) |
 | Durum nerede tutulur, hata olursa ne yapılır? | [Sistem mimarisi](docs/architecture/system.md) |
 | GGML, Rust ve llama.cpp sınırı nerede? | [Runtime tasarımı](docs/architecture/runtime.md) |
