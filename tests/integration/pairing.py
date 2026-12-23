@@ -65,22 +65,23 @@ def reject(invitation, old, output):
     assert result.returncode != 0 and not output.exists()
 
 
-with tempfile.TemporaryDirectory() as root:
-    os.environ["C2_DATA_DIR"] = root
-    first, second, bad = (Path(root) / f"{name}.pem" for name in ("first", "second", "bad"))
-    with listen("pair") as (proc, invite):
-        node = approve(proc, invite, first)
-    with listen("renew") as (proc, invite):
-        assert approve(proc, invite, second, first) == node
-    peer = Path(root) / "peer.pem"
-    with listen("pair") as (proc, invite):
-        peer_id = approve(proc, invite, peer)
-    extra = Path(root) / "extra.pem"
-    with listen("pair") as (proc, invite):
-        extra_id = approve(proc, invite, extra)
-    exercise(server, endpoint(), endpoint().split(":")[1], second, peer, peer_id, extra, extra_id)
-    with listen("renew") as (proc, invite):
-        reject(invite, first, bad)
-        sp.run([server, "revoke", node], check=True)
-        reject(invite, second, bad)
-print("A3: TLS enrollment, mTLS renewal, rotation and revocation passed")
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as root:
+        os.environ["C2_DATA_DIR"] = root
+        first, second, bad = (Path(root) / f"{name}.pem" for name in ("first", "second", "bad"))
+        with listen("pair") as (proc, invite):
+            node = approve(proc, invite, first)
+        with listen("renew") as (proc, invite):
+            assert approve(proc, invite, second, first) == node
+        peer = Path(root) / "peer.pem"
+        with listen("pair") as (proc, invite):
+            peer_id = approve(proc, invite, peer)
+        extra = Path(root) / "extra.pem"
+        with listen("pair") as (proc, invite):
+            extra_id = approve(proc, invite, extra)
+        exercise(server, endpoint(), endpoint().split(":")[1], second, peer, peer_id, extra, extra_id)
+        with listen("renew") as (proc, invite):
+            reject(invite, first, bad)
+            sp.run([server, "revoke", node], check=True)
+            reject(invite, second, bad)
+    print("A3: TLS enrollment, mTLS renewal, rotation and revocation passed")

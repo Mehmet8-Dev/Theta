@@ -22,3 +22,13 @@ jobs:
           cargo tree -p infer-storage --features sqlite --edges normal --locked > /tmp/mobile-tree
           if grep -E 'sqlx-postgres|etcd-client' /tmp/mobile-tree; then exit 1; fi
       - run: tests/integration/c2-restart.sh
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build dashboard and install browser
+        working-directory: apps/dashboard
+        run: |
+          npm ci
+          npm run build
+          npx playwright install --with-deps chromium
+      - run: tests/integration/c2-restart.sh --web

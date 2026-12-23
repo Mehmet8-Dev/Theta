@@ -1,0 +1,49 @@
+"""Isolated browser, four peers and a hub. Run via c2-restart.sh --web."""
+import os
+import subprocess as sp
+from contextlib import ExitStack
+from pathlib import Path
+from pairing import approve, listen, endpoint, server
+from membership import wait_until, cli
+
+
+def launch(*args, **env):
+    proc = sp.Popen(args, env=dict(os.environ, **env))
+    stack.callback(proc.wait, timeout=5)
+    stack.callback(proc.terminate)
+    return proc
+
+
+def ready(count):
+    return wait_until(lambda s: sum(n["state"] == "Ready" for n in s["nodes"]) == count)
+
+
+with ExitStack() as stack:
+    root = Path(os.environ["C2_DATA_DIR"])
+    addr, hub = endpoint(), endpoint()
+    identities = []
+    for i in range(5):
+        pem = root / f"{i}.pem"
+        with listen("pair") as (proc, invite):
+            identities.append((approve(proc, invite, pem), pem))
+    launch(server, C2_GRPC_ADDR=addr)
+    wait_until(lambda _: True)
+    workers = [launch(server.parent / "worker-daemon", addr, pem,
+                      **({"WORKER_QUIC_ADDR": hub} if i == 0 else {}))
+               for i, (_, pem) in enumerate(identities)]
+    ready(5)
+    node = identities[0][0]
+    sp.run(["node", "apps/dashboard/check.mjs", node, hub, endpoint(),
+            str((server.parent / "infer-cli").resolve())], check=True, timeout=75)
+    run = cli("plan", "16777216", node, hub, "1000")["plan"]
+    wait_until(lambda s: s["plan"]["state"] == "Prepared")
+    cli("start", run["id"])
+    wait_until(lambda s: s["plan"]["state"] == "Running")
+    workers[-1].kill()
+    wait_until(lambda s: s["plan"]["state"] == "Failed")
+    ready(4)
+    sp.run(["python3", "-B", "benchmarks/network/run.py", node, hub,
+            "--peers", "3", "--rounds", "3", "--bytes", "8192"], check=True)
+    new = cli("nodes")["plan"]
+    assert new["id"] != run["id"] and identities[-1][0] not in new["participants"]
+    print("Linux: peer loss and recovery with a new group passed")

@@ -37,6 +37,12 @@ await_probe() {
     echo "timeout on port $1/$2, expected $3" >&2
     return 1
 }
+if [[ ${1:-} == --web ]]; then
+    export C2_WEB_TOKEN=$(openssl rand -hex 32)
+    export C2_PORT=$first C2_WEB_PORT=$second C2_DATA_DIR=$tmp
+    timeout 180 python3 -B tests/integration/web.py
+    exit
+fi
 C2_PORT=$first "$binary" >"$tmp/leader.log" 2>&1 & leader=$!
 await_probe "$first" readyz epoch=1
 C2_PORT=$second "$binary" >"$tmp/other.log" 2>&1 & other=$!
