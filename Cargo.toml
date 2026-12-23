@@ -1,0 +1,19 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.dependencies]
+infer-core = { path = "crates/core" }
+infer-protocol = { path = "crates/protocol" }
+prost = "0.14"
+tonic = "0.14"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "signal", "net"] }

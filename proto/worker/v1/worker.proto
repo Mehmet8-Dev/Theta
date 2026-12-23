@@ -1,0 +1,50 @@
+syntax = "proto3";
+package infer.worker.v1;
+
+// Worker commands travel over ClusterService.Heartbeat. No inbound Android RPC.
+message Prepare {
+  bytes run_id = 1;
+  fixed64 epoch = 2;
+  bytes plan_hash = 3;
+  fixed32 rank = 4;
+  repeated bytes peers = 5; // Ordered by rank, including the receiving worker.
+  fixed64 payload_bytes = 6;
+  fixed32 timeout_ms = 7;
+}
+message Start {
+  bytes run_id = 1;
+  fixed64 epoch = 2;
+  bytes plan_hash = 3;
+}
+message Cancel {
+  bytes run_id = 1;
+  fixed64 epoch = 2;
+  string reason = 3;
+}
+message Command {
+  oneof action {
+    Prepare prepare = 1;
+    Start start = 2;
+    Cancel cancel = 3;
+  }
+}
+enum Phase {
+  PHASE_UNSPECIFIED = 0;
+  PHASE_READY = 1;
+  PHASE_REJECTED = 2;
+  PHASE_STARTED = 3;
+  PHASE_COMPLETED = 4;
+  PHASE_CANCELLED = 5;
+  PHASE_FAILED = 6;
+  PHASE_CANCELLING = 7;
+}
+message Report {
+  bytes run_id = 1;
+  fixed64 epoch = 2;
+  fixed32 rank = 3;
+  fixed64 seq = 4;
+  fixed64 bytes_transferred = 5;
+  bool verified = 6;
+  Phase phase = 7;
+  string reason = 8;
+}

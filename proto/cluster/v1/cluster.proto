@@ -1,0 +1,70 @@
+syntax = "proto3";
+package infer.cluster.v1;
+import "worker/v1/worker.proto";
+
+service ClusterService {
+  rpc Register(RegisterRequest) returns (RegisterResponse);
+  rpc Heartbeat(stream Pulse) returns (stream Ack);
+  rpc GetTopology(TopologyRequest) returns (Topology);
+}
+message Budget {
+  fixed64 available_bytes = 1;
+  fixed64 user_limit_bytes = 2;
+  fixed64 reserve_bytes = 3;
+}
+message Capabilities {
+  fixed32 cpu_threads = 1;
+  Budget budget = 2;
+  repeated string backends = 3;
+}
+message RegisterRequest {
+  bytes node_id = 1;
+  bytes boot_id = 2;
+  fixed32 protocol_major = 3;
+  Capabilities capabilities = 4;
+}
+message RegisterResponse {
+  bytes session_id = 1;
+  fixed64 epoch = 2;
+  fixed32 heartbeat_ms = 3;
+  fixed32 lease_ms = 4;
+}
+message Health {
+  optional fixed32 battery_percent = 1;
+  optional bool charging = 2;
+  optional sfixed32 temperature_millicelsius = 3;
+}
+message Pulse {
+  bytes session_id = 1;
+  fixed64 seq = 2;
+  Budget budget = 3;
+  Health health = 4;
+  infer.worker.v1.Report report = 5;
+  fixed64 epoch = 6;
+}
+message Ack {
+  fixed64 ack_seq = 1;
+  fixed64 epoch = 2;
+  infer.worker.v1.Command command = 3;
+  optional fixed64 report_seq = 4;
+}
+message TopologyRequest { fixed64 known_revision = 1; }
+enum State {
+  STATE_UNSPECIFIED = 0;
+  STATE_REGISTERED = 1;
+  STATE_READY = 2;
+  STATE_BUSY = 3;
+  STATE_SUSPECT = 4;
+  STATE_OFFLINE = 5;
+  STATE_REVOKED = 6;
+}
+message Node {
+  bytes node_id = 1;
+  State state = 2;
+  string exclusion_reason = 3;
+  Budget budget = 4;
+}
+message Topology {
+  fixed64 revision = 1;
+  repeated Node nodes = 2;
+}
