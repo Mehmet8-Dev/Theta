@@ -25,7 +25,7 @@ pub struct Plan {
     started: BTreeSet<NodeId>,
     finished: BTreeSet<NodeId>,
     cancelled: bool,
-    failed: bool,
+    failure: Option<Value>,
     running: bool,
     hub: String,
     pins: Vec<Vec<u8>>,
@@ -163,7 +163,7 @@ impl Plan {
             elapsed: vec![],
             running: false,
             cancelled: false,
-            failed: false,
+            failure: None,
         };
         if let Some((mode, _)) = group {
             let graph = graph::collective(
@@ -216,7 +216,7 @@ impl Plan {
             .collect();
         let mode = Mode::of(g);
         Some(
-            json!({"kind":mode.name(),"partition":self.partition,"inner_offsets":g.inner_offsets,"plan_hash":hex::encode(&self.hash),
+            json!({"kind":mode.name(),"failure":self.failure,"partition":self.partition,"inner_offsets":g.inner_offsets,"plan_hash":hex::encode(&self.hash),
             "seed":g.seed,"shape":[g.rows,g.inner,g.columns],
             "column_offsets":g.column_offsets,"ranks":reports,"wire_bytes":mode.wire_bytes(0,self.ranks.len())}),
         )
@@ -269,6 +269,7 @@ impl Plan {
             hex::encode(&self.id) == id && self.rounds > 0,
             "invalid data plan"
         );
+        ensure!(!self.cancelled && !self.done(), "plan already stopped");
         if self.running {
             return Ok(());
         }
@@ -278,38 +279,48 @@ impl Plan {
     }
     pub fn cancel(&mut self, id: &str) -> Result<()> {
         ensure!(hex::encode(&self.id) == id, "incorrect plan ID");
-        if !self.done() {
-            self.cancelled = true;
-        }
+        self.stop(None);
         Ok(())
     }
-    fn abort(&mut self) {
-        if !self.cancelled {
-            self.failed = true;
+
+    // Freeze the first cause. Later reports only drain pending acknowledgements.
+    fn stop(&mut self, failure: Option<(Option<u32>, &str)>) {
+        if self.cancelled || self.done() {
+            return;
         }
+        self.failure =
+            failure.map(|(rank, reason)| json!({"rank":rank,"reason":reason,"state":self.state()}));
         self.cancelled = true;
+        self.results.fill(None);
+        self.elapsed.clear();
     }
+
     pub fn reconcile(&mut self, reg: &Registry, now: Instant) {
         if self.done() {
             return;
         }
-        let mut invalid = now >= self.deadline;
-        for &(id, sid) in &self.ranks {
-            let Some(m) = reg.nodes.get(&id) else {
-                self.sent.remove(&id);
-                invalid = true;
-                continue;
+        let mut cause = (now >= self.deadline).then_some((None, "deadline"));
+        for (rank, &(id, sid)) in self.ranks.iter().enumerate() {
+            // A suspect may still return with the same session. Keep
+            // sending Cancel until it acknowledges or its lease expires.
+            let (reason, unreachable) = match reg.nodes.get(&id) {
+                None => ("missing", true),
+                Some(m) if m.session != sid => ("session_changed", true),
+                Some(m) => match m.state(now) {
+                    State::Offline => ("offline", true),
+                    State::Revoked => ("revoked", true),
+                    State::Suspect => ("suspect", false),
+                    _ if exclusion(m, self.bytes, now).is_some() => ("ineligible", false),
+                    _ => continue,
+                },
             };
-            if m.session != sid || matches!(m.state(now), State::Offline | State::Revoked) {
-                invalid = true;
+            if unreachable {
                 self.sent.remove(&id);
             }
-            if exclusion(m, self.bytes, now).is_some() {
-                invalid = true;
-            }
+            cause.get_or_insert((Some(rank as u32), reason));
         }
-        if invalid {
-            self.abort()
+        if cause.is_some() {
+            self.stop(cause);
         }
     }
     pub fn done(&self) -> bool {
@@ -323,7 +334,7 @@ impl Plan {
         if self.cancelled {
             if !self.sent.is_empty() {
                 "Cancelling"
-            } else if self.failed {
+            } else if self.failure.is_some() {
                 "Failed"
             } else {
                 "Cancelled"
@@ -368,7 +379,7 @@ impl Plan {
     }
     pub fn status(&self) -> Value {
         json!({"id":hex::encode(&self.id),"graph":self.summary(),"bytes":self.bytes,"participants":self.ranks.iter().map(|p|hex::encode(p.0.as_bytes())).collect::<Vec<_>>(),
-            "state":self.state(),"hub":self.hub,"rounds":self.rounds,"elapsed_us":if self.state()=="Completed"{self.elapsed.as_slice()}else{&[]}})
+            "state":self.state(),"failure":self.failure,"hub":self.hub,"rounds":self.rounds,"elapsed_us":if self.state()=="Completed"{self.elapsed.as_slice()}else{&[]}})
     }
     fn expected(&self, rank: u32) -> u64 {
         self.bytes
@@ -419,12 +430,17 @@ impl Plan {
                                 self.elapsed.clone_from(&r.elapsed_us);
                             }
                         } else {
-                            self.abort();
+                            self.stop(Some((Some(rank), "invalid_completion")));
                         }
                         return None;
                     }
                     Phase::Cancelled | Phase::Rejected | Phase::Failed => {
-                        self.abort();
+                        let reason = match r.phase() {
+                            Phase::Cancelled => "worker_cancelled",
+                            Phase::Rejected => "reservation_rejected",
+                            _ => "worker_failed",
+                        };
+                        self.stop(Some((Some(rank), reason)));
                         self.sent.remove(&node);
                         return None;
                     }
@@ -648,5 +664,98 @@ mod tests {
         assert!(plan.valid_result(&report, 0));
         report.graph_result.as_mut().unwrap().output_sha256[0] = 0;
         assert!(!plan.valid_result(&report, 0));
+    }
+
+    #[test]
+    fn first_failure_survives_late_completions_and_repeated_start() {
+        let mut plan = prepared();
+        let id = hex::encode(&plan.id);
+        let (hub, sid) = plan.ranks[0];
+        let report = Report {
+            run_id: plan.id.clone(),
+            epoch: 3,
+            phase: Phase::Failed as i32,
+            ..Default::default()
+        };
+        plan.advance(hub, sid, 3, Some(&report));
+        assert_eq!(plan.state(), "Cancelling");
+        assert!(plan.start(&id).is_err());
+        let (peer, session) = plan.ranks[1];
+        assert!(matches!(
+            plan.advance(peer, session, 3, None).unwrap().action,
+            Some(Action::Cancel(_))
+        ));
+        let late = Report {
+            rank: 1,
+            phase: Phase::Completed as i32,
+            verified: true,
+            bytes_transferred: 16384,
+            ..report
+        };
+        plan.advance(peer, session, 3, Some(&late));
+        plan.cancel(&id).unwrap();
+        assert_eq!(plan.state(), "Failed");
+        assert_eq!(
+            plan.status()["failure"],
+            json!({"state":"Running","reason":"worker_failed","rank":0})
+        );
+        assert!(plan.start(&id).is_err());
+        assert!(plan.terminal().unwrap().elapsed.is_empty());
+    }
+
+    #[test]
+    fn stale_reports_do_not_cancel_or_release_new_ranks() {
+        let mut plan = prepared();
+        let (node, sid) = plan.ranks[0];
+        let report = Report {
+            run_id: plan.id.clone(),
+            epoch: 3,
+            phase: Phase::Failed as i32,
+            ..Default::default()
+        };
+        for invalid in [
+            Report {
+                epoch: 2,
+                ..report.clone()
+            },
+            Report {
+                run_id: vec![0; 16],
+                ..report.clone()
+            },
+            Report {
+                rank: 1,
+                ..report.clone()
+            },
+        ] {
+            plan.advance(node, sid, 3, Some(&invalid));
+        }
+        plan.advance(node, plan.ranks[1].1, 3, Some(&report));
+        assert_eq!(plan.state(), "Running");
+        assert_eq!(plan.sent.len(), 2);
+    }
+
+    #[test]
+    fn a_lost_session_cannot_leave_a_permanent_cancellation_or_replace_its_cause() {
+        let mut plan = prepared();
+        let (hub, sid) = plan.ranks[0];
+        let completed = Report {
+            run_id: plan.id.clone(),
+            epoch: 3,
+            phase: Phase::Completed as i32,
+            verified: true,
+            bytes_transferred: 16384,
+            elapsed_us: vec![1],
+            ..Default::default()
+        };
+        plan.advance(hub, sid, 3, Some(&completed));
+        assert_eq!(plan.elapsed, [1]);
+        let registry = Registry::new(Epoch::new(3).unwrap());
+        plan.reconcile(&registry, plan.deadline);
+        assert_eq!(plan.state(), "Failed");
+        assert!(plan.elapsed.is_empty());
+        assert_eq!(plan.status()["failure"]["reason"], "deadline");
+        assert!(plan.status()["failure"]["rank"].is_null());
+        plan.reconcile(&registry, Instant::now());
+        assert_eq!(plan.terminal().unwrap().state, "Failed");
     }
 }

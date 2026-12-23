@@ -225,4 +225,38 @@ mod tests {
         leaf.send(3, [4, 7], &[0.; 28]).await.unwrap();
         assert!(hub.seal().await.is_err());
     }
+
+    #[tokio::test]
+    async fn late_contribution_from_old_run_or_epoch_cannot_enter_new_sum() {
+        use infer_core::{Epoch, RunId};
+        let (mut channels, pool) = cluster(2, 128, 1);
+        let (hub, leaf) = tokio::try_join!(
+            channels.remove(0).matrix_link(),
+            channels.remove(0).matrix_link()
+        )
+        .unwrap();
+        for old in [
+            TransferPlan {
+                run_id: RunId::try_from(&[7; 16][..]).unwrap(),
+                ..leaf.channel.plan.clone()
+            },
+            TransferPlan {
+                epoch: Epoch::new(3).unwrap(),
+                ..leaf.channel.plan.clone()
+            },
+        ] {
+            let mut stream = leaf.peers[&0].open_uni().await.unwrap();
+            stream
+                .write_all(&header(&old, 0, 3, true, [4, 7], 0, 28))
+                .await
+                .unwrap();
+            stream.write_all(&[0; 112]).await.unwrap();
+            stream.finish().unwrap();
+            assert!(hub.receive_from(1, 3, [4, 7]).await.is_err());
+        }
+        leaf.send(3, [4, 7], &[1.; 28]).await.unwrap();
+        assert_eq!(hub.receive_from(1, 3, [4, 7]).await.unwrap(), [1.; 28]);
+        drop((hub, leaf));
+        assert_eq!(pool.available(), 256);
+    }
 }

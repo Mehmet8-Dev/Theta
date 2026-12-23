@@ -168,6 +168,9 @@ impl Service {
             return Err(denied());
         }
         let session = SessionId::try_from(p.session_id.as_slice()).map_err(|_| stale())?;
+        if p.report.as_ref().is_some_and(|r| r.seq != p.seq) {
+            return Err(stale());
+        }
         let budget = p.budget.as_ref().ok_or_else(stale)?.into();
         let health = p.health.unwrap_or_default();
         let sensors = Sensors {

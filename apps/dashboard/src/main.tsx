@@ -31,6 +31,7 @@ type Snapshot = {
     state: string;
     id: string;
     participants: string[];
+    failure?: { rank: number | null; reason: string; state: string } | null;
     bytes: number;
     rounds: number;
     elapsed_us: number[];
@@ -60,6 +61,19 @@ type Snapshot = {
     result?: boolean;
     pending?: boolean;
   };
+};
+const failureReasons: Record<string, string> = {
+  deadline: "Koşu süresi doldu",
+  missing: "Worker kaydı bulunamadı",
+  session_changed: "Worker oturumu değişti",
+  offline: "Worker çevrimdışı",
+  revoked: "Worker erişimi kaldırıldı",
+  suspect: "Worker zamanında yanıt vermedi",
+  ineligible: "Worker kaynakları yetersiz",
+  invalid_completion: "Sonuç doğrulanamadı",
+  worker_cancelled: "Worker işlemi iptal etti",
+  reservation_rejected: "Worker rezervasyonu reddetti",
+  worker_failed: "Worker işlemi tamamlayamadı",
 };
 const graphName = (kind: string) =>
   kind === "matmul"
@@ -341,6 +355,14 @@ function App() {
               <p>
                 <code>{p.id}</code>
               </p>
+              {p.failure && (
+                <p role="alert">
+                  {failureReasons[p.failure.reason] ?? p.failure.reason}
+                  {p.failure.rank !== null && <> · Rank {p.failure.rank}</>}
+                  {" · "}
+                  {p.failure.state}
+                </p>
+              )}
               {p.graph?.partition && (
                 <div>
                   <b>
