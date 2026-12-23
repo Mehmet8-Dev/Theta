@@ -4,7 +4,7 @@ Yerel ağdaki cihazlarla dağıtık AI inference.
 
 Bir PC ile üç Android telefon ve bir tableti aynı yerel ağda kullanan, GGML tabanlı özel inference runtime'ı için çalışma alanı. PC, C2 sunucusunu ve ayrı bir worker sürecini barındırır. Yönetim CLI veya yerel React paneli üzerinden yapılır.
 
-**[P0 açık](docs/MVP.md).** Linux süreçleri arasında gRPC kontrolü, mTLS ile QUIC aktarımı, iptal ve PostgreSQL geçmişi çalışıyor. Android ARM64 debug paketi üretildi. Fiziksel Android ve Wi-Fi deneyleri bekliyor. Ağ deneyleri sentetik U8 verisi taşıyor. [B1](docs/architecture/runtime.md#b1--yerel-f32-çarpımı) ile tek cihazda GGML F32 matris çarpımı çalışıyor. Dağıtık hesaplama ve model çalıştırma henüz açık.
+**[P0 açık](docs/MVP.md).** Linux süreçleri arasında gRPC kontrolü, mTLS ile QUIC aktarımı, iptal ve PostgreSQL geçmişi çalışıyor. Android ARM64 debug paketi üretildi. Fiziksel Android ve Wi-Fi deneyleri bekliyor. Ağ deneyleri sentetik U8 verisi taşıyor. [B1](docs/architecture/runtime.md#b1--yerel-f32-çarpımı) ile tek cihazda GGML F32 matris çarpımı çalışıyor. [B2–B3](docs/architecture/matmul.md) ile iki worker gerçek QUIC üzerinden tek matris çarpımını paylaşabiliyor. Model çalıştırma P0-C kapsamında.
 
 ## Başlangıç
 
@@ -12,6 +12,7 @@ Bir PC ile üç Android telefon ve bir tableti aynı yerel ağda kullanan, GGML 
 
 | Soru | Belge |
 |---|---|
+| İki worker tek bir matrisi nasıl çarpar? | [Grafik, dağıtık F32 çarpımı ve kabul kaydı](docs/architecture/matmul.md) |
 | QUIC aktarımını nasıl ölçerim? | [A5 ağ deneyi ve komutları](benchmarks/network/README.md) |
 | İki worker ile nasıl denerim? | [A4 kayıt, plan ve iptal](docs/protocol/membership.md) |
 | Sıradaki işler neler? | [MVP planı · P0-A, B, C ve P1](docs/MVP.md) |
@@ -35,9 +36,10 @@ cargo check --workspace --all-targets --all-features --locked
 cargo test --workspace --all-features --locked
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 tests/integration/c2-restart.sh
+tests/integration/c2-restart.sh --matmul
 ```
 
-Rust testleri sistemde protoc veya çalışan bir veritabanı servisi gerektirmez. Protoc sürümü Cargo ile sabitlenir. İlk derlemeden sonra `cargo test -p infer-protocol --locked --offline` ile sözleşme kontrollerini tekrarla. Son komut ayrıca Docker Compose, Python 3, OpenSSL ve curl gerektirir. Özel anahtarlar, cihaz verileri, model dosyaları ve ölçüm çıktıları Git'e eklenmez.
+Rust testleri sistemde protoc veya çalışan bir veritabanı servisi gerektirmez. Protoc sürümü Cargo ile sabitlenir. İlk derlemeden sonra `cargo test -p infer-protocol --locked --offline` ile sözleşme kontrollerini tekrarla. Entegrasyon testleri ayrıca Docker Compose, Python 3, OpenSSL ve curl gerektirir. Özel anahtarlar, cihaz verileri, model dosyaları ve ölçüm çıktıları Git'e eklenmez.
 
 ## Dizinler
 
