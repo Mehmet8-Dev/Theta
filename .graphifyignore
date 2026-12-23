@@ -1,0 +1,11 @@
+var/
+benchmarks/results/
+infrastructure/data/
+apps/mobile/build/
+apps/mobile/.dart_tool/
+apps/mobile/android/.gradle/
+apps/mobile/android/app/src/main/jniLibs/
+apps/dashboard/dist/
+apps/dashboard/node_modules/
+.codex/
+target/

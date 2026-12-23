@@ -28,3 +28,6 @@
 *.invite.svg
 
 control.sock
+
+# Local Graphify index and runtime files
+/graphify-out/
