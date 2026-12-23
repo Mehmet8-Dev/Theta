@@ -27,7 +27,7 @@ impl std::error::Error for Error {}
 
 macro_rules! identifier {
     ($name:ident) => {
-        #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+        #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
         pub struct $name([u8; 16]);
         impl TryFrom<&[u8]> for $name {
             type Error = Error;

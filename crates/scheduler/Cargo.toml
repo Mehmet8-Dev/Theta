@@ -7,3 +7,7 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+infer-core.workspace = true
+infer-cluster.workspace = true

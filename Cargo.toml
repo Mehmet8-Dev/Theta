@@ -21,5 +21,8 @@ unsafe_op_in_unsafe_fn = "deny"
 infer-core = { path = "crates/core" }
 infer-protocol = { path = "crates/protocol" }
 prost = "0.14"
-tonic = "0.14"
+tonic = { version = "0.14", features = ["tls-ring"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "signal", "net"] }
+infer-cluster = { path = "crates/cluster" }
+infer-scheduler = { path = "crates/scheduler" }
+tokio-stream = "0.1"

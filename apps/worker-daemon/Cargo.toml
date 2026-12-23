@@ -7,3 +7,14 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+anyhow = "1"
+infer-core.workspace = true
+infer-protocol.workspace = true
+infer-identity = { path = "../../crates/identity" }
+infer-resource-manager = { path = "../../crates/resource-manager" }
+tonic.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+hex = "0.4"

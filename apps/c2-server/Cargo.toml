@@ -19,3 +19,10 @@ infer-identity = { path = "../../crates/identity" }
 infer-discovery = { path = "../../crates/discovery" }
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 anyhow = "1"
+infer-core.workspace = true
+infer-protocol.workspace = true
+infer-cluster.workspace = true
+infer-scheduler.workspace = true
+tonic.workspace = true
+tokio-stream.workspace = true
+hex = "0.4"
