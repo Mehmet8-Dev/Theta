@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Disposable Compose project. Does not touch the development database.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+cargo build --locked -p c2-server
+binary="${CARGO_TARGET_DIR:-target}/debug/c2-server"
+tmp=$(mktemp -d)
+project="infer-test-$(openssl rand -hex 6)"
+export POSTGRES_PASSWORD=$(openssl rand -hex 24)
+read -r first second PG_PORT ETCD_PORT < <(python3 - <<'PY'
+import socket
+sockets=[socket.socket() for _ in range(4)]
+for sock in sockets: sock.bind(("127.0.0.1",0))
+print(*(s.getsockname()[1] for s in sockets))
+PY
+)
+export PG_PORT ETCD_PORT
+compose() { docker compose -f infrastructure/docker/compose.yaml -p "$project" "$@"; }
+cleanup() {
+    for pid in "${leader:-}" "${other:-}"; do
+        if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
+    done
+    compose down --volumes >/dev/null
+    rm -rf "$tmp"
+}
+trap cleanup EXIT
+trap 'cat "$tmp"/*.log >&2 || true' ERR
+compose up -d --wait --wait-timeout 60
+export DATABASE_URL="postgres://infer:$POSTGRES_PASSWORD@127.0.0.1:$PG_PORT/infer"
+sql() { compose exec -T postgres psql -U infer -d infer -v ON_ERROR_STOP=1 -Atc "$1"; }
+probe() { curl -s --noproxy '*' --max-time 1 "http://127.0.0.1:$1/$2" || true; }
+await_probe() {
+    for _ in {1..100}; do
+        if [[ "$(probe "$1" "$2")" == "$3" ]]; then return 0; fi
+        sleep .25
+    done
+    echo "timeout on port $1/$2, expected $3" >&2
+    return 1
+}
+C2_PORT=$first "$binary" >"$tmp/leader.log" 2>&1 & leader=$!
+await_probe "$first" readyz epoch=1
+C2_PORT=$second "$binary" >"$tmp/other.log" 2>&1 & other=$!
+await_probe "$second" livez alive
+sleep 3
+await_probe "$second" readyz 'not ready'
+await_probe "$first" readyz epoch=1
+sql "INSERT INTO nodes(node_id) VALUES(gen_random_uuid());
+     INSERT INTO runs(run_id, request_id, plan_hash, epoch, status)
+     SELECT gen_random_uuid(),gen_random_uuid(),decode(repeat('01',32),'hex'),1,status
+     FROM unnest(ARRAY['Running','Completed']) AS status"
+kill "$leader"; wait "$leader" || true; leader=''
+await_probe "$second" readyz epoch=2
+test "$(sql 'SELECT count(*) FROM nodes')" = 1
+test "$(sql 'SELECT status FROM runs ORDER BY status')" = $'Completed\nInterrupted'
+compose stop -t 2 etcd
+await_probe "$second" readyz 'not ready'
+await_probe "$second" livez alive
+compose start etcd
+await_probe "$second" readyz epoch=3
+compose stop -t 5 postgres
+await_probe "$second" readyz 'not ready'
+await_probe "$second" livez alive
+compose start postgres
+await_probe "$second" readyz epoch=4
+test "$(sql 'SELECT count(*) FROM nodes')" = 1
+test "$(sql 'SELECT count(*) FROM audit_events')" = 4
+echo 'K02 / K08: persisted membership, exclusive leadership, interrupted run and lease recovery passed'

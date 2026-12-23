@@ -1,0 +1,12 @@
+# Mimari karar kayıtları
+
+Durumlar tasarım tercihlerini gösterir. Uygulama durumu [P0 listesinde](../P0.md) tutulur. Karar değişirse eski gerekçeyi koru ve onu değiştiren kaydı bağlantıla.
+
+| Kimlik | Durum | Karar ve gerekçe | Bedel veya tekrar inceleme koşulu |
+|---|---|---|---|
+| ADR-01 | Kabul | Yalnızca AI inference. GGML üzerinde özel Rust runtime. llama.cpp doğruluk referansı. | Model grafiği ve sürüm uyumunu ekip üstlenir. İlk model R1'de sabitlenir. |
+| ADR-02 | Kabul | Rust C2 ile PC worker ayrı süreçler. Android Flutter, Rust worker ile dar FFI üzerinden konuşur. React paneli C2 API'sini kullanır. | Android servis ömrü ve native paketleme fiziksel cihazda sınanır. |
+| ADR-03 | Kabul | gRPC/Protobuf kontrol, Quinn/QUIC güvenilir akışlar veri taşır. İkisi de mTLS kullanır. mDNS aday bulur. | İki kanalın kimlik bağları ve iptali birlikte test edilir. QUIC hız üstünlüğü varsayılmaz. |
+| ADR-04 | Kabul | PostgreSQL kalıcı merkezi durum, SQLite yerel durum, etcd geçici üyelik ve liderlik içindir. | Tek PC ortak arıza noktasıdır. Bağımsız sunucular eklendiğinde gerçek HA planı açılır. |
+| ADR-05 | Ölçüm bekliyor | İlk deney ağırlıklı tensor paralelliği ve PC merkezli reduce + broadcast. PC yerel referans kalır. | [A9 verisi](../research/wifi6.md) ile katılımcı setini belirle. Gerçek hız kararını R4'te ver. |
+| ADR-06 | İlk kurulum tercihi | PC worker dinler, mobil cihazlar bağlantıyı başlatır. Mobil cihazlar arasında doğrudan trafik gerekmez. | PC ağ maliyeti baskınsa alternatif collective topolojilerini aynı yükle ölç. |

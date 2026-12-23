@@ -1,6 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = [
+    "apps/c2-server",
+    "apps/worker-daemon",
+    "apps/cli",
+    "crates/*",
+    "backends/*",
+]
 
 [workspace.package]
 version = "0.1.0"

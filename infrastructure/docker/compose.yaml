@@ -1,0 +1,40 @@
+name: infer-p0
+services:
+  postgres:
+    image: postgres:17.6-alpine
+    environment:
+      POSTGRES_USER: infer
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      POSTGRES_DB: infer
+    ports:
+      - "127.0.0.1:${PG_PORT:-15432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "infer", "-d", "infer"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+  etcd:
+    image: registry.k8s.io/etcd:3.5.17-0
+    entrypoint: ["/usr/local/bin/etcd"]
+    command:
+      - --name=local
+      - --data-dir=/etcd-data
+      - --listen-client-urls=http://0.0.0.0:2379
+      - --advertise-client-urls=http://127.0.0.1:2379
+      - --listen-peer-urls=http://127.0.0.1:2380
+      - --initial-advertise-peer-urls=http://127.0.0.1:2380
+      - --initial-cluster=local=http://127.0.0.1:2380
+    ports:
+      - "127.0.0.1:${ETCD_PORT:-12379}:2379"
+    volumes:
+      - etcddata:/etcd-data
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/etcdctl", "endpoint", "health"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+volumes:
+  pgdata:
+  etcddata:

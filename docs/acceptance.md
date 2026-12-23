@@ -1,0 +1,35 @@
+# P0 kabul ve arıza testleri
+
+## Yerel doğrulama durumu
+
+- **K01 geçti.** [Rust sözleşme testleri](../crates/protocol/tests/contract.rs) sahte worker, sürüm, bütçe, epoch, sabit şema ve loopback gRPC akışını sınar.
+- **K02 ve K08 sunucu bölümü geçti.** [Docker senaryosu](../tests/integration/c2-restart.sh) sentetik üyelik, lider devri, yarım işlerin kesilmesi ve etcd ile PostgreSQL kesintilerini sınar. SQLite testi işçi tercihlerini yeniden açıp doğrular. Gerçek sertifikayla kayıt, Ready geçişi ve gecikmiş Start reddi A3–A4'te sınanacak.
+- **K03–K07 ve K09–K11 bekliyor.** Gerçek cihaz deneyi yapılmadı.
+
+## Test matrisi
+
+Her kanıtla birlikte sürüm, koşu kimliği, beklenen ve gözlenen sonuç tutulur. Gerçek mobil testlerin yerini simülasyon alamaz.
+
+| Kod | Ortam ve işlem | Geçiş ölçütü |
+|---|---|---|
+| K01 | Entegrasyon. Geçerli mesajı geri oku, sonra farklı ana sürüm ve kaldırılmış alan örneği gönder. | Kimlik ve birimler korunur. Uyumsuz istek yürütülmez. Şema denetimi numara tekrarını yakalar. |
+| K02 | Entegrasyon. Boş depolara migration uygula, cihaz eşleştir, servisleri yeniden başlat. | Tek kalıcı cihaz kaydı vardır. Yeni heartbeat olmadan Ready görünmez. |
+| K03 | Entegrasyon. Sahte keşif, yanlış kök, süresi dolmuş QR, ikinci kullanım, iptal edilen sertifika ve farklı QUIC kimliği dene. | Yetkisiz üye veya veri aktarımı sayısı sıfır. Geçerli cihaz her iki kanalda kabul edilir. |
+| K04 | Dağıtık. İki worker bağla, birini kes ve eski session ile geç heartbeat gönder. | Lease bitince Offline, plan dışında. Yeniden kayıt tek etkin oturum oluşturur. |
+| K05 | Entegrasyon. 8 KiB ve 16 MiB aktar, sonra taşan shape, erken FIN, fazla byte ve sahte rank gönder. | Geçerli iki yük byte düzeyinde aynı. Hatalılar reddedilir. Rezervasyon bütçeyi aşmaz. |
+| K06 | Arıza. Tampon doluyken iptal et, aynı isteği tekrar gönder, eski sonucu geciktir. | Tek terminal kayıt. İptal zaman aşımı içinde tüm rezervasyonlar bırakılır. Geciken paket sonucu değiştirmez. |
+| K07 | Android. Şarj koşulu, bellek sınırı, ekran kilidi ve süreç ölümü dene. | Yerel limitler korunur. Devam edemeyen worker zamanında çıkarılır. Kullanıcı tekrar başlatabilir. |
+| K08 | Arıza. etcd erişimini kes, aktif C2'yi öldür, yeniden başlat ve eski epoch ile Start gönder. | Sahiplik kaybında yeni plan yok. Eski dönem reddedilir. Yarım iş Interrupted olur. |
+| K09 | Web. Oturumsuz yazma, çift tıklama, sayfa yenileme ve SSE kesintisi dene. | Yetkisiz yazma yok. Tek run_id ve doğru nihai durum. Hassas içerik loglarda görünmez. |
+| K10 | Fiziksel. PC ve dört mobil cihazı eşleştir. Birini aktif turdan çıkar. Ardından yeni grupla başlat. | İlk koşu sahte başarı üretmez. Yeni koşu farklı kimlikle tamamlanır. Katılımcı listeleri saklanır. |
+| K11 | Fiziksel. N0–N5 serilerini uygula ve özet tablosunu ham veriden yeniden üret. | Grup, gerçek bağlantılar, hata paydaları ve süre dağılımları bulunur. ADR-05'e ölçüm kararı işlenir. |
+
+## İlk demo akışı
+
+1. C2 ile PC worker'ı başlat. Panelde tek hazır worker ve işlenebilir kaynak bütçesi görünür.
+2. Telefonda QR okut, PC'den onayla. Panelde iki worker görünür.
+3. 8 KiB testini başlat. Byte doğrulamasını ve tur süresini aynı run_id ile gör.
+4. 16 MiB testinde iptal et. Tamponların bırakıldığını kontrol et.
+5. Diğer iki telefon ve tableti ekle. Bağlantı kaybı ile K10'u göster. N2 özetini dışa aktar.
+
+**Kapanış kaydı** • Her K kodu için geçti, kaldı veya çalıştırılamadı durumu, kanıt yolu ve varsa engeli yaz. Bir zorunlu fiziksel test eksikse P0 açık kalır. Bu belge Cargo iskeletinin derleme kontrolünden bağımsızdır.
