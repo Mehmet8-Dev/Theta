@@ -47,6 +47,9 @@ if [[ ${1:-} == --web ]]; then
     export C2_WEB_TOKEN=$(openssl rand -hex 32)
     export C2_PORT=$first C2_WEB_PORT=$second C2_DATA_DIR=$tmp
     timeout 180 python3 -B tests/integration/web.py
+    test "$(sql "SELECT count(*) FROM runs WHERE status='Interrupted'")" = 1
+    test "$(sql "SELECT count(*) FROM run_members JOIN runs USING(run_id) WHERE status='Interrupted'")" = 4
+    echo "K08: interrupted plan and four participants persisted"
     exit
 fi
 C2_PORT=$first "$binary" >"$tmp/leader.log" 2>&1 & leader=$!

@@ -172,7 +172,13 @@ impl Plan {
         }
     }
     pub fn terminal(&self) -> Option<infer_storage::postgres::Outcome> {
-        if self.rounds == 0 || !self.done() {
+        if !self.done() {
+            return None;
+        }
+        self.outcome()
+    }
+    pub fn outcome(&self) -> Option<infer_storage::postgres::Outcome> {
+        if self.rounds == 0 {
             return None;
         }
         Some(infer_storage::postgres::Outcome {

@@ -29,7 +29,7 @@ with ExitStack() as stack:
         pem = root / f"{i}.pem"
         with listen("pair") as (proc, invite):
             identities.append((approve(proc, invite, pem), pem))
-    launch(server, C2_GRPC_ADDR=addr)
+    controller = launch(server, C2_GRPC_ADDR=addr)
     for _ in range(80):
         if (root / "control.sock").exists():
             break
@@ -58,3 +58,18 @@ with ExitStack() as stack:
     new = cli("nodes")["plan"]
     assert new["id"] != run["id"] and identities[-1][0] not in new["participants"]
     print("Linux: peer loss and recovery with a new group passed")
+
+    crash = cli("plan", "16777216", node, hub, "1000")["plan"]
+    wait_until(lambda s: s["plan"]["state"] == "Prepared")
+    cli("start", crash["id"])
+    time.sleep(3)
+    assert cli("nodes")["plan"]["state"] == "Running"
+    controller.kill()
+    controller.wait(timeout=5)
+    launch(server, C2_GRPC_ADDR=addr)
+    time.sleep(2)
+    current = wait_until(lambda s: s["epoch"] > 1, timeout=35)
+    assert current["plan"] is None
+    assert sp.run([server.parent / "infer-cli", "start", crash["id"]],
+                  capture_output=True, timeout=5).returncode != 0
+    print("K08: stale Start rejected after real C2 crash", crash["id"])

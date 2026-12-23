@@ -10,8 +10,9 @@ pub struct Outcome {
     pub elapsed: Vec<u64>,
 }
 impl Store {
-    /// A terminal event and its samples commit together. Replays cannot overwrite an outcome.
-    pub async fn finish_run(&self, epoch: i64, outcome: &Outcome) -> Result<(), Error> {
+    /// Freeze membership before dispatch. A terminal event and samples commit together.
+    /// Replays cannot overwrite an outcome or cross an epoch boundary.
+    pub async fn save_run(&self, epoch: i64, outcome: &Outcome) -> Result<(), Error> {
         let mut tx = self.0.begin().await?;
         sqlx::query("SELECT epoch FROM cluster_state WHERE epoch=$1 FOR SHARE")
             .bind(epoch)
@@ -19,7 +20,10 @@ impl Store {
             .await?;
         let created = sqlx::query(
             "INSERT INTO runs(run_id,request_id,plan_hash,epoch,status,ended_at)
-            VALUES ($1::uuid,$1::uuid,$2,$3,$4,now()) ON CONFLICT(run_id) DO NOTHING",
+            VALUES ($1::uuid,$1::uuid,$2,$3,$4,CASE WHEN $4='Preparing' THEN NULL ELSE now() END)
+            ON CONFLICT(run_id) DO UPDATE SET status=excluded.status,ended_at=excluded.ended_at
+            WHERE runs.epoch=excluded.epoch AND runs.plan_hash=excluded.plan_hash
+              AND runs.status='Preparing' AND excluded.ended_at IS NOT NULL",
         )
         .bind(&outcome.id)
         .bind(&outcome.hash)
@@ -29,7 +33,7 @@ impl Store {
         .await?;
         if created.rows_affected() > 0 {
             for (rank, node) in outcome.members.iter().enumerate() {
-                sqlx::query("INSERT INTO run_members VALUES ($1::uuid,$2::uuid,$3)")
+                sqlx::query("INSERT INTO run_members VALUES ($1::uuid,$2::uuid,$3) ON CONFLICT(run_id,node_id) DO NOTHING")
                     .bind(&outcome.id)
                     .bind(node)
                     .bind(rank as i32)

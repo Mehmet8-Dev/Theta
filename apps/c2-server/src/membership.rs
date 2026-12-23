@@ -41,7 +41,7 @@ impl Group {
             plan.reconcile(&self.registry, Instant::now())
         }
     }
-    fn admin(&mut self, input: &str) -> anyhow::Result<Value> {
+    async fn admin(&mut self, input: &str, db: &Store) -> anyhow::Result<Value> {
         self.reconcile();
         let mut bytes = self
             .plan
@@ -62,7 +62,13 @@ impl Group {
                         "previous result pending"
                     );
                 }
-                self.plan = Some(Plan::new(&self.registry, bytes, args)?);
+                let plan = Plan::new(&self.registry, bytes, args)?;
+                // Publish only after membership and the recovery marker are durable.
+                if let Some(outcome) = plan.outcome() {
+                    db.save_run(self.registry.epoch.get() as i64, &outcome)
+                        .await?;
+                }
+                self.plan = Some(plan);
             }
             ["start", id] => self
                 .plan
@@ -293,7 +299,7 @@ impl Service {
             }
             o
         };
-        self.db.finish_run(self.epoch as i64, &outcome).await?;
+        self.db.save_run(self.epoch as i64, &outcome).await?;
         let mut group = self.group.lock().await;
         if group
             .plan
@@ -350,7 +356,8 @@ impl Service {
                         .group
                         .lock()
                         .await
-                        .admin(&input)
+                        .admin(&input, &self.db)
+                        .await
                         .unwrap_or_else(|e| json!({"error":e.to_string()}));
                     if self.persist().await.is_err() {
                         return Err(std::io::Error::other("result unavailable"));
