@@ -26,6 +26,30 @@ struct Pending {
     reserved: u64,
     wire_bytes: u64,
     program: Option<Program>,
+    tensors: infer_tensor::Pool,
+    available_before: usize,
+}
+impl Pending {
+    // A terminal report may only leave after the data task has joined and
+    // both prepared and running reservations have been returned.
+    fn release(self, pool: &Pool) -> Result<()> {
+        drop(self.channel);
+        let active = self.tensors.usage().active_bytes;
+        let available = pool.available();
+        ensure!(
+            active == 0 && available == self.available_before,
+            "worker reservation leak"
+        );
+        #[cfg(feature = "fault-injection")]
+        eprintln!(
+            "B6 released {:?} {} {} {}",
+            self.plan.run_id.as_bytes(),
+            self.available_before,
+            available,
+            active
+        );
+        Ok(())
+    }
 }
 pub struct Worker<P> {
     pub platform: P,
@@ -47,6 +71,7 @@ impl<P: Platform> Worker<P> {
             .as_ref()
             .map(|_| Program::compile(req, session))
             .transpose()?;
+        let available_before = self.pool.available();
         let mut reserved = plan.payload_bytes;
         let channel = if req.hub_addr.is_empty() {
             ensure!(
@@ -72,6 +97,8 @@ impl<P: Platform> Worker<P> {
             Some(self.platform.prepare(plan.clone(), route, &self.pool)?)
         };
         Ok(Pending {
+            available_before,
+            tensors: infer_tensor::Pool::new(TENSOR_BUDGET),
             plan,
             until,
             channel,
@@ -123,8 +150,8 @@ impl<P: Platform> Worker<P> {
                 {
                     transfer.shutdown().await;
                     report = Some(reply(&job.plan, seq, Phase::Failed));
+                    held.take().unwrap().release(&self.pool)?;
                     self.platform.event("failed");
-                    held = None;
                 } else if let Some(result) = transfer.try_join_next() {
                     let mut outcome = reply(&job.plan, seq, Phase::Failed);
                     match result {
@@ -142,13 +169,13 @@ impl<P: Platform> Worker<P> {
                         Ok(Err(e)) => eprintln!("QUIC transfer failed: {e}"),
                         Err(_) => eprintln!("transfer task interrupted"),
                     }
+                    held.take().unwrap().release(&self.pool)?;
                     self.platform.event(if outcome.verified {
                         "completed"
                     } else {
                         "failed"
                     });
                     report = Some(outcome);
-                    held = None;
                 }
             }
             let pulse = Pulse {
@@ -176,6 +203,11 @@ impl<P: Platform> Worker<P> {
                             report = Some(reply(&plan, seq + 1, Phase::Ready));
                             held = Some(job);
                             self.platform.event("prepared");
+                            #[cfg(feature = "fault-injection")]
+                            {
+                                eprintln!("B6 reserved");
+                                infer_collectives::checkpoint("prepare");
+                            }
                         }
                         Err(e) => {
                             eprintln!("reservation rejected: {e}");
@@ -189,9 +221,9 @@ impl<P: Platform> Worker<P> {
                     if let Some(job) = &held {
                         if cancel.run_id == job.plan.run_id.as_bytes() {
                             transfer.shutdown().await;
-                            self.platform.event("cancelled");
                             report = Some(reply(&job.plan, seq + 1, Phase::Cancelled));
-                            held = None;
+                            held.take().unwrap().release(&self.pool)?;
+                            self.platform.event("cancelled");
                         }
                     }
                 }
@@ -208,11 +240,12 @@ impl<P: Platform> Worker<P> {
                         let program = job.program.take();
                         let hash = job.plan.plan_hash;
                         let until = job.until;
+                        let tensors = job.tensors.clone();
                         transfer.spawn(async move {
                             if let Some(program) = program {
                                 let report = tokio::time::timeout_at(
                                     until,
-                                    infer_collectives::execute(channel, program, hash),
+                                    infer_collectives::execute(channel, program, hash, tensors),
                                 )
                                 .await??;
                                 Ok((vec![], Some(report)))

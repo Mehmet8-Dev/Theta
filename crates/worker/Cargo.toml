@@ -19,3 +19,7 @@ tokio-stream.workspace = true
 infer-transport = {path="../transport"}
 infer-coordinator = { path = "../coordinator" }
 infer-collectives = { path = "../collectives" }
+infer-tensor = { path = "../tensor" }
+
+[features]
+fault-injection = ["infer-collectives/fault-injection"]

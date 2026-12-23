@@ -21,3 +21,6 @@ tokio-stream.workspace = true
 hex = "0.4"
 infer-transport = {path="../../crates/transport"}
 infer-worker = {path="../../crates/worker"}
+
+[features]
+fault-injection = ["infer-worker/fault-injection"]

@@ -2,7 +2,9 @@
 # Disposable Compose project. Does not touch the development database.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-cargo build --locked -p c2-server -p infer-cli -p worker-daemon
+features=()
+if [[ ${1:-} == --faults ]]; then features=(--features worker-daemon/fault-injection); fi
+cargo build --locked -p c2-server -p infer-cli -p worker-daemon "${features[@]}"
 binary="${CARGO_TARGET_DIR:-target}/debug/c2-server"
 tmp=$(mktemp -d)
 project="infer-test-$(openssl rand -hex 6)"
@@ -37,6 +39,17 @@ await_probe() {
     echo "timeout on port $1/$2, expected $3" >&2
     return 1
 }
+if [[ ${1:-} == --faults ]]; then
+    export C2_PORT=$first C2_DATA_DIR=$tmp WORKER_LIMIT_MIB=256
+    PYTHONPATH=tests/integration timeout 180 python3 -B tests/fault-injection/collectives.py
+    test "$(sql "SELECT count(*) FROM runs")" = 5
+    test "$(sql "SELECT count(*) FROM runs WHERE status='Failed' AND ended_at IS NOT NULL AND graph_summary->'failure'->>'reason' IS NOT NULL")" = 4
+    test "$(sql "SELECT count(*) FROM runs WHERE status='Completed' AND ended_at IS NOT NULL")" = 1
+    test "$(sql "SELECT count(*) FROM run_members")" = 15
+    test "$(sql "SELECT count(*) FROM benchmark_samples")" = 0
+    echo 'B6: four failed runs and one verified recovery persisted'
+    exit
+fi
 if [[ ${1:-} == --sum || ${1:-} == --weighted ]]; then
     export C2_PORT=$first C2_DATA_DIR=$tmp
     timeout 180 python3 -B tests/integration/web.py "$1"

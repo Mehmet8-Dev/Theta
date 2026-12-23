@@ -1,11 +1,23 @@
 //! Deterministic F32 column gather and inner-axis SUM.
 use anyhow::{Context, Result, ensure};
-use infer_coordinator::{K, M, Mode, N, Program, TENSOR_BUDGET};
+#[cfg(test)]
+use infer_coordinator::TENSOR_BUDGET;
+use infer_coordinator::{K, M, Mode, N, Program};
 use infer_protocol::worker::v1::{GraphResult, Operator};
 use infer_tensor::{Layout, Pool, Tensor};
 use infer_transport::Channel;
 use sha2::{Digest, Sha256};
 use std::ops::Range;
+
+/// Only the local process harness can arm a checkpoint. The test kills the
+/// process after seeing the marker, so no timer has to race a small matrix.
+#[cfg(feature = "fault-injection")]
+pub fn checkpoint(stage: &str) {
+    if std::env::var("THETA_TEST_PAUSE").as_deref() == Ok(stage) {
+        eprintln!("B6 checkpoint {stage}");
+        std::thread::sleep(std::time::Duration::from_secs(20));
+    }
+}
 
 // Same row-major LCG stream used by the B1 reference test.
 fn values(mut seed: u32) -> impl Iterator<Item = f32> {
@@ -43,6 +55,8 @@ fn partial(pool: &Pool, x: &[f32], seed: u32, inner: Range<usize>) -> Result<Vec
     {
         *dst = v;
     }
+    #[cfg(feature = "fault-injection")]
+    checkpoint("matmul");
     Ok(infer_cpu::matmul(pool, &a, &b)?.data().to_vec())
 }
 
@@ -115,9 +129,9 @@ pub async fn execute(
     channel: Channel,
     program: Program,
     plan_hash: [u8; 32],
+    pool: Pool,
 ) -> Result<GraphResult> {
     let link = channel.matrix_link().await?;
-    let pool = Pool::new(TENSOR_BUDGET);
     let hub = program.rank == 0;
     let seed = program.seed;
     let mut total: Option<[f32; M * N]> = None;
@@ -147,6 +161,8 @@ pub async fn execute(
                         .await?
                         .try_into()
                         .map_err(|_| anyhow::anyhow!("invalid output length"))?;
+                    #[cfg(feature = "fault-injection")]
+                    checkpoint("distribution");
                     report.max_abs_error = Some(verify(seed, &y)?);
                     report.output_sha256 = checksum(&y);
                 }
@@ -168,11 +184,11 @@ pub async fn execute(
                 } else {
                     partial
                 };
-                let storage = pool.clone();
-                shard = Some(
-                    tokio::task::spawn_blocking(move || product(&storage, &x, seed, slice))
-                        .await??,
-                );
+                // Both worker runtimes are multithreaded. Keep the native call
+                // inside this task so abort + join cannot detach its buffers.
+                shard = Some(tokio::task::block_in_place(|| {
+                    product(&pool, &x, seed, slice)
+                })?);
             }
             Operator::Gather => {
                 let local = shard.take().context("missing product")?;
@@ -193,6 +209,10 @@ pub async fn execute(
                     let mut parts = vec![(0, local)];
                     for peer in 1..program.count {
                         parts.push((peer, link.receive_from(peer, step.id, [M, N]).await?));
+                        #[cfg(feature = "fault-injection")]
+                        if peer == 1 {
+                            checkpoint("reduce");
+                        }
                     }
                     let y = reduce(program.count, parts)?;
                     report.max_abs_error = Some(verify(seed, &y)?);

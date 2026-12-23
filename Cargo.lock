@@ -1109,6 +1109,7 @@ dependencies = [
  "infer-coordinator",
  "infer-core",
  "infer-protocol",
+ "infer-tensor",
  "infer-transport",
  "tokio",
  "tokio-stream",
