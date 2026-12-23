@@ -8,7 +8,11 @@
 - **K04 geçti.** [Linux süreç testi](../tests/integration/membership.py) iki ayrı worker ile hazırlık, iptal, bağlantı kaybı, yeniden kayıt, eski oturumun kapatılması, bellek limiti ve gRPC sertifika iptalini doğrular. [Registry testleri](../crates/cluster/src/lib.rs) geç ve yinelenen heartbeat mesajlarını sınar.
 - **K05 geçti.** [Çerçeve testleri](../crates/transport/src/frame.rs) ve [gerçek QUIC soket testleri](../crates/transport/src/tests.rs) boyut taşması, sahte rank, yanlış sertifika, geçersiz sıra ve eksik/fazla byte vakalarını kapsar.
 - **K06 geçti.** [C2 plan testleri](../apps/c2-server/src/plan.rs) gecikmiş rapor ve başarısız doğrulamayı, [entegrasyon senaryosu](../tests/integration/c2-restart.sh) tekrarlanan Start/Cancel ile aktif sertifika iptalini sınar. PostgreSQL'de üç başarılı, bir iptal ve bir başarısız veri koşusu, toplam yedi doğrulanmış tur gözlendi.
-- **K07 ve K09–K11 bekliyor.** Gerçek cihaz deneyi yapılmadı.
+- **K07 çalıştırılamadı.** ARM64 debug APK, APK imza kontrolü, Flutter analizi ve widget testi geçti. ADB cihaz listesi boş. Fiziksel şarj, bellek, kilit ve süreç ölümü bekliyor.
+- **K08 geçti.** [Gerçek C2 çökme testi](../tests/integration/web.py) çalışan `5d2318abdf31a17f9d3adc3a71e25719` koşusunda C2'yi öldürdü. Epoch 2 eski Start isteğini reddetti. PostgreSQL'de dört katılımcıyla tek Interrupted kayıt doğrulandı.
+- **K09 geçti.** [Chromium testi](../apps/dashboard/check.mjs) ile `fc214f8b350f9a2163890af97f2be4bd` koşusunda 401, 403, eşleştirme, sayfa yenileme, çift tıklama, kesilen SSE, yeniden bağlanma, tek geçmiş kaydı ve çıkış doğrulandı.
+- **K10 fiziksel test çalıştırılamadı.** Linux kontrol deneyinde merkez ve dört eş ile `e3fc37cb0968d3e2ad3fa9efc1274310` koşusu eş kaybında Failed oldu. Merkez ve kalan üç eşle `dbdfd7731b9dae5bea9e70e102a62428` tamamlandı.
+- **K11 kısmi.** [N0](research/wifi6.md) altı planla doğrulandı. Telefon ve tablet olmadan N1–N5 ve cihaz grubu seçimi yapılamadı. P0 açık.
 
 ## Test matrisi
 

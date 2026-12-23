@@ -2,7 +2,7 @@
 
 **Karar sorusu** — Aynı PC worker ile hangi Android cihaz grubu, tek yanıt üretiminde iletişime ayırabildiğimiz zamana sığar?
 
-Modem Wi-Fi 6 destekliyor. Telefon ve tabletlerin gerçekten kullandığı standart, kanal, PC bağlantısı ve gecikmeler henüz ölçülmedi. Bu belge sonuç içermez.
+Modem Wi-Fi 6 destekliyor. Telefon ve tabletlerin gerçekten kullandığı standart, kanal, PC bağlantısı ve gecikmeler henüz ölçülmedi. Fiziksel test için ADB üzerinde bağlı cihaz görülmedi.
 
 ## Deney kaydı
 
@@ -49,3 +49,14 @@ R2'de aynı gruplarla önce doğru reduce + broadcast uygula. Her token için s�
 **Örnek bütçe** — 32 katman, katman başına iki sıralı collective ve 10 token/s hedefi varsayılsın. Bir token 100 ms sürmelidir. Hesap ve diğer işler 60 ms tutarsa iletişime 40 ms, 64 collective başına ortalama 0,625 ms düşer. Bunlar hedef örneğidir. Gerçek grafik, örtüşme ve cihaz ölçümleri sonucu değiştirir.
 
 R4'te aynı model ve aynı token dizileri ile PC yerel ve dağıtık koşuları sırayla tekrarla. İlk token süresini, decode token/s değerini ve token aralığı p95'ini raporla. Kazanç tekrarlar arasındaki oynaklığı aşmıyorsa hız artışı iddia etme. Daha yavaş bir grup yalnızca modele bellek sağlıyorsa bunu kapasite sonucu olarak ayrı işaretle.
+
+## N0 sonucu
+
+Linux debug, kaynak `b9fe993`, tek PC, iki ayrı worker süreci, loopback, gerçek Quinn ve mTLS. [Sürücü ve rapor komutları](../../benchmarks/network/README.md) aynı biçimde veri üretir. Sistem eşzamanlı derlemeler de yürüttü. Değerler kontrollü performans karşılaştırması için kullanılmamalı.
+
+| Yük | Doğrulanan tur | Isınma | Ölçüm | p50 | p95 | Maksimum |
+|---|---:|---:|---:|---:|---:|---:|
+| 8 KiB | 3000 / 3000 | 60 | 2940 | 0,790 ms | 2,028 ms | 13,471 ms |
+| 16 MiB | 99 / 99 | 9 | 90 | 469,260 ms | 738,530 ms | 1097,897 ms |
+
+Her yük üç ayrı bağlantı grubunda çalıştı. Hatalı, iptal veya zaman aşımına uğrayan plan yoktu. N0 için kablosuz kanal, mobil sinyal gücü ve Android sensörleri uygulanamaz. Tüm ham CSV ve ortam kayıtları yerel `benchmarks/results` dizinindedir. Mobil cihaz grubu seçimi ve gerçek all-reduce kararı N1–N5 sonrasına açık bırakıldı.

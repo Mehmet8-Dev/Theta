@@ -1,8 +1,8 @@
 # Dağıtık AI inference
 
-Bir PC ile üç Android telefon ve bir tableti aynı yerel ağda kullanan, GGML tabanlı özel inference runtime'ı için çalışma alanı. PC, C2 sunucusunu ve ayrı bir worker sürecini barındırır. C2 şu anda yerel CLI ile yönetilir. Web paneli A7 kapsamındadır. Android cihaz bir istemci, bir worker veya ikisi birden olabilir.
+Bir PC ile üç Android telefon ve bir tableti aynı yerel ağda kullanan, GGML tabanlı özel inference runtime'ı için çalışma alanı. PC, C2 sunucusunu ve ayrı bir worker sürecini barındırır. Yönetim CLI veya yerel React paneli üzerinden yapılır.
 
-**Mevcut durum** • Linux üzerinde C2, bağımsız worker süreçleriyle mTLS üzerinden gRPC bağlantısı kurar. Üyelik, kaynak raporu, sabit katılımcılı plan hazırlığı ve iptal çalışır. A5 ile QUIC üzerinden doğrulanmış sentetik U8 aktarımı ve PostgreSQL sonuç kaydı eklendi. Android, React ve GGML henüz uygulanmadı.
+**P0 açık.** Linux süreçleri arasında gRPC kontrolü, mTLS ile QUIC aktarımı, iptal ve PostgreSQL geçmişi çalışıyor. Android ARM64 debug paketi üretildi. Fiziksel Android ve Wi-Fi deneyleri bekliyor. Bu aşamanın yükü sentetik U8 verisi. GGML ile model çalıştırma [sonraki aşamada](docs/architecture/runtime.md).
 
 ## Başlangıç
 
@@ -44,3 +44,60 @@ Rust testleri sistemde protoc veya çalışan bir veritabanı servisi gerektirme
 - `benchmarks/` ağ, tensor, kolektif iletişim ve inference deneyleri.
 - `tests/` entegrasyon, dağıtık sistem ve arıza testleri.
 - `docs/` çalışma planı, mimari, kararlar ve araştırma.
+
+## PC ve Android ile ilk koşu
+
+1. [Docker kılavuzu](infrastructure/docker/README.md) ile PostgreSQL ve etcd'yi başlat. Aynı kabukta `DATABASE_URL` ve `POSTGRES_PASSWORD` yüklü kalsın. Çalışan C2 varsa ikinci süreç açmadan önce durdur.
+2. [PC eşleştirmesiyle](docs/protocol/enrollment.md) bir kez `var/worker.pem` üret. C2'yi aşağıdaki ayarlarla depo kökünden başlat. `PC_IP` için yerel ağ arayüzündeki gerçek IP'yi kullan. Paneli yalnız PC'den aç. Telefonlardan TCP 18443 ve 18444 ile UDP 19444 erişimi gerekir.
+
+```bash
+export PC_IP=192.168.1.20
+npm --prefix apps/dashboard ci
+npm --prefix apps/dashboard run build
+cargo build --locked -p c2-server -p infer-cli -p worker-daemon
+(umask 077; test -f var/operator || openssl rand -hex 32 > var/operator)
+C2_WEB_TOKEN="$(cat var/operator)" C2_GRPC_ADDR="$PC_IP:18444" \
+    "${CARGO_TARGET_DIR:-target}/debug/c2-server"
+```
+
+3. İkinci kabukta aynı `PC_IP` ve varsa `CARGO_TARGET_DIR` değerlerini ayarla. PC worker'ı başlat.
+
+```bash
+export WORKER_BENCH_DIR="$PWD/var/traces"
+mkdir -p "$WORKER_BENCH_DIR"
+WORKER_QUIC_ADDR="$PC_IP:19444" "${CARGO_TARGET_DIR:-target}/debug/worker-daemon" \
+    "$PC_IP:18444" var/worker.pem
+```
+
+4. [Panelde](http://127.0.0.1:18081) `var/operator` içeriğiyle oturum aç. İlk hazır cihazın kimliğini merkez olarak sakla. **Cihaz eşleştir** ile `PC_IP:18443` adresinde davet oluştur. [Android uygulamasında](apps/mobile/README.md) QR okut. Parmak izleri eşleşiyorsa ilk 12 haneyi PC'de onayla. Her cihaz için ayrı davet kullan.
+5. Telefonda Worker modunu başlat. Panelde PC worker'ı, `PC_IP:19444`, 8 KiB ve 5 tur seç. **Plan hazırla** ve ardından **Başlat** ile doğrulanmış sonucu geçmişte kontrol et. Grup tüm uygun cihazlardan oluşur. Dışarıda kalacak cihazları önce duraklat.
+6. 16 MiB ile uzun bir koşu başlatıp **İptal et** düğmesini dene. Cihaz kaybı için ayrı bir koşuda tek telefonu duraklat. İlk işin başarısız olduğunu ve yeni grubun farklı bir kimlik aldığını doğrula. Bir cihazı kalıcı olarak çıkarmak için ayrıntısından sertifikasını iptal et.
+
+## İzleme
+
+C2 paneli açıkken `http://127.0.0.1:18081/metrics` aynı makinede oturumsuz toplu değerler sunar. Prometheus'u [örnek yapılandırma](infrastructure/prometheus/prometheus.yml) ile PC'de çalıştır. Grafana'da yerel Prometheus veri kaynağını ekle ve [panel JSON dosyasını](infrastructure/grafana/infer.json) içe aktar. Gözlemler saniyelik anlık durumlardan türetilir. Hızlı geçişler kaçabilir. Kesin koşu geçmişi PostgreSQL'dedir.
+
+## Yedekleme ve geri dönüş
+
+Aktif işleri durdur, C2 ve worker'ları kapat. Docker kılavuzundaki ortamı yükle. Yeni ve erişimi sınırlı bir dizin kullan.
+
+```bash
+umask 077
+backup=$(mktemp -d "$HOME/infer-backup.XXXXXX")
+compose_file=infrastructure/docker/compose.yaml
+docker compose -f "$compose_file" exec -T postgres pg_dump -U infer -Fc infer > "$backup/infer.dump"
+cp var/ca.pem var/worker.pem "$backup/"
+```
+
+Yedeği şifreli ortamda tut. Aynı CA birden fazla aktif kümede çalışmasın. Boş bir geri dönüş veritabanı ve yeni bir C2 dizini kullan.
+
+```bash
+docker compose -f "$compose_file" exec -T postgres createdb -U infer infer_restored
+docker compose -f "$compose_file" exec -T postgres pg_restore --exit-on-error --no-owner \
+    -U infer -d infer_restored < "$backup/infer.dump"
+export C2_DATA_DIR="$PWD/var/restored"
+mkdir -m 700 "$C2_DATA_DIR" && cp "$backup"/*.pem "$C2_DATA_DIR/"
+export DATABASE_URL="postgres://infer:${POSTGRES_PASSWORD}@127.0.0.1:15432/infer_restored"
+```
+
+Yeni operatör anahtarı üret. Yedekten sonraki sertifika iptallerini yeniden uygula. C2'yi yukarıdaki gibi başlat, CLI kabuğunda da aynı C2_DATA_DIR değerini kullan. Worker'ı geri yüklenen PEM ile aç. Eski etcd lease'lerini yükleme. Yeni epoch, geçmiş ve yeni heartbeat sonrası Ready durumunu kontrol et. Android anahtarı cihazdan taşınmaz. CA kayıpsa yeni kümede yeniden eşleştirme gerekir.

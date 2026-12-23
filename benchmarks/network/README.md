@@ -36,8 +36,30 @@ cargo run -p infer-cli -- cancel PLAN_ID
 
 Bir plan 60 saniyeyle sınırlıdır. Bu süre hazırlık ve operatör bekleyişini de kapsar. En fazla 1000 tur seçilebilir. Eş başına bir yük tamponu turlar boyunca tekrar kullanılır. Merkezde gereken uygulama belleği eş sayısı × yük boyutudur. Quinn, TLS ve işletim sisteminin kendi bellek kullanımı bu rezervasyona dahil değildir. Oturum, sertifika veya worker kaybında yeni katılımcı eklenmez.
 
-Normal bitişte PostgreSQL'de runs ve run_members birlikte kaydedilir. Başarılı turların benchmark_samples kayıtlarında node_id merkezi, payload_bytes eş başına boyutu gösterir. A5'te çalışan plan RAM'dedir. C2 sonuç kaydından önce kapanırsa o koşu geri yüklenmez.
+Normal bitişte PostgreSQL'de runs ve run_members birlikte kaydedilir. Başarılı turların benchmark_samples kayıtlarında node_id merkezi, payload_bytes eş başına boyutu gösterir. Plan ve üyeler dağıtımdan önce kaydedilir. C2 çökerse yeni lider yarım işi Interrupted olarak kapatır.
 
 ## Tekrarlanabilir testler
 
 `cargo test -p infer-transport -p c2-server --locked` hatalı başlık, yetki, iptal, zaman aşımı ve terminal durum testlerini çalıştırır. `tests/integration/c2-restart.sh` geçici PostgreSQL ve etcd ortamında üç worker ile aynı sürücüyü, kimlik iptalini ve SQL örnek sayılarını sınar.
+
+## A9 ölçüm sürücüsü
+
+```bash
+tests/integration/c2-restart.sh --n0
+python3 benchmarks/network/report.py
+```
+
+N0 geçici Compose ortamında iki Linux worker ile üç tekrar yapar. Sonuçlar Git dışındaki `benchmarks/results/<run_id>/` dizinindedir. Raporu aynı ham dosyalardan yeniden üretmek için `python3 benchmarks/network/report.py DIZIN` çalıştır. Kaynak sürümü, grup, ağ profili ve yük ayrı tutulur.
+
+Mobil deneylerde [matrise](../../docs/research/wifi6.md) göre yalnızca ilgili worker'ları aç. PC worker ve sürücü aynı `WORKER_BENCH_DIR` dizinini kullanmalı. Cihaz seri numarası, SSID, anahtar veya davet içermeyen `var/ortam.json` dosyasına her cihazın takma adını, node kimliğini, modelini, sistem sürümünü, bağlantı tipini, bant ve sinyalini, PC güç profilini ve ortam trafiğini yaz. Ölçemediğin değerlerin nedenini belirt.
+
+```bash
+export WORKER_BENCH_DIR="$PWD/var/traces"
+python3 benchmarks/network/experiment.py N1 "$HUB_ID" "$PC_IP:19444" --peers 1 --environment var/ortam.json
+python3 benchmarks/network/experiment.py N2 "$HUB_ID" "$PC_IP:19444" --peers 4 --environment var/ortam.json
+python3 benchmarks/network/report.py
+```
+
+N1'i her cihazla, N2'yi iki ve dört eşle, N3'ü bir, iki ve dört eşle çalıştır. N3'te ayrıca `--cancel` kullan. N4 dört eşle 15 dakika boyunca yeni planlar başlatır. Her planın hazırlık ve kapanış aralığı vardır. N5 dört eşle çalışırken çıkacak uyarıda bir telefonun Wi-Fi bağlantısını kes ve ikinci uyarıda geri aç. Yeni koşuyla toparlanmayı doğrula.
+
+1000 turluk protokol sınırından dolayı küçük yükte 20 ısınma ve 980 ölçüm, büyük yükte 3 ısınma ve 30 ölçüm alınır. Kurulum süresi merkezin bağlantı beklemeye başlamasından grubun tamamlanmasına kadardır. Son rank, doğrulama süresi, plan başına desen tohumu ve ayrılan uygulama tamponu CSV'dedir. Tampon değeri sürecin RSS'i değildir. N4 sıcaklıkları plan başlangıcında alınır. Başarısız koşuların planlanan turları paydaya girer. Doğrulanmamış kısmi turlar için süre tahmin edilmez.
