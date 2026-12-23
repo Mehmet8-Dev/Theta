@@ -129,7 +129,7 @@ function App() {
     return (
       <main className="login">
         <Network size={36} />
-        <h1>Infer</h1>
+        <h1>Θ Theta</h1>
         <p>Yerel küme yönetimi</p>
         <form
           onSubmit={(e) => {
@@ -162,7 +162,7 @@ function App() {
     <main>
       <header>
         <Network />
-        <strong>Infer</strong>
+        <strong>Θ Theta</strong>
         <span> / Küme yönetimi</span>
         <button className="light" onClick={() => send("logout")}>
           <LogOut size={16} />

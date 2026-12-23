@@ -1,4 +1,6 @@
-# Dağıtık AI inference
+# Θ Theta
+
+Yerel ağdaki cihazlarla dağıtık AI inference.
 
 Bir PC ile üç Android telefon ve bir tableti aynı yerel ağda kullanan, GGML tabanlı özel inference runtime'ı için çalışma alanı. PC, C2 sunucusunu ve ayrı bir worker sürecini barındırır. Yönetim CLI veya yerel React paneli üzerinden yapılır.
 

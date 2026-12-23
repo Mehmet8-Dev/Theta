@@ -150,7 +150,7 @@ class _WorkerPageState extends State<WorkerPage> {
   Widget build(BuildContext context) {
     final locked = running || busy;
     return Scaffold(
-      appBar: AppBar(title: const Text('Infer  /  Cihaz')),
+      appBar: AppBar(title: const Text('Θ Theta  /  Cihaz')),
       body: ListView(
         padding: const EdgeInsets.all(22),
         children: [
