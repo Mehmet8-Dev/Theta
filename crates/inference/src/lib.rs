@@ -1,1 +1,118 @@
-//! GGML tabanlı özel runtime için grafik, KV cache ve token döngüsü.
+//! C1 CPU reference. Recompute the entire short prefix without persistent KV state.
+use anyhow::{Result, ensure};
+use infer_model_manager::Model;
+use infer_tensor::{Layout, Pool, Tensor};
+
+fn project(pool: &Pool, x: &[f32], weights: &[f32], k: usize) -> Result<Vec<f32>> {
+    let n = weights.len() / k;
+    let wt = Tensor::from_slice(pool, Layout::contiguous(&[n, k])?, weights)?;
+    let mut y = vec![0.; x.len() / k * n];
+    infer_ggml::multiply_rows(pool, x, &wt, &mut y)?;
+    ensure!(y.iter().all(|v| v.is_finite()), "nonfinite projection");
+    Ok(y)
+}
+
+fn norm(x: &[f32], w: &[f32]) -> Vec<f32> {
+    let mut y = x.to_vec();
+    for row in y.chunks_exact_mut(64) {
+        let scale = (row.iter().map(|v| v * v).sum::<f32>() / 64. + 1e-5)
+            .sqrt()
+            .recip();
+        for (v, a) in row.iter_mut().zip(w) {
+            *v *= scale * a;
+        }
+    }
+    y
+}
+
+fn rope(x: &mut [f32], width: usize) {
+    for (pos, row) in x.chunks_exact_mut(width).enumerate() {
+        for (i, pair) in row.chunks_exact_mut(2).enumerate() {
+            let (s, c) = (pos as f32 * 10000f32.powf(-((i % 4) as f32) / 4.)).sin_cos();
+            let (a, b) = (pair[0], pair[1]);
+            pair[0] = a * c - b * s;
+            pair[1] = a * s + b * c;
+        }
+    }
+}
+
+fn attention(q: &[f32], k: &[f32], v: &[f32]) -> Vec<f32> {
+    let mut y = vec![0.; q.len()];
+    for (h, query) in q.chunks_exact(8).enumerate() {
+        let pos = h / 8;
+        let kv = (h % 8) / 2 * 8;
+        let mut scores: Vec<_> = (0..=pos)
+            .map(|t| {
+                let key = &k[t * 32 + kv..][..8];
+                query.iter().zip(key).map(|(a, b)| a * b).sum::<f32>() / 8f32.sqrt()
+            })
+            .collect();
+        let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        for s in &mut scores {
+            *s = (*s - max).exp();
+        }
+        let sum = scores.iter().sum::<f32>();
+        for (t, s) in scores.iter().enumerate() {
+            for j in 0..8 {
+                y[h * 8 + j] += s / sum * v[t * 32 + kv + j];
+            }
+        }
+    }
+    y
+}
+
+pub fn logits(model: &Model, ids: &[usize]) -> Result<Vec<f32>> {
+    ensure!(
+        (1..=128).contains(&ids.len()) && ids.iter().all(|&i| i < 512),
+        "invalid C1 token sequence"
+    );
+    let pool = Pool::new(8 << 20);
+    let emb = model.weight("token_embd")?;
+    let mut x: Vec<_> = ids
+        .iter()
+        .flat_map(|&i| emb[i * 64..][..64].iter().copied())
+        .collect();
+    for layer in 0..5 {
+        let w = |name: &str| model.weight(&format!("blk.{layer}.{name}"));
+        let a = norm(&x, w("attn_norm")?);
+        let mut q = project(&pool, &a, w("attn_q")?, 64)?;
+        let mut k = project(&pool, &a, w("attn_k")?, 64)?;
+        let v = project(&pool, &a, w("attn_v")?, 64)?;
+        rope(&mut q, 64);
+        rope(&mut k, 32);
+        let att = attention(&q, &k, &v);
+        for (r, b) in x
+            .iter_mut()
+            .zip(project(&pool, &att, w("attn_output")?, 64)?)
+        {
+            *r += b;
+        }
+        let a = norm(&x, w("ffn_norm")?);
+        let mut gate = project(&pool, &a, w("ffn_gate")?, 64)?;
+        for (g, u) in gate.iter_mut().zip(project(&pool, &a, w("ffn_up")?, 64)?) {
+            *g = *g / (1. + (-*g).exp()) * u;
+        }
+        for (r, b) in x
+            .iter_mut()
+            .zip(project(&pool, &gate, w("ffn_down")?, 172)?)
+        {
+            *r += b;
+        }
+        ensure!(x.iter().all(|v| v.is_finite()), "nonfinite layer {layer}");
+    }
+    let last = norm(&x[x.len() - 64..], model.weight("output_norm")?);
+    project(&pool, &last, model.weight("output")?, 64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn attention_is_causal_and_shares_pairs_of_heads() {
+        let v: Vec<_> = (0..64).map(|i| (i / 8) as f32).collect();
+        let y = attention(&[0.; 128], &[0.; 64], &v);
+        for (i, row) in y.chunks_exact(8).enumerate() {
+            assert_eq!(row, [(i % 8 / 2 + i / 8 * 2) as f32; 8]);
+        }
+    }
+}

@@ -8,3 +8,9 @@ license.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+anyhow = "1"
+infer-model-manager = { path = "../model-manager" }
+infer-ggml = { path = "../../backends/ggml" }
+infer-tensor = { path = "../tensor" }

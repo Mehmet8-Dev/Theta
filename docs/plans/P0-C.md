@@ -2,11 +2,11 @@
 
 [Ana plan](../MVP.md) · [R1–R4 teknik tasarımı](../architecture/runtime.md) · [Hesaplama motoru](P0-B.md)
 
-**Hedef** — PC veya Flutter istemcisinden tek bir istek gönder. PC ve en az bir Android worker aynı GGUF modelini paylaşsın. Kullanıcı doğrulanmış yanıtı token akışı olarak alsın. İlk sürüm tek küçük dense decoder, tek GGUF varyantı, tek etkin istek ve batch 1 ile sınırlı. Model seçimi C1'de yapılacak.
+**Hedef** — PC veya Flutter istemcisinden tek bir istek gönder. PC ve en az bir Android worker aynı GGUF modelini paylaşsın. Kullanıcı doğrulanmış yanıtı token akışı olarak alsın. İlk sürüm tek küçük dense decoder, tek GGUF varyantı, tek etkin istek ve batch 1 ile sınırlı. C1 için [Stories260K F32](../../benchmarks/inference/c1/README.md) seçildi.
 
 ## Yerel doğruluk · C1–C2
 
-- [ ] **C1 · GGUF model loading** — `crates/model-manager` içinde mimariyi, tensor sınırlarını, dtype ve tokenizer metadatasını denetle. Mimari, model lisansı, dosya özeti, GGML ve llama.cpp sürümlerini sabitle. Eksik veya bozuk dosya ile desteklenmeyen mimariyi reddet. Sabit token girdisinde ilk logits ve top-k sonuçlarını llama.cpp ile karşılaştır.
+- [x] **C1 · GGUF model loading** — `crates/model-manager` içinde mimariyi, tensor sınırlarını, dtype ve tokenizer metadatasını denetle. Mimari, model lisansı, dosya özeti, GGML ve llama.cpp sürümlerini sabitle. Eksik veya bozuk dosya ile desteklenmeyen mimariyi reddet. Sabit token girdisinde ilk logits ve top-k sonuçlarını llama.cpp ile karşılaştır.
 - [ ] **C2 · KV cache management** — `crates/inference` içinde prefill ve tek token decode uygula. Katman, KV head, konum ve dtype üzerinden belleği önceden hesapla. Önbellekli decode sonucunu aynı dizinin baştan hesaplanmasıyla karşılaştır. Bağlam sınırında ve iptalde rezervasyonları geri ver.
 - [ ] **C2 · Token sampling** — Greedy ve sabit tohumlu örnekleme ekle. Tokenizer dönüşümünü, özel token'ları, EOS ve üretim sınırını test et. Aynı koşullarda deterministik diziyi tekrar üret.
 
