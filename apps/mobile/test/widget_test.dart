@@ -12,12 +12,22 @@ void main() {
       const MethodChannel('local.infer.worker/v1'),
       (call) async {
         calls.add(call);
-        if (call.method == 'status') return 'worker';
+        if (call.method == 'status') {
+          return {
+            'node': 'worker',
+            'running': false,
+            'state': 'paused',
+            'charging': true,
+            'mib': 128,
+          };
+        }
         if (call.method == 'start') return true;
         return null;
       },
     );
-    await tester.pumpWidget(const MaterialApp(home: WorkerPage()));
+    await tester.pumpWidget(
+      MaterialApp(theme: workerTheme(), home: const WorkerPage()),
+    );
     await tester.pumpAndSettle();
     expect(calls.single.method, 'status');
     expect(find.text('Başlat'), findsNothing);
@@ -27,8 +37,76 @@ void main() {
     await tester.tap(find.text('Başlat'));
     await tester.pumpAndSettle();
     expect(calls.last.arguments, {'charging': true, 'mib': 128});
-    await tester.tap(find.text('Duraklat'));
+    await tester.tap(find.text('Durdur'));
     await tester.pumpAndSettle();
     expect(calls.last.method, 'stop');
+  });
+
+  testWidgets(
+    'Reopening controls restores the service without starting another worker',
+    (tester) async {
+      const channel = MethodChannel('local.infer.worker/v1');
+      final calls = <String>[];
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (
+        call,
+      ) async {
+        calls.add(call.method);
+        return {
+          'node': 'worker',
+          'running': true,
+          'state': 'ready',
+          'charging': false,
+          'mib': 256,
+        };
+      });
+      await tester.pumpWidget(
+        MaterialApp(theme: workerTheme(), home: const WorkerPage()),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Hazır'), findsOneWidget);
+      expect(find.text('Aktarım belleği · 256 MiB'), findsOneWidget);
+      expect(find.text('Durdur'), findsOneWidget);
+      expect(
+        tester.widget<SwitchListTile>(find.byType(SwitchListTile)).value,
+        isFalse,
+      );
+      expect(calls, ['status']);
+      await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+        channel.name,
+        const StandardMethodCodec().encodeMethodCall(
+          const MethodCall('event', 'power'),
+        ),
+        (_) {},
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Başlat'), findsOneWidget);
+      expect(find.text('Şarj kesildi · Durduruldu'), findsOneWidget);
+    },
+  );
+
+  testWidgets('Button face depresses six pixels without moving its hit area', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: workerTheme(),
+        home: Scaffold(
+          body: Center(
+            child: FilledButton(onPressed: () {}, child: const Text('Başlat')),
+          ),
+        ),
+      ),
+    );
+    final label = find.text('Başlat');
+    final button = find.byType(FilledButton);
+    final before = tester.getCenter(label);
+    final bounds = tester.getRect(button);
+    final touch = await tester.startGesture(before);
+    await tester.pumpAndSettle();
+    expect(tester.getCenter(label), before + const Offset(0, 6));
+    expect(tester.getRect(button), bounds);
+    await touch.up();
+    await tester.pumpAndSettle();
+    expect(tester.getCenter(label), before);
   });
 }

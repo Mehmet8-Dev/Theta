@@ -43,3 +43,5 @@ cargo run -p c2-server -- revoke NODE_ID
 - Linux referans istemcisi özel anahtarını 0600 izinli PEM dosyasında saklar. C2 kök anahtarı varsayılan olarak `var/ca.pem` altında kalır. Veritabanı ile beraber yedekle. Farklı kökle açılan aynı veritabanı kayıt kabul etmez.
 - QR içeriği kök sertifika ve tek kullanımlık kod taşır. Anahtarları, davetleri ve QR görüntülerini yayımlama.
 - `cargo test -p infer-identity` yanlış kök, süresi dolmuş davet ve tekrar kullanımı sınar. `tests/integration/c2-restart.sh` geçici PostgreSQL, etcd ve iki yerel süreç ile sertifika yaşam döngüsünü çalıştırır.
+
+İkinci bir bilgisayarı aynı C2’ye eklemek için [Linux PC katılım kılavuzunu](second-pc.md) kullan.

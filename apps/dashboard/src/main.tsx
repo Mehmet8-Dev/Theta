@@ -57,6 +57,7 @@ type Snapshot = {
   history?: [string, string, string, number, number, number, string | null][];
   pairing?: {
     qr?: string;
+    invitation?: object;
     fingerprint?: string;
     result?: boolean;
     pending?: boolean;
@@ -173,7 +174,7 @@ function App() {
   if (!auth)
     return (
       <main className="login">
-        <div className="mast"><strong>Theta</strong><h1>Worker yönetimi</h1></div>
+        <div className="mast"><strong>Theta</strong><div className="bar"><h1>Worker yönetimi</h1></div></div>
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -210,24 +211,26 @@ function App() {
   return (
     <main>
       <div className="mast">
-      <header>
-        <strong>Theta</strong>
-        <button className="light" onClick={() => send("logout")}>
-          <LogOut size={16} />
-          Çıkış
-        </button>
-      </header>
-      <div className="bar">
-        <h1>Worker yönetimi</h1>
-        <button aria-expanded={show} onClick={() => setShow(!show)}>
-          <Plus size={17} />
-          {show ? "Kapat" : "Cihaz eşleştir"}
-        </button>
-      </div>
-      <p className={live ? "ok" : "warning"}>
-        {live ? "● Canlı · Lider " + snapshot.epoch : "Bağlantı bekleniyor"} ·{" "}
-        {last ? age + " sn önce güncellendi" : "Veri bekleniyor"}
-      </p>
+        <header>
+          <strong>Theta</strong>
+          <button className="light" onClick={() => send("logout")}>
+            <LogOut size={16} />
+            Çıkış
+          </button>
+        </header>
+        <div className="bar">
+          <div>
+            <h1>Worker yönetimi</h1>
+            <p className={live ? "ok" : "warning"}>
+              {live ? "● Canlı · Lider " + snapshot.epoch : "Bağlantı bekleniyor"} ·{" "}
+              {last ? age + " sn önce güncellendi" : "Veri bekleniyor"}
+            </p>
+          </div>
+          <button aria-expanded={show} onClick={() => setShow(!show)}>
+            <Plus size={20} strokeWidth={3} />
+            {show ? "Kapat" : "Cihaz eşleştir"}
+          </button>
+        </div>
       </div>
       {warning}
       {show && (
@@ -235,12 +238,25 @@ function App() {
           <h2>Eşleştirme</h2>
           {q?.qr ? (
             <>
-              <p>Telefonla okutun · Davet 120 saniye geçerli</p>
+              <p>Telefonda QR kodunu okutun veya PC için daveti indirin. Davet 120 saniye geçerli.</p>
               <img
                 width="290"
                 src={"data:image/svg+xml;base64," + q.qr}
                 alt="Eşleştirme QR"
               />
+              {q.invitation && (
+                <div>
+                  <button onClick={() => {
+                    const file = new Blob([JSON.stringify(q.invitation)], { type: "application/json" });
+                    const link = document.createElement("a");
+                    link.href = URL.createObjectURL(file);
+                    link.download = "theta.invite.json";
+                    link.click();
+                    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+                  }}>PC davetini indir</button>
+                  <p>Dosyayı yalnızca katılacak PC’ye güvenli bir kanalla aktarın.</p>
+                </div>
+              )}
             </>
           ) : q?.fingerprint ? (
             <form
@@ -269,7 +285,7 @@ function App() {
             <>
               <p>
                 {q?.result === undefined
-                  ? "PC’nin erişilebilir IP adresini ve eşleştirme portunu girin."
+                  ? "Sunucunun yerel ağ adresini girin. Başka bir cihaz için 127.0.0.1 yerine sunucunun IP adresini kullanın."
                   : q.result
                     ? "Eşleştirildi"
                     : "Davet sona erdi veya reddedildi."}
@@ -310,7 +326,7 @@ function App() {
             >
               <code>{n.id.slice(0, 10)}</code>
               <span>{mib(n.usable_bytes)}</span>
-              <b className={n.state === "Ready" ? "ok" : ""}>{n.state}</b><ChevronDown size={16} />
+              <b className={n.state === "Ready" ? "ok" : ""}>{n.state === "Ready" ? "Hazır" : n.state}</b><ChevronDown size={16} />
             </button>
           ))}
           {detail && (

@@ -1,9 +1,151 @@
+import 'dart:ui' show ImageFilter;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 
 const ink = Color(0xff151515);
 const sun = Color(0xffefda88);
+
+// Fixed hit area. Only the button face and its label move.
+ButtonStyle actionStyle({bool secondary = false}) {
+  const radius = BorderRadius.all(Radius.circular(16));
+  return FilledButton.styleFrom(
+    shape: const RoundedRectangleBorder(borderRadius: radius),
+    minimumSize: const Size(48, 60),
+    padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+    backgroundColor: Colors.transparent,
+    disabledBackgroundColor: Colors.transparent,
+    foregroundColor: secondary ? Colors.white : ink,
+    disabledForegroundColor: const Color(0xff70706d),
+    elevation: 0,
+    shadowColor: Colors.transparent,
+    textStyle: const TextStyle(
+      fontFamily: 'Roboto',
+      fontSize: 17,
+      fontWeight: FontWeight.w700,
+    ),
+    backgroundBuilder: (context, states, child) {
+      final down = states.contains(WidgetState.pressed);
+      final disabled = states.contains(WidgetState.disabled);
+      final face = disabled
+          ? const Color(0xffededeb)
+          : secondary
+          ? const Color(0xff292929)
+          : sun;
+      final base = disabled
+          ? const Color(0xffd4d4d2)
+          : secondary
+          ? const Color(0xff090909)
+          : const Color(0xffbba042);
+      return Stack(
+        fit: StackFit.passthrough,
+        children: [
+          Positioned.fill(
+            top: 6,
+            child: DecoratedBox(
+              decoration: BoxDecoration(color: base, borderRadius: radius),
+            ),
+          ),
+          AnimatedPadding(
+            duration: MediaQuery.disableAnimationsOf(context)
+                ? Duration.zero
+                : Duration(milliseconds: down ? 55 : 110),
+            curve: Curves.easeOut,
+            padding: EdgeInsets.only(top: down ? 6 : 0, bottom: down ? 0 : 6),
+            child: DecoratedBox(
+              decoration: BoxDecoration(color: face, borderRadius: radius),
+              child: child,
+            ),
+          ),
+        ],
+      );
+    },
+  );
+}
+
+class _FrostHeader extends StatelessWidget {
+  final Widget child;
+  const _FrostHeader({required this.child});
+  @override
+  Widget build(BuildContext context) => ColoredBox(
+    color: ink,
+    child: Stack(
+      children: [
+        for (final diameter in [198.0, 160.0, 122.0])
+          Positioned(
+            top: 32 - (diameter - 122) / 2,
+            right: 38 - (diameter - 122) / 2,
+            child: Container(
+              width: diameter,
+              height: diameter,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: diameter == 122 ? sun : null,
+                border: Border.all(
+                  color: sun.withValues(alpha: diameter == 198 ? 0.18 : 0.35),
+                ),
+              ),
+            ),
+          ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(18, 12, 18, 22),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Padding(
+                padding: EdgeInsets.only(left: 6),
+                child: Row(
+                  children: [
+                    Text(
+                      'Θ',
+                      style: TextStyle(
+                        fontFamily: 'serif',
+                        color: sun,
+                        fontSize: 40,
+                        height: 1,
+                      ),
+                    ),
+                    SizedBox(width: 8),
+                    Text(
+                      'Theta',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 22,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: -.8,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 24),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(24),
+                child: BackdropFilter(
+                  filter: ImageFilter.blur(sigmaX: 22, sigmaY: 22),
+                  child: Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 20,
+                      vertical: 22,
+                    ),
+                    decoration: BoxDecoration(
+                      color: const Color(0xad303030),
+                      borderRadius: BorderRadius.circular(24),
+                      border: Border.all(color: Colors.white24),
+                    ),
+                    child: child,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    ),
+  );
+}
+
 ThemeData workerTheme() => ThemeData(
   scaffoldBackgroundColor: Colors.white,
   colorScheme: const ColorScheme.light(
@@ -23,14 +165,7 @@ ThemeData workerTheme() => ThemeData(
     foregroundColor: Colors.white,
     scrolledUnderElevation: 0,
   ),
-  filledButtonTheme: FilledButtonThemeData(
-    style: FilledButton.styleFrom(
-      backgroundColor: sun,
-      foregroundColor: ink,
-      minimumSize: const Size(48, 52),
-      textStyle: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
-    ),
-  ),
+  filledButtonTheme: FilledButtonThemeData(style: actionStyle()),
   outlinedButtonTheme: OutlinedButtonThemeData(
     style: OutlinedButton.styleFrom(minimumSize: const Size(48, 48)),
   ),
@@ -66,7 +201,7 @@ class _WorkerPageState extends State<WorkerPage> {
     'completed': 'Koşu tamamlandı',
     'offline': 'Bağlantı kesildi · Tekrar deneniyor',
     'power': 'Şarj kesildi · Durduruldu',
-    'error': 'Bağlantı reddedildi',
+    'error': 'Worker başlatılamadı veya bağlantı reddedildi',
     'cancelled': 'Koşu iptal edildi',
     'pair': 'Onay bekleniyor',
   };
@@ -81,8 +216,16 @@ class _WorkerPageState extends State<WorkerPage> {
         });
       }
     });
-    bridge.invokeMethod<String>('status').then((id) {
-      if (mounted) setState(() => node = id);
+    bridge.invokeMapMethod<String, dynamic>('status').then((snapshot) {
+      if (!mounted || snapshot == null) return;
+      setState(() {
+        node = snapshot['node'] as String?;
+        running = snapshot['running'] == true;
+        worker = running;
+        state = snapshot['state'] as String;
+        charging = snapshot['charging'] as bool;
+        limit = snapshot['mib'] as int;
+      });
     });
   }
 
@@ -183,189 +326,173 @@ class _WorkerPageState extends State<WorkerPage> {
   Widget build(BuildContext context) {
     final locked = running || busy;
     return Scaffold(
-      appBar: AppBar(
-        centerTitle: false,
-        titleSpacing: 24,
-        title: const Row(
-          children: [
-            Icon(Icons.remove_circle_outline, color: sun, size: 28),
-            SizedBox(width: 8),
-            Text(
-              'Theta',
-              style: TextStyle(fontWeight: FontWeight.w600, letterSpacing: -.8),
-            ),
-          ],
-        ),
-      ),
+      backgroundColor: ink,
       body: SafeArea(
-        child: ListView(
-          padding: EdgeInsets.zero,
-          children: [
-            Container(
-              color: ink,
-              padding: const EdgeInsets.fromLTRB(24, 36, 24, 30),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    node == null ? 'Bilgisayara bağlan' : 'Kaynak paylaşımı',
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 32,
-                      letterSpacing: -1.2,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  Row(
-                    children: [
-                      const Icon(Icons.circle, size: 9, color: sun),
-                      const SizedBox(width: 9),
-                      Expanded(
-                        child: AnimatedSwitcher(
-                          duration: MediaQuery.disableAnimationsOf(context)
-                              ? Duration.zero
-                              : const Duration(milliseconds: 220),
-                          layoutBuilder: (current, previous) => Stack(
-                            alignment: Alignment.centerLeft,
-                            children: [...previous, ?current],
-                          ),
-                          child: SelectableText(
-                            labels[state] ??
-                                'PC’de ilk 12 haneyi doğrula\n$state',
-                            key: ValueKey(state),
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 15,
-                            ),
-                          ),
-                        ),
+        child: ColoredBox(
+          color: Colors.white,
+          child: ListView(
+            padding: EdgeInsets.zero,
+            children: [
+              _FrostHeader(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      node == null ? 'Bilgisayara bağlan' : 'Kaynak paylaşımı',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 29,
+                        letterSpacing: -1.2,
+                        fontWeight: FontWeight.w600,
                       ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-            Padding(
-              padding: const EdgeInsets.all(24),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  SegmentedButton<bool>(
-                    segments: const [
-                      ButtonSegment(value: false, label: Text('Pasif')),
-                      ButtonSegment(value: true, label: Text('Worker')),
-                    ],
-                    selected: {worker},
-                    onSelectionChanged: locked
-                        ? null
-                        : (v) => setState(() => worker = v.first),
-                  ),
-                  const SizedBox(height: 12),
-                  AnimatedSize(
-                    alignment: Alignment.topCenter,
-                    duration: MediaQuery.disableAnimationsOf(context)
-                        ? Duration.zero
-                        : const Duration(milliseconds: 260),
-                    curve: Curves.easeOutCubic,
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                    ),
+                    const SizedBox(height: 12),
+                    Row(
                       children: [
-                        if (!worker)
-                          const Padding(
-                            padding: EdgeInsets.symmetric(vertical: 18),
-                            child: Text(
-                              'Bu modda işlem gücü veya aktarım belleği ayrılmaz.',
+                        const Icon(Icons.circle, size: 9, color: sun),
+                        const SizedBox(width: 9),
+                        Expanded(
+                          child: AnimatedSwitcher(
+                            duration: MediaQuery.disableAnimationsOf(context)
+                                ? Duration.zero
+                                : const Duration(milliseconds: 220),
+                            layoutBuilder: (current, previous) => Stack(
+                              alignment: Alignment.centerLeft,
+                              children: [...previous, ?current],
                             ),
-                          ),
-                        if (worker) ...[
-                          SwitchListTile(
-                            contentPadding: EdgeInsets.zero,
-                            title: const Text('Yalnızca şarjdayken'),
-                            value: charging,
-                            onChanged: locked
-                                ? null
-                                : (v) => setState(() => charging = v),
-                          ),
-                          Text('Aktarım belleği · $limit MiB'),
-                          Slider(
-                            value: limit.toDouble(),
-                            min: 32,
-                            max: 512,
-                            divisions: 15,
-                            onChanged: locked
-                                ? null
-                                : (v) => setState(() => limit = v.round()),
-                          ),
-                          const Text(
-                            'Ekran kapanırsa veya uygulamadan çıkarsanız worker durur.',
-                          ),
-                          const SizedBox(height: 12),
-                          FilledButton(
-                            onPressed: busy || node == null
-                                ? null
-                                : () => command(running ? 'stop' : 'start'),
-                            child: Text(running ? 'Duraklat' : 'Başlat'),
-                          ),
-                          if (running)
-                            OutlinedButton(
-                              onPressed: busy ? null : () => command('stop'),
-                              child: const Text(
-                                'Katılımı iptal et ve bağlantıyı kes',
+                            child: SelectableText(
+                              labels[state] ??
+                                  'PC’de ilk 12 haneyi doğrula\n$state',
+                              key: ValueKey(state),
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 15,
                               ),
                             ),
-                        ],
+                          ),
+                        ),
                       ],
                     ),
-                  ),
-                  const Divider(height: 40),
-                  FilledButton.icon(
-                    style: node == null
-                        ? null
-                        : FilledButton.styleFrom(
-                            backgroundColor: ink,
-                            foregroundColor: Colors.white,
-                          ),
-                    icon: const Icon(Icons.qr_code_scanner),
-                    onPressed: locked ? null : scan,
-                    label: Text(
-                      node == null ? 'QR ile eşleştir' : 'Yeniden eşleştir',
+                  ],
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.all(24),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    SegmentedButton<bool>(
+                      style: SegmentedButton.styleFrom(
+                        minimumSize: const Size(48, 48),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(15),
+                        ),
+                        selectedBackgroundColor: sun,
+                        selectedForegroundColor: ink,
+                      ),
+                      segments: const [
+                        ButtonSegment(value: false, label: Text('Pasif')),
+                        ButtonSegment(value: true, label: Text('Worker')),
+                      ],
+                      selected: {worker},
+                      onSelectionChanged: locked
+                          ? null
+                          : (v) => setState(() => worker = v.first),
                     ),
-                  ),
-                  TextButton(
-                    onPressed: locked ? null : discover,
-                    child: const Text('Yerel ağda davet ara'),
-                  ),
-                  if (node != null)
+                    const SizedBox(height: 12),
+                    AnimatedSize(
+                      alignment: Alignment.topCenter,
+                      duration: MediaQuery.disableAnimationsOf(context)
+                          ? Duration.zero
+                          : const Duration(milliseconds: 260),
+                      curve: Curves.easeOutCubic,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          if (!worker)
+                            const Padding(
+                              padding: EdgeInsets.symmetric(vertical: 18),
+                              child: Text(
+                                'Bu modda işlem gücü veya aktarım belleği ayrılmaz.',
+                              ),
+                            ),
+                          if (worker) ...[
+                            SwitchListTile(
+                              contentPadding: EdgeInsets.zero,
+                              title: const Text('Yalnızca şarjdayken'),
+                              value: charging,
+                              onChanged: locked
+                                  ? null
+                                  : (v) => setState(() => charging = v),
+                            ),
+                            Text('Aktarım belleği · $limit MiB'),
+                            Slider(
+                              value: limit.toDouble(),
+                              min: 32,
+                              max: 512,
+                              divisions: 15,
+                              onChanged: locked
+                                  ? null
+                                  : (v) => setState(() => limit = v.round()),
+                            ),
+                            const Text(
+                              'Worker arka planda da çalışır. Buradan veya bildirimden durdurabilirsiniz.',
+                            ),
+                            const SizedBox(height: 12),
+                            FilledButton(
+                              onPressed: busy || node == null
+                                  ? null
+                                  : () => command(running ? 'stop' : 'start'),
+                              child: Text(running ? 'Durdur' : 'Başlat'),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                    const Divider(height: 40),
+                    FilledButton.icon(
+                      style: node == null ? null : actionStyle(secondary: true),
+                      icon: const Icon(Icons.qr_code_scanner),
+                      onPressed: locked ? null : scan,
+                      label: Text(
+                        node == null ? 'QR ile eşleştir' : 'Yeniden eşleştir',
+                      ),
+                    ),
+                    TextButton(
+                      onPressed: locked ? null : discover,
+                      child: const Text('Yerel ağda davet ara'),
+                    ),
+                    if (node != null)
+                      ExpansionTile(
+                        tilePadding: EdgeInsets.zero,
+                        title: const Text('Cihaz kimliği'),
+                        children: [SelectableText(node!)],
+                      ),
                     ExpansionTile(
                       tilePadding: EdgeInsets.zero,
-                      title: const Text('Cihaz kimliği'),
-                      children: [SelectableText(node!)],
-                    ),
-                  ExpansionTile(
-                    tilePadding: EdgeInsets.zero,
-                    title: const Text('Davet kodunu elle gir'),
-                    children: [
-                      TextField(
-                        controller: invite,
-                        enabled: !locked,
-                        obscureText: true,
-                        enableSuggestions: false,
-                        autocorrect: false,
-                        decoration: const InputDecoration(
-                          labelText: 'Davet JSON',
+                      title: const Text('Davet kodunu elle gir'),
+                      children: [
+                        TextField(
+                          controller: invite,
+                          enabled: !locked,
+                          obscureText: true,
+                          enableSuggestions: false,
+                          autocorrect: false,
+                          decoration: const InputDecoration(
+                            labelText: 'Davet JSON',
+                          ),
                         ),
-                      ),
-                      TextButton(
-                        onPressed: locked ? null : () => command('pair'),
-                        child: const Text('Eşleştir'),
-                      ),
-                    ],
-                  ),
-                ],
+                        TextButton(
+                          onPressed: locked ? null : () => command('pair'),
+                          child: const Text('Eşleştir'),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );

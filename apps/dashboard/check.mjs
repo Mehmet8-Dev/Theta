@@ -1,6 +1,5 @@
 import { chromium, expect } from "@playwright/test";
 import { spawn } from "node:child_process";
-import { readdirSync } from "node:fs";
 import { once } from "node:events";
 const [node, hub, addr, cli] = process.argv.slice(2);
 import http from "node:http";
@@ -53,7 +52,8 @@ try {
   await check("5 hazır");
   if (process.env.THETA_SCREENSHOT) {
     await page.evaluate(() => Promise.all(document.getAnimations().map(a => a.finished)));
-    await page.screenshot({path: process.env.THETA_SCREENSHOT, fullPage: true});
+    await page.mouse.move(0, 0);
+    await page.screenshot({path: process.env.THETA_SCREENSHOT, fullPage: true, animations: "disabled"});
   }
   expect(
     (
@@ -65,7 +65,12 @@ try {
   await button("Davet oluştur").click();
   await expect(page.getByRole("img")).toBeVisible();
   const dir = process.env.C2_DATA_DIR;
-  const file = readdirSync(dir).find((s) => s.endsWith(".invite.json"));
+  const download = page.waitForEvent("download");
+  await button("PC davetini indir").click();
+  const invite = await download;
+  const file = "theta.invite.json";
+  expect(invite.suggestedFilename()).toBe(file);
+  await invite.saveAs(dir + "/" + file);
   const client = spawn(cli, ["pair", dir + "/" + file, dir + "/web.pem"]);
   const exit = once(client, "exit");
   const [buffer] = await once(client.stderr, "data");

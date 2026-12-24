@@ -54,6 +54,8 @@ Rust testleri sistemde protoc veya çalışan bir veritabanı servisi gerektirme
 
 ## PC ve Android ile ilk koşu
 
+[İkinci Linux PC’yi worker olarak ekle](docs/protocol/second-pc.md)
+
 1. [Docker kılavuzu](infrastructure/docker/README.md) ile PostgreSQL ve etcd'yi başlat. Aynı kabukta `DATABASE_URL` ve `POSTGRES_PASSWORD` yüklü kalsın. Çalışan C2 varsa ikinci süreç açmadan önce durdur.
 2. [PC eşleştirmesiyle](docs/protocol/enrollment.md) bir kez `var/worker.pem` üret. C2'yi aşağıdaki ayarlarla depo kökünden başlat. `PC_IP` için yerel ağ arayüzündeki gerçek IP'yi kullan. Paneli yalnız PC'den aç. Telefonlardan TCP 18443 ve 18444 ile UDP 19444 erişimi gerekir.
 

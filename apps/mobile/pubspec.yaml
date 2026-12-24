@@ -1,5 +1,5 @@
 name: worker
-description: Foreground inference worker for Android
+description: Background-capable inference worker for Android
 publish_to: none
 version: 0.1.0+1
 environment:

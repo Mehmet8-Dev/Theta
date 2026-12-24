@@ -61,33 +61,23 @@ class NativeWorker(private val ctx: Context, private val alias: String, val noti
 class MainActivity : FlutterActivity() {
     private val prefs by lazy { getSharedPreferences("identity", MODE_PRIVATE) }
     private lateinit var channel: MethodChannel
-    private var worker: NativeWorker? = null
     private var visible = false
     private var pairing = false
-    private var chargingOnly = true
-    private val power = object : BroadcastReceiver() {
-        override fun onReceive(ctx: Context, intent: Intent) {
-            if (chargingOnly && worker != null && worker?.charging() != 1) halt("power")
-        }
-    }
-
-    private fun halt(reason: String) {
-        val old = worker ?: return
-        worker = null
-        old.stop()
-        channel.invokeMethod("event", reason)
-    }
+    private val observer: (String) -> Unit = { channel.invokeMethod("event", it) }
 
     override fun onResume() {
         super.onResume()
         visible = true
-        registerReceiver(power, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
     }
     override fun onPause() {
         visible = false
-        halt("paused")
-        unregisterReceiver(power)
         super.onPause()
+    }
+
+    override fun cleanUpFlutterEngine(engine: FlutterEngine) {
+        if (WorkerService.observer === observer) WorkerService.observer = null
+        channel.setMethodCallHandler(null)
+        super.cleanUpFlutterEngine(engine)
     }
 
     // Show only untrusted service names. The signed connection still requires a QR.
@@ -115,13 +105,14 @@ class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(engine: FlutterEngine) {
         super.configureFlutterEngine(engine)
         channel = MethodChannel(engine.dartExecutor.binaryMessenger, "local.infer.worker/v1")
+        WorkerService.observer = observer
         channel.setMethodCallHandler { call, result ->
             try {
                 when (call.method) {
                     "discover" -> discover(result)
-                    "status" -> result.success(prefs.getString("node", null))
+                    "status" -> result.success(WorkerService.status(prefs.getString("node", null)))
                     "pair" -> {
-                        check(!pairing && worker == null)
+                        check(!pairing && !WorkerService.active)
                         val doc = JSONObject(call.arguments as String)
                         pairing = true
                         thread {
@@ -133,26 +124,21 @@ class MainActivity : FlutterActivity() {
                         }
                     }
                     "start" -> {
-                        check(visible && !pairing && worker == null)
-                        val alias = requireNotNull(prefs.getString("alias", null))
-                        chargingOnly = call.argument<Boolean>("charging") ?: true
-                        lateinit var current: NativeWorker
-                        current = NativeWorker(applicationContext, alias) { state ->
-                            runOnUiThread {
-                                if (worker === current) {
-                                    if (state == "error") worker = null
-                                    channel.invokeMethod("event", state)
-                                }
-                            }
-                        }
-                        check(!chargingOnly || current.charging() == 1)
-                        val data = JSONObject(prefs.all).put("mib", call.argument<Int>("mib"))
-                            .put("boot", UUID.randomUUID().toString().replace("-", ""))
-                        check(current.start(data.toString()))
-                        worker = current
+                        check(visible && !pairing && !WorkerService.active)
+                        check(prefs.contains("alias"))
+                        WorkerService.launch(this, call.argument<Boolean>("charging") ?: true,
+                            requireNotNull(call.argument<Int>("mib")))
                         result.success(true)
+                        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+                            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+                            android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                            runCatching { requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 42) }
+                        }
                     }
-                    "stop" -> { halt("paused"); result.success(null) }
+                    "stop" -> {
+                        stopService(Intent(this, WorkerService::class.java))
+                        result.success(null)
+                    }
                     else -> result.notImplemented()
                 }
             } catch (e: Exception) { result.error("state", "Cihaz koşullarını kontrol edin", null) }
