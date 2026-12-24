@@ -18,10 +18,29 @@
 
 - `theta_model` küçük uçlu GGUF v3 dizinini, tensor sınırlarını ve dense Llama şekillerini doğrular. Standart RoPE, tam dikkat, GQA, SentencePiece BPE ve sınırlı GPT-2 BPE desteklenir. MoE, kayan pencere ve diğer mimariler kapsam dışıdır.
 - Rust CPU motoru paketli blokları doğrudan okur. Q8_0 ve Q4_K_M yazıcı F32, F16 veya BF16 kaynak alır. Theta Q4_K_M politikası 256’ya bölünebilen satırlarda Q4_K ve seçili Q6_K, diğerlerinde mümkünse Q8_0 kullanır. Vektörler korunur. Tip dağılımını komut çıktısından kontrol et.
-- CUDA ve Vulkan projeksiyonları ağırlıkları F32 olarak cihazda tutar. Embedding, paylaşılan çıktı tablosu, dikkat ve KV CPU’dadır. `--memory` her süreç için MiB cinsinden ağırlık ve KV bütçesidir. Sürücü ve geçici tamponlar ayrıca yer kaplar.
-- Başlangıç ölçümü ve dinamik programlama 1–4 ardışık katman grubu seçer. `--profile` JSON dizisinde süreç başına `ns` (katman), `network_ns` (aktarım, varsayılan sıfır), `budget` (bayt) verilebilir. Çalışırken katman taşıma yoktur.
+- CUDA ve Vulkan Q8_0, Q4_K, Q6_K ve Q5_0 bloklarını doğrudan okur. Diğer GPU projeksiyonları F32’ye açılır. Embedding ve KV CPU’dadır. Paylaşılan çıktı tablosunun desteklenen sıkıştırılmış biçimlerde bir kopyası GPU’ya yüklenir. `--memory` her süreç için MiB cinsinden ağırlık ve KV bütçesidir. Sürücü ve geçici tamponlar ayrıca yer kaplar.
+- Başlangıç ölçümü ve dinamik programlama 1–4 ardışık katman grubu seçer. `--profile` JSON dizisinde süreç başına `ns` (katman), `network_ns` (aktarım, varsayılan sıfır), `budget` (bayt) verilebilir. Android’de profil verilmezse dört ping örneğinin medyanı kullanılır. Ölçüm alınamazsa uyarı yazılır. Çalışırken katman taşıma yoktur.
 - Pipeline prefill sırasında iki tokenı örtüştürebilir. `--window 1` bunu kapatır. Hibrit yol ilk katmanın FFN matrislerini blok hizalı böler, kısmi sonuçları merkezde toplar ve diğer katmanlarda pipeline kullanır. Decode her token için mutabakat bekler. Bu iki plan All-Reduce çağırmaz.
 - `forward_ns` içindeki `gpu_dispatch_ns` kopyalar dahil ana işlemcinin beklediği süredir. `transfer_wait_ns` uzak hesaplamayı da içerebilir. `token_sync_ns` mutabakatı ölçer. Sayaçlar toplanarak saf ağ gecikmesi bulunamaz. Aynı süreç ve bağlantılar istekler arasında korunur, KV sıfırlanır. Hata alan grup yeniden başlatılmalıdır.
+
+### Optimizasyonları deneme
+
+```sh
+./theta model run model.gguf --backends cuda:0 --tokens 24 --repeat 4
+./theta model run model.gguf --backends cuda:0 --speculate
+./theta model run model.gguf --ranks 3 --also "The planet" --also "To make bread"
+./theta model serve model.gguf --backends cuda:0 --continuous
+THETA_BACKEND=cuda:0 cargo test -p infer-inference --release --test packed_gpu -- --ignored
+THETA_BACKEND=vulkan:0 cargo test -p infer-inference --release --test packed_gpu -- --ignored
+```
+
+Aynı blok tipinde ve boyut sınırları içinde Q/K/V tek projeksiyonda hesaplanır. FFN gate ve up çarpımları ile SwiGLU tek çekirdekte birleşir. Uyumlu down projeksiyonu ara sonucu cihaz belleğinden okur. Normalizasyon, RoPE ve dikkat için ana bellek kullanımı sürer.
+
+Üç veya dört süreçte ara aktivasyonlar komşu aşamalar arasında doğrulanmış QUIC bağlantısıyla gider. Sonuç, hibrit Reduce ve token onayı merkezden geçer. İstemci yalıtımı bulunan ağlarda `--relay` ile merkez üzerinden aktarımı seç. Tüm aşamalar aynı sürümden olmalı. `--apk` güncel gömülü ARM64 motoru gerektirir. Bu seçenek olmadan ADB geçici dizini kullanılır.
+
+`--also` bekleyen metinleri sıraya ekler. `--continuous` iki etkin sıra ve sınırlı bekleme kuyruğu kullanır. Yeni işler uygun boşlukta dört mikro adımdan birinde gruba katılabilir. Bir grupta en çok 32 istek vardır. Girdi ve üretim sınırlarının toplamı ortak bağlam bütçesini aşamaz. KV her istek için ayrıdır. HTTP yanıtları grup sonuçları doğrulandıktan sonra gönderilir. `aggregate_tps` tüm isteklerin toplam üretimini geçen süreye böler.
+
+`--speculate` son 2–5 tokenın geçmişteki eşleşmesinden bir sonraki tokenı önerir. Ana model tahmini doğrular, uyuşmazlıkta her cihaz fazla KV kaydını siler. `proposed` ve `accepted` sayaçlarını ve süreyi birlikte incele. Düşük isabet oranında bu seçenek yavaşlatabilir. İki özellik de iki yuvalı pipeline gerektirir. Hibrit mod tek yuva kullanır.
 
 ## R1 · Yerel doğruluk referansı
 

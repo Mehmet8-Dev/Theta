@@ -29,6 +29,8 @@ pub struct Tensor {
 }
 #[derive(Deserialize)]
 pub struct Plan {
+    #[serde(default)]
+    pub direct: bool,
     pub hub: std::net::SocketAddr,
     pub spec: Spec,
     pub cuts: Vec<usize>,
@@ -100,6 +102,20 @@ impl Matrix {
             let mut row = vec![0.; k * n];
             packed::unpack(t.kind, &b, &mut row)?;
             Weights::Dense(row)
+        } else if gpu && matches!(t.kind, 6 | 8 | 12 | 14) {
+            let gated = t.name.ends_with(".ffn_swiglu");
+            ensure!(!gated || n % 2 == 0, "unpaired FFN rows");
+            let mut slots = vec![];
+            let tile = ((64 << 20) / stride).min(65535);
+            ensure!(!gated || n <= tile, "oversized fused FFN");
+            for bytes in b.chunks(tile * stride) {
+                slots.push(dev.pin_quant(bytes, k, t.kind, gated)?);
+            }
+            return Ok(Self {
+                k,
+                n: if gated { n / 2 } else { n },
+                w: Weights::Resident(slots),
+            });
         } else if gpu {
             let tile = (4 * 1024 * 1024 / k).min(65536);
             let mut slots = vec![];
@@ -133,6 +149,12 @@ impl Matrix {
 pub struct Cache {
     keys: Vec<f32>,
     values: Vec<f32>,
+}
+impl Cache {
+    pub fn truncate(&mut self, pos: usize, width: usize) {
+        self.keys.truncate(pos * width);
+        self.values.truncate(pos * width);
+    }
 }
 pub struct Stage {
     pub plan: Plan,
@@ -169,16 +191,29 @@ impl Stage {
                 .checked_mul(packed::stride(t.kind, t.cols)?)
                 .context("overflow")?;
             let on_gpu = gpu && t.rows > 1 && t.name != "token_embd";
+            let cost = if on_gpu && !matches!(t.kind, 6 | 8 | 12 | 14) {
+                t.rows * t.cols * 4
+            } else {
+                bytes
+            };
             if on_gpu {
-                uploads += t.rows * t.cols * 4;
+                uploads += cost;
             }
-            used = used
-                .checked_add(if on_gpu { t.rows * t.cols * 4 } else { bytes })
-                .context("overflow")?;
+            used = used.checked_add(cost).context("overflow")?;
             ensure!(used <= budget && bytes <= budget, "weight budget exceeded");
             let mut b = vec![0; bytes];
             input.read_exact(&mut b)?;
             hash.update(&b);
+            if gpu && a.tied && t.name == "token_embd" && matches!(t.kind, 6 | 8 | 12 | 14) {
+                used = used.checked_add(bytes).context("overflow")?;
+                ensure!(used <= budget, "tied output budget exceeded");
+                uploads += bytes;
+                let head = Matrix::read(t, b.clone(), device.as_mut(), true)?;
+                ensure!(
+                    weights.insert("output".into(), head).is_none(),
+                    "duplicate output"
+                );
+            }
             let mat = Matrix::read(t, b, device.as_mut(), on_gpu)?;
             ensure!(
                 weights.insert(t.name.clone(), mat).is_none(),
@@ -250,7 +285,7 @@ impl Stage {
     pub fn logits(&mut self, x: &[f32]) -> Result<Vec<f32>> {
         let a = self.norm("output_norm", x)?;
         self.project(
-            if self.plan.spec.tied {
+            if self.plan.spec.tied && !self.weights.contains_key("output") {
                 "token_embd"
             } else {
                 "output"
@@ -266,6 +301,30 @@ impl Stage {
         } else {
             self.plan.spec.ffn
         };
+        let fused = format!("blk.{l}.ffn_swiglu");
+        if self.weights.contains_key(&fused) {
+            let up = self.matrix(&fused)?;
+            let down = self.matrix(&format!("blk.{l}.ffn_down"))?;
+            ensure!(
+                up.k == x.len() && up.n == width && down.n == x.len() && down.k == width,
+                "invalid FFN shape"
+            );
+            if let (Weights::Resident(u), Weights::Resident(d)) = (&up.w, &down.w) {
+                if u.len() == 1 && d.len() == 1 {
+                    let pair = (u[0], d[0]);
+                    let start = Instant::now();
+                    let y = self.device.gated_down(pair.0, pair.1, &a)?;
+                    self.gpu_ns += start.elapsed().as_nanos();
+                    ensure!(
+                        y.len() == x.len() && y.iter().all(|v| v.is_finite()),
+                        "invalid FFN result"
+                    );
+                    return Ok(y);
+                }
+            }
+            let gate = self.project(&fused, &a, width)?;
+            return self.project(&format!("blk.{l}.ffn_down"), &gate, x.len());
+        }
         let mut gate = self.project(&format!("blk.{l}.ffn_gate"), &a, width)?;
         let up = self.project(&format!("blk.{l}.ffn_up"), &a, width)?;
         for (g, v) in gate.iter_mut().zip(up) {
@@ -289,9 +348,19 @@ impl Stage {
             "stale cache"
         );
         let a = self.norm(&format!("blk.{l}.attn_norm"), x)?;
-        let mut q = self.project(&format!("blk.{l}.attn_q"), &a, n)?;
-        let mut k = self.project(&format!("blk.{l}.attn_k"), &a, width)?;
-        let v = self.project(&format!("blk.{l}.attn_v"), &a, width)?;
+        let fused = format!("blk.{l}.attn_qkv");
+        let (mut q, mut k, v) = if self.weights.contains_key(&fused) {
+            let mut q = self.project(&fused, &a, n + 2 * width)?;
+            let v = q.split_off(n + width);
+            let k = q.split_off(n);
+            (q, k, v)
+        } else {
+            (
+                self.project(&format!("blk.{l}.attn_q"), &a, n)?,
+                self.project(&format!("blk.{l}.attn_k"), &a, width)?,
+                self.project(&format!("blk.{l}.attn_v"), &a, width)?,
+            )
+        };
         for j in (0..d).step_by(2) {
             let (s, c) = (pos as f32 * base.powf(-(j as f32) / d as f32)).sin_cos();
             for row in q.chunks_exact_mut(d).chain(k.chunks_exact_mut(d)) {

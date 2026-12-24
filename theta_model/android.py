@@ -9,6 +9,13 @@ from pathlib import Path
 from .gguf import check
 
 
+def probe_result(data):
+    # Maleoon writes driver diagnostics to stdout after the result.
+    lines = [line for line in data.splitlines() if not line.startswith(b"<GPU> ")]
+    check(len(lines) == 1, "Expected one stage probe result")
+    return json.loads(lines[0])
+
+
 class Application:
     def __init__(self, serial):
         self.adb = ["adb", "-s", serial, "shell", "-T"]
@@ -32,8 +39,10 @@ class Application:
             **kwargs,
         )
 
-    def probe(self, backend, dim):
-        return json.loads(self.run(shlex.join([self.binary, "probe", backend, str(dim)])))
+    def probe(self, backend, dim, kind):
+        return probe_result(
+            self.run(shlex.join([self.binary, "probe", backend, str(dim), str(kind)]))
+        )
 
     def prepare(self, root, index):
         self.run("mkdir " + self.directory)

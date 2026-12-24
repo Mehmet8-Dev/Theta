@@ -39,6 +39,15 @@ pub trait Backend: Send {
     fn pin_rows(&mut self, _w: &[f32], _k: usize) -> Result<usize> {
         anyhow::bail!("resident weights unavailable")
     }
+    /// Packed GGUF rows, optionally gate rows followed by matching up rows.
+    fn pin_quant(&mut self, _bytes: &[u8], _k: usize, _kind: u32, _gated: bool) -> Result<usize> {
+        anyhow::bail!("packed weights unavailable")
+    }
+    /// Run a packed SwiGLU projection and its down projection without host staging.
+    fn gated_down(&mut self, gate: usize, down: usize, x: &[f32]) -> Result<Vec<f32>> {
+        let h = self.matvec(gate, x)?;
+        self.matvec(down, &h)
+    }
     fn matvec(&mut self, _slot: usize, _x: &[f32]) -> Result<Vec<f32>> {
         anyhow::bail!("unknown weight handle")
     }
@@ -175,4 +184,26 @@ pub fn stripe(w: &[f32], k: usize) -> Result<usize> {
         "invalid resident matrix"
     );
     Ok(w.len() / k)
+}
+
+/// Validate the exact storage footprint before indexing a packed device buffer.
+pub fn quant_rows(bytes: usize, k: usize, kind: u32, gated: bool) -> Result<usize> {
+    let (block, size) = match kind {
+        6 => (32, 22),
+        8 => (32, 34),
+        12 => (256, 144),
+        14 => (256, 210),
+        _ => anyhow::bail!("unsupported GPU format"),
+    };
+    ensure!(
+        (1..=65536).contains(&k) && k % block == 0 && bytes <= 64 << 20,
+        "invalid packed shape"
+    );
+    let step = (k / block) * size * if gated { 2 } else { 1 };
+    let n = bytes / step;
+    ensure!(
+        bytes % step == 0 && (1..=65535).contains(&n),
+        "invalid packed row count"
+    );
+    Ok(n)
 }

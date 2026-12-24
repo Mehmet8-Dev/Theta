@@ -94,6 +94,64 @@ fn token_frame(p: &TransferPlan, leaf: u32, position: u32, token: u32, ack: bool
 }
 
 impl MatrixLink {
+    /// Set up consecutive leaf connections using the same pinned QUIC endpoints.
+    /// The hub forwards observed socket addresses only. Never forward a private key.
+    pub async fn pipeline(&mut self, pem: &[u8]) -> Result<()> {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+        let me = self.channel.plan.rank as usize;
+        let n = self.channel.plan.peers.len();
+        ensure!(
+            n >= 3 && self.channel.plan.epoch.get() == 1,
+            "invalid pipeline group"
+        );
+        if me == 0 {
+            for dest in 2..n {
+                ensure!(
+                    self.control(dest, 10).await? == b"listen",
+                    "missing pipeline listener"
+                );
+                let addr = self.peers[&dest].remote_address().to_string();
+                self.send_control(dest - 1, 11, addr.as_bytes()).await?;
+            }
+            return Ok(());
+        }
+        if me > 1 {
+            let certs = CertificateDer::pem_slice_iter(pem).collect::<Result<Vec<_>, _>>()?;
+            ensure!(certs.len() == 2, "expected leaf and root");
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(certs[1].clone())?;
+            let config = super::server_config(
+                roots,
+                vec![certs[0].clone()],
+                PrivateKeyDer::from_pem_slice(pem)?,
+            )?;
+            self.channel.endpoint.set_server_config(Some(config));
+            self.send_control(0, 10, b"listen").await?;
+            let incoming = self
+                .channel
+                .endpoint
+                .accept()
+                .await
+                .context("pipeline closed")?
+                .await?;
+            self.channel.endpoint.set_server_config(None);
+            ensure!(
+                rank(&incoming, &self.channel.route.pins)? == me - 1,
+                "unexpected predecessor"
+            );
+            self.peers.insert(me - 1, incoming);
+        }
+        if me + 1 < n {
+            let addr = String::from_utf8(self.control(0, 11).await?)?.parse()?;
+            let next = self.channel.endpoint.connect(addr, "worker.infer")?.await?;
+            ensure!(
+                rank(&next, &self.channel.route.pins)? == me + 1,
+                "unexpected successor"
+            );
+            self.peers.insert(me + 1, next);
+        }
+        Ok(())
+    }
     /// The hub proposes one token. Leaves echo it only at their own KV cursor.
     pub async fn agree_token(&self, position: u32, choice: Option<u32>, vocab: u32) -> Result<u32> {
         let p = &self.channel.plan;
@@ -266,7 +324,7 @@ impl MatrixLink {
         let mut bytes = vec![0; CHUNK.min(n) * 4];
         for index in 0..n.div_ceil(CHUNK) {
             let len = (n - values.len()).min(CHUNK);
-            let expected = header(p, peer, step, p.rank == 0, shape, index, len);
+            let expected = header(p, peer, step, peer != 0, shape, index, len);
             let mut h = [0; 72];
             stream.read_exact(&mut h).await?;
             ensure!(h == expected, "wrong matrix header");
@@ -287,7 +345,10 @@ impl MatrixLink {
     /// A leaf seals its contribution after its last step. A second matrix
     /// instead of this marker fails the run. Wait before closing the broadcast.
     pub async fn seal(&self) -> Result<()> {
-        for conn in self.peers.values() {
+        for (&peer, conn) in &self.peers {
+            if self.channel.plan.rank != 0 && peer != 0 {
+                continue;
+            }
             if self.channel.plan.rank == 0 {
                 let mut stream = conn.accept_uni().await?;
                 ensure!(

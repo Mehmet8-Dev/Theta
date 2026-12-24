@@ -96,6 +96,28 @@ fn rank(conn: &Connection, pins: &[Vec<u8>]) -> Result<usize> {
         .context("peer outside plan")
 }
 
+fn server_config(
+    roots: RootCertStore,
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> Result<quinn::ServerConfig> {
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(roots),
+        provider.clone(),
+    )
+    .build()?;
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(chain, key)?;
+    tls.alpn_protocols = vec![ALPN.to_vec()];
+    let mut config = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
+    config.transport_config(limits());
+    Ok(config)
+}
+
 impl Channel {
     /// The PEM bundle contains the worker key, leaf and cluster root, in that order.
     pub fn prepare(plan: TransferPlan, route: Route, pem: &[u8], pool: &Pool) -> Result<Self> {
@@ -154,19 +176,7 @@ impl Channel {
         )]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let endpoint = if plan.rank == 0 {
-            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
-                Arc::new(roots),
-                provider.clone(),
-            )
-            .build()?;
-            let mut tls = rustls::ServerConfig::builder_with_provider(provider)
-                .with_protocol_versions(&[&rustls::version::TLS13])?
-                .with_client_cert_verifier(verifier)
-                .with_single_cert(chain, key.context("hub key")?)?;
-            tls.alpn_protocols = vec![ALPN.to_vec()];
-            let mut config =
-                quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
-            config.transport_config(limits());
+            let config = server_config(roots, chain, key.context("hub key")?)?;
             Endpoint::server(config, route.hub)?
         } else {
             let builder = rustls::ClientConfig::builder_with_provider(provider)

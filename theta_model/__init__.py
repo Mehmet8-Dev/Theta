@@ -28,13 +28,33 @@ def configure(commands):
             p.add_argument("--memory", default="2048", help="MiB per stage, comma-separated")
             p.add_argument("--profile", type=Path)
             p.add_argument("--apk", action="store_true", help="Use active Android WorkerService")
+            p.add_argument(
+                "--relay", action="store_true", help="Route all activations through the hub"
+            )
             p.add_argument("--hybrid", action="store_true")
+            p.add_argument(
+                "--speculate",
+                action="store_true",
+                help="Verify a prompt lookup draft during decode",
+            )
             p.add_argument("--window", type=int, choices=(1, 2), default=2)
             if op == "run":
+                p.add_argument(
+                    "--also",
+                    action="append",
+                    default=[],
+                    metavar="PROMPT",
+                    help="Queue another prompt in the shared KV budget",
+                )
                 p.add_argument("--prompt", default="Once upon a time")
                 p.add_argument("--tokens", type=int, default=24)
                 p.add_argument("--repeat", type=int, default=1)
             else:
+                p.add_argument(
+                    "--continuous",
+                    action="store_true",
+                    help="Admit concurrent requests at decode boundaries",
+                )
                 p.add_argument("--port", type=int, default=18082)
 
 
@@ -97,5 +117,9 @@ def main(args, root, data, kit):
             check(1 <= args.repeat <= 1000, "Expected 1–1000 requests")
             for _ in range(args.repeat):
                 print(
-                    json.dumps(g.generate(args.prompt, args.tokens), ensure_ascii=False), flush=True
+                    json.dumps(
+                        g.generate(args.prompt, args.tokens, [(p, args.tokens) for p in args.also]),
+                        ensure_ascii=False,
+                    ),
+                    flush=True,
                 )

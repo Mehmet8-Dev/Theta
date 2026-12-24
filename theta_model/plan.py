@@ -71,7 +71,13 @@ def schedule(model, spec, profiles, hybrid):
                 if key.endswith("down.weight"):
                     k = split[i + 1] - split[i]
             raw = rows * stride(t, k)
-            cost = rows * k * 4 if p["gpu"] and rows > 1 and key != "token_embd.weight" else raw
+            cost = (
+                rows * k * 4
+                if p["gpu"] and t not in (6, 8, 12, 14) and rows > 1 and key != "token_embd.weight"
+                else raw
+            )
+            if p["gpu"] and key == "token_embd.weight" and spec["tied"] and t in (6, 8, 12, 14):
+                cost += raw
             if shared:
                 fixed[i] += cost
             elif key.startswith("blk."):
@@ -99,17 +105,50 @@ def schedule(model, spec, profiles, hybrid):
     return cuts, split
 
 
+def fused_groups(group, gpu):
+    # Place compatible rows back to back without buffering a second copy.
+    remaining = {item[-1]["name"]: item for item in group}
+    for name, item in list(remaining.items()):
+        if name not in remaining:
+            continue
+        desc = item[-1]
+        if gpu and desc["kind"] in (6, 8, 12, 14):
+            prefix, _, op = name.rpartition(".")
+            for ops, target in (
+                (("ffn_gate", "ffn_up"), "ffn_swiglu"),
+                (("attn_q", "attn_k", "attn_v"), "attn_qkv"),
+            ):
+                names = [prefix + "." + suffix for suffix in ops]
+                if op not in ops or not all(key in remaining for key in names):
+                    continue
+                parts = [remaining[key][-1] for key in names]
+                rows = sum(t["rows"] for t in parts)
+                if (
+                    rows <= 65535
+                    and rows * stride(desc["kind"], desc["cols"]) <= 64 << 20
+                    and all((t["kind"], t["cols"]) == (desc["kind"], desc["cols"]) for t in parts)
+                ):
+                    yield (
+                        [remaining.pop(key) for key in names],
+                        dict(desc, name=prefix + "." + target, rows=rows),
+                    )
+                    break
+        if name in remaining:
+            yield [remaining.pop(name)], desc
+
+
 def stage_files(model, spec, profiles, hybrid, root, pins):
     cuts, split = schedule(model, spec, profiles, hybrid)
     weights, hashes = [], []
     with model.path.open("rb") as src:
         for i, group in enumerate(parts(model, spec, cuts, split)):
             digest = hashlib.sha256()
+            bundles = list(fused_groups(group, profiles[i]["gpu"]))
             with (root / f"{i}.bin").open("xb") as dest:
-                for key, rows, cols, _ in group:
+                for key, rows, cols, _ in (item for bundle, _ in bundles for item in bundle):
                     for block in model.blocks(src, key, rows, cols):
                         dest.write(block)
                         digest.update(block)
-            weights.append([item[-1] for item in group])
+            weights.append([desc for _, desc in bundles])
             hashes.append(digest.hexdigest())
     return dict(spec=spec, cuts=cuts, split=split, weights=weights, hashes=hashes, pins=pins)

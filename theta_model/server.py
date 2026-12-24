@@ -1,10 +1,13 @@
-"""Loopback API for an explicitly configured Theta group. One active decode."""
+"""Loopback API for an explicitly configured Theta group. One owner per group, optional bounded concurrent admission."""
 
 import json
 import os
 import secrets
 import time
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
+from concurrent.futures import Future
+from collections import deque
+from threading import Condition, Thread
 
 from .gguf import check
 
@@ -22,9 +25,77 @@ def api_key(data):
     return key
 
 
+class Scheduler:
+    """Serialize all access to a rank group, including mid-decode admission."""
+
+    def __init__(self, group):
+        self.group = group
+        self.waiting = deque()
+        self.cv = Condition()
+        self.closed = False
+        self.worker = Thread(target=self.run, daemon=True)
+        self.worker.start()
+
+    def submit(self, text, count):
+        ids = self.group.tokens.encode(text)
+        check(len(ids) + count <= self.group.spec["context"], "Context exceeded")
+        future = Future()
+        with self.cv:
+            if self.closed or len(self.waiting) >= 32:
+                raise RuntimeError("Queue unavailable")
+            self.waiting.append((text, dict(input=ids, count=count), future))
+            self.cv.notify()
+        return future.result()
+
+    def close(self):
+        with self.cv:
+            self.closed = True
+            while self.waiting:
+                self.waiting.popleft()[2].set_exception(RuntimeError("Group closed"))
+            self.cv.notify_all()
+
+    def run(self):
+        while True:
+            with self.cv:
+                self.cv.wait_for(lambda: self.waiting or self.closed)
+                if self.closed:
+                    return
+                text, first, reply = self.waiting.popleft()
+            active = [(first, reply)]
+
+            def admit(capacity):
+                with self.cv:
+                    if self.waiting:
+                        _, job, f = self.waiting[0]
+                        if len(job["input"]) + job["count"] <= capacity:
+                            self.waiting.popleft()
+                            active.append((job, f))
+                            return job
+                return None
+
+            try:
+                result = self.group.generate(text, first["count"], admit=admit)
+                for (job, f), row in zip(active, [result, *result["batch"]], strict=True):
+                    f.set_result(dict(row, input_ids=job["input"]))
+            except Exception as exc:
+                for _, f in active:
+                    if not f.done():
+                        f.set_exception(exc)
+                if not self.group.valid:
+                    self.close()
+                    return
+
+
 def serve(group, data, port):
     key = api_key(data)
     model = group.model.path.stem
+
+    continuous = getattr(group.args, "continuous", False)
+    check(
+        not continuous or (group.args.window == 2 and not group.args.hybrid),
+        "Continuous mode needs two pipeline slots",
+    )
+    scheduler = Scheduler(group) if continuous else None
 
     class Handler(BaseHTTPRequestHandler):
         timeout = 10
@@ -106,7 +177,7 @@ def serve(group, data, port):
                 check(type(count) is int and count > 0, "Invalid token count")
                 if self.path.endswith("/count_tokens"):
                     return self.response(dict(input_tokens=len(group.tokens.encode(text))))
-                row = group.generate(text, count)
+                row = scheduler.submit(text, count) if scheduler else group.generate(text, count)
             except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
                 if not group.valid:
                     return self.response({"error": {"type": "rank_failed"}}, 503)
@@ -150,10 +221,17 @@ def serve(group, data, port):
                 )
             )
 
-    with HTTPServer(("127.0.0.1", port), Handler) as api:
+    server = ThreadingHTTPServer if continuous else HTTPServer
+    with server(("127.0.0.1", port), Handler) as api:
         print(
             f"Theta {model} · http://127.0.0.1:{api.server_port} · {data / 'api-token'}", flush=True
         )
-        while group.valid:
-            api.handle_request()
+        api.timeout = 0.2
+        try:
+            while not scheduler.closed if scheduler else group.valid:
+                api.handle_request()
+        finally:
+            if scheduler:
+                scheduler.close()
+                scheduler.worker.join(timeout=5)
         raise RuntimeError("Stage failed. Restart the group.")

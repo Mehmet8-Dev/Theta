@@ -149,3 +149,5 @@ Kaynak koddan ARM64 programını üretmek için NDK ve aarch64-linux-android hed
 `--ranks 3` aynı bilgisayarda üç süreç açar. Android için debug APK’da worker’ı başlat. İlk dağıtımda yetkili USB üzerinden `./theta model run compact.gguf --hub PC_IP --android SERI --apk --backends cpu,vulkan --repeat 2` kullan. Her ek Android için bir `--android` ve bir backend ekle. Cihaz eşleştirmek tek başına model aktarmıyor. Android’de servis durunca model kapanır.
 
 `model serve` ve `up --parallel pipeline` yerel API’yi 127.0.0.1 üzerinde açar. Anahtar veri dizinindeki `api-token` dosyasındadır. Model adı dosyanın uzantısız adıdır. Bu mod düz metin ve greedy üretim içindir. Streaming, araç çağrıları ve modele özel sohbet şablonları henüz desteklenmez. Varsayılan `up --model` yolu eski Stories260K tensor akışıdır.
+
+Üç veya dört aşamada ara aktivasyonlar doğrudan aktarılır. Wi-Fi cihazları birbirine erişemiyorsa `--relay` kullan. `--apk` için paketteki sürümle uyumlu worker gerekir. `model run` için `--also "ikinci istem"` ve `--speculate`, `model serve` için `--continuous` seçenekleri vardır. Spekülatif doğrulama ve sürekli gruplama iki yuvalı pipeline ile çalışır.

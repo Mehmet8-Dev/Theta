@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from theta_model.android import probe_result
 from theta_model.gguf import Model, name_bytes, quantize, stride
 from theta_model.plan import schedule
 from theta_model.runtime import Group
@@ -79,6 +80,19 @@ class Native(unittest.TestCase):
         fixture(self.path)
         self.model = Model(self.path)
 
+    def test_probe_rejects_ambiguous_output(self):
+        valid = b'{"backend":"vulkan:0","ns":7}\n'
+        self.assertEqual(probe_result(valid + b"<GPU> driver line\n")["ns"], 7)
+        with self.assertRaises(ValueError):
+            probe_result(valid + valid)
+
+    def test_network_measurement_changes_placement(self):
+        profiles = [dict(gpu=False, ns=10, budget=1 << 24, network_ns=v) for v in [0, 0]]
+        spec = self.model.spec(32)
+        self.assertEqual(schedule(self.model, spec, profiles, False)[0], [0, 2, 4])
+        profiles[1]["network_ns"] = 25
+        self.assertEqual(schedule(self.model, spec, profiles, False)[0], [0, 3, 4])
+
     def test_truncated_and_misaligned(self):
         self.path.write_bytes(self.path.read_bytes()[:-1])
         with self.assertRaisesRegex(ValueError, "truncated"):
@@ -122,6 +136,24 @@ class Native(unittest.TestCase):
                         out = g.generate("a", 3)
                         self.assertEqual(out["tokens"], [4, 4, 4])
                         self.assertEqual(out["profile"][0]["epoch"], epoch)
+                    if ranks == 3:
+                        self.assertTrue(all(stage["direct"] for stage in g.ready))
+                    if not hybrid:
+                        jobs = g.generate("a", 2, [("aa", 1), ("a", 3)])
+                        self.assertEqual([item["tokens"] for item in jobs["batch"]], [[4], [4] * 3])
+                        args.speculate = True
+                        speculative = g.generate("aaaa", 5)
+                        self.assertEqual(speculative["tokens"], [4] * 5)
+                        self.assertGreater(speculative["profile"][0]["accepted"], 0)
+                        args.speculate = False
+                        pending = [dict(input=g.tokens.encode("a"), count=2)]
+                        live = g.generate(
+                            "a", 6, admit=lambda _: pending.pop() if pending else None
+                        )
+                        self.assertEqual(live["batch"][0]["tokens"], [4, 4])
+                        self.assertEqual(live["tokens"], [4] * 6)
+                        with self.assertRaisesRegex(ValueError, "shared context"):
+                            g.generate("a", 8, [("aa", 25)])
                     if hybrid:
                         g.jobs[0].kill()
                         g.jobs[0].wait()
