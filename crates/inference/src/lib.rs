@@ -1,5 +1,8 @@
-//! C1 short-prefix inference. Recompute the entire short prefix without persistent KV state.
+//! Stories260K full-prefix reference and request-local cached generation.
+mod generation;
 use anyhow::{Result, ensure};
+use generation::Cache;
+pub use generation::{Generation, KV_BYTES_PER_TOKEN, Sampling, Stop};
 use infer_backend::{Backend, Projection};
 use infer_cpu::Cpu;
 use infer_model_manager::Model;
@@ -30,10 +33,10 @@ fn norm(x: &[f32], w: &[f32]) -> Vec<f32> {
     y
 }
 
-fn rope(x: &mut [f32], width: usize) {
+fn rope(x: &mut [f32], width: usize, offset: usize) {
     for (pos, row) in x.chunks_exact_mut(width).enumerate() {
         for (i, pair) in row.chunks_exact_mut(2).enumerate() {
-            let (s, c) = (pos as f32 * 10000f32.powf(-((i % 4) as f32) / 4.)).sin_cos();
+            let (s, c) = ((pos + offset) as f32 * 10000f32.powf(-((i % 4) as f32) / 4.)).sin_cos();
             let (a, b) = (pair[0], pair[1]);
             pair[0] = a * c - b * s;
             pair[1] = a * s + b * c;
@@ -41,10 +44,10 @@ fn rope(x: &mut [f32], width: usize) {
     }
 }
 
-fn attention(q: &[f32], k: &[f32], v: &[f32]) -> Vec<f32> {
+fn attention(q: &[f32], k: &[f32], v: &[f32], offset: usize) -> Vec<f32> {
     let mut y = vec![0.; q.len()];
     for (h, query) in q.chunks_exact(8).enumerate() {
-        let pos = h / 8;
+        let pos = offset + h / 8;
         let kv = (h % 8) / 2 * 8;
         let mut scores: Vec<_> = (0..=pos)
             .map(|t| {
@@ -76,20 +79,35 @@ fn run(model: &Model, ids: &[usize], backend: &mut dyn Backend) -> Result<Vec<f3
         "invalid C1 token sequence"
     );
 
+    forward(model, ids, backend, None, &|| false)
+}
+
+fn forward(
+    model: &Model,
+    ids: &[usize],
+    backend: &mut dyn Backend,
+    mut cache: Option<&mut Cache>,
+    cancel: &dyn Fn() -> bool,
+) -> Result<Vec<f32>> {
+    let offset = cache.as_ref().map_or(0, |c| c.len);
     let emb = model.weight("token_embd")?;
     let mut x: Vec<_> = ids
         .iter()
         .flat_map(|&i| emb[i * 64..][..64].iter().copied())
         .collect();
     for layer in 0..5 {
+        generation::check_cancel(cancel)?;
         let w = |name: &str| model.weight(&format!("blk.{layer}.{name}"));
         let a = norm(&x, w("attn_norm")?);
         let mut q = project(backend, &a, w("attn_q")?, 64)?;
         let mut k = project(backend, &a, w("attn_k")?, 64)?;
         let v = project(backend, &a, w("attn_v")?, 64)?;
-        rope(&mut q, 64);
-        rope(&mut k, 32);
-        let att = attention(&q, &k, &v);
+        rope(&mut q, 64, offset);
+        rope(&mut k, 32, offset);
+        let att = match cache.as_deref_mut() {
+            Some(c) => c.attend(layer, &q, &k, &v),
+            None => attention(&q, &k, &v, 0),
+        };
         for (r, b) in x
             .iter_mut()
             .zip(project(backend, &att, w("attn_output")?, 64)?)
@@ -119,7 +137,7 @@ mod tests {
     #[test]
     fn attention_is_causal_and_shares_pairs_of_heads() {
         let v: Vec<_> = (0..64).map(|i| (i / 8) as f32).collect();
-        let y = attention(&[0.; 128], &[0.; 64], &v);
+        let y = attention(&[0.; 128], &[0.; 64], &v, 0);
         for (i, row) in y.chunks_exact(8).enumerate() {
             assert_eq!(row, [(i % 8 / 2 + i / 8 * 2) as f32; 8]);
         }

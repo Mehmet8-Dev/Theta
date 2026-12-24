@@ -6,6 +6,8 @@ use std::{collections::BTreeMap, fs::File, io::Read, path::Path};
 const SIZE: usize = 1_185_376;
 pub const SHA256: &str = "270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d";
 
+mod tokenizer;
+
 struct Reader<'a>(&'a [u8]);
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
@@ -35,6 +37,7 @@ impl<'a> Reader<'a> {
 pub struct Model {
     weights: BTreeMap<String, Vec<f32>>,
     tokens: Vec<String>,
+    scores: Vec<f32>,
 }
 
 impl Model {
@@ -62,6 +65,7 @@ impl Model {
             "invalid GGUF v3 header"
         );
         let mut tokens = Vec::new();
+        let mut scores = Vec::new();
         for (suffix, kind) in [("tokens", 8), ("scores", 6), ("token_type", 5)] {
             r.key(&format!("tokenizer.ggml.{suffix}"), 9)?;
             ensure!(
@@ -71,7 +75,11 @@ impl Model {
             for _ in 0..512 {
                 match kind {
                     8 => tokens.push(r.string()?.to_owned()),
-                    6 => ensure!(f32::from_bits(r.word()?).is_finite(), "invalid score"),
+                    6 => {
+                        let score = f32::from_bits(r.word()?);
+                        ensure!(score.is_finite(), "invalid score");
+                        scores.push(score);
+                    }
                     _ => ensure!((1..=6).contains(&r.word()?), "invalid token type"),
                 }
             }
@@ -158,7 +166,11 @@ impl Model {
             ensure!(values.iter().all(|x| x.is_finite()), "nonfinite weight");
             weights.insert(name, values);
         }
-        Ok(Self { weights, tokens })
+        Ok(Self {
+            weights,
+            tokens,
+            scores,
+        })
     }
 }
 

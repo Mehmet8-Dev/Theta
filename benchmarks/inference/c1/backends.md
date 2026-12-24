@@ -37,4 +37,4 @@ Linux üzerinde NDK, Rust aarch64-linux-android hedefi ve ADB gerekir. Aynı ça
 benchmarks/inference/c1/android.sh "$work" "$ANDROID_SERIAL"
 ```
 
-Betik ARM64 release örneğini derler. Yalnız seçilen cihazın geçici dizinine ikili dosyayı, model ve referans logits dosyalarını gönderir. CPU ile Vulkan’ı ayrı çalıştırır ve çıkışta kendi dizinini temizler. APK kurulmaz. Fiziksel ölçümleri ve cihaz kimliklerini Git dışında tut. C2 öncesinde üç girdide doğruluk ve gecikme sonuçlarını kaydet.
+Betik ARM64 release örneğini derler. Yalnız seçilen cihazın geçici dizinine ikili dosyayı, model ve referans logits dosyalarını gönderir. CPU ile Vulkan’ı ayrı çalıştırır ve çıkışta kendi dizinini temizler. APK kurulmaz. Fiziksel ölçümleri ve cihaz kimliklerini Git dışında tut. Ertelenen fiziksel kabulde üç girdide doğruluk ve gecikme sonuçlarını kaydet.

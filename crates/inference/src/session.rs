@@ -65,13 +65,18 @@ impl Session {
         self.execute(|backend| run(model, ids, backend))
     }
 
-    fn execute(
+    pub(crate) fn execute<T>(
         &mut self,
-        mut compute: impl FnMut(&mut dyn Backend) -> Result<Vec<f32>>,
-    ) -> Result<Vec<f32>> {
+        mut compute: impl FnMut(&mut dyn Backend) -> Result<T>,
+    ) -> Result<T> {
         let result = compute(self.backend.as_mut());
         match result {
-            Err(e) if self.allow_fallback && !self.name().starts_with("cpu:") => {
+            Err(e)
+                if self.allow_fallback
+                    && !e.is::<generation::Cancelled>()
+                    && !e.is::<infer_tensor::Error>()
+                    && !self.name().starts_with("cpu:") =>
+            {
                 self.warnings.push(format!("{} failed: {e:#}", self.name()));
                 self.backend = Box::new(Cpu::default());
                 compute(self.backend.as_mut())
