@@ -1,0 +1,7 @@
+# Theta Worker
+
+C2 panelinde cihaz eşleştirme daveti oluştur. “PC davetini indir” ile alınan theta.invite.json dosyasını güvenli olarak yeni bilgisayarın Downloads klasörüne aktar. Davet 120 saniye geçerlidir.
+
+Windows x64 için arşivi açıp Theta.cmd çalıştır. Apple Silicon için tar.gz arşivini açıp Theta.command çalıştır. CSR SHA256 değerinin tamamını karşılaştır ve eşleşiyorsa sunucuda ilk 12 haneyi onayla. İlk bilgisayarın yerel IPv4 adresini gir. Worker terminal açıkken çalışır. Sonraki açılışlarda kayıtlı anahtar kullanılır. Ctrl+C ile durdur. Anahtar Windows’ta LocalAppData/Theta, macOS’te Library/Application Support/Theta altında kalır.
+
+Paketler imzasız test derlemeleridir. İşletim sistemi güvenlik ayarlarını devre dışı bırakma. Bunlar C2’ye bağlanan CPU worker’larıdır. Yönetim ve PostgreSQL Linux sunucuda kalır.

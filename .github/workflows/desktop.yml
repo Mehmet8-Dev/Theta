@@ -1,0 +1,50 @@
+name: Desktop workers
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/desktop.yml'
+      - 'infrastructure/desktop/**'
+      - 'apps/worker-daemon/**'
+      - 'apps/cli/**'
+      - 'backends/ggml/**'
+      - 'crates/**'
+      - 'Cargo.lock'
+permissions:
+  contents: read
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            name: Theta-Windows-x64
+          - os: macos-15
+            name: Theta-macOS-arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - run: rustup toolchain install 1.88.0 --profile minimal
+      - run: cargo +1.88.0 build --locked -p worker-daemon -p infer-cli
+      - run: cargo +1.88.0 test --locked -p infer-resource-manager -p infer-identity -p infer-cpu
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory pack
+          Copy-Item target/debug/infer-cli.exe,target/debug/worker-daemon.exe,infrastructure/desktop/Theta.cmd,infrastructure/desktop/README.md,LICENSE pack/
+          Compress-Archive pack/* ${{ matrix.name }}.zip
+      - if: runner.os == 'macOS'
+        run: |
+          test "$(uname -m)" = arm64
+          mkdir pack
+          cp target/debug/{infer-cli,worker-daemon} infrastructure/desktop/{Theta.command,README.md} LICENSE pack/
+          tar -czf ${{ matrix.name }}.tar.gz -C pack .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: ${{ matrix.name }}.*
+          if-no-files-found: error

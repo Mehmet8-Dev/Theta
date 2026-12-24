@@ -1,7 +1,8 @@
-//! Linux resource probes. Missing memory information fails closed; sensors are optional.
+//! Host resource probes. Missing memory information fails closed; sensors are optional.
 use infer_core::Budget;
 use std::{fs, path::Path};
 
+#[cfg(any(test, not(any(windows, target_os = "macos"))))]
 fn available(input: &str) -> u64 {
     input
         .lines()
@@ -15,7 +16,15 @@ fn available(input: &str) -> u64 {
         })
         .unwrap_or(0)
 }
-pub fn budget(limit: u64, reserve: u64) -> Budget {
+#[cfg(any(windows, target_os = "macos"))]
+fn available_memory() -> u64 {
+    let mut system = sysinfo::System::new();
+    system.refresh_memory();
+    system.available_memory()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn available_memory() -> u64 {
     let mut bytes = available(&fs::read_to_string("/proc/meminfo").unwrap_or_default());
     let read = |name: &str| {
         fs::read_to_string(Path::new("/sys/fs/cgroup").join(name))
@@ -27,8 +36,11 @@ pub fn budget(limit: u64, reserve: u64) -> Budget {
     if let (Some(max), Some(current)) = (read("memory.max"), read("memory.current")) {
         bytes = bytes.min(max.saturating_sub(current));
     }
+    bytes
+}
+pub fn budget(limit: u64, reserve: u64) -> Budget {
     Budget {
-        available_bytes: bytes,
+        available_bytes: available_memory(),
         user_limit_bytes: limit,
         reserve_bytes: reserve,
     }
@@ -72,6 +84,11 @@ pub fn temperature() -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn desktop_reports_a_usable_budget() {
+        assert!(budget(256 << 20, 16 << 20).usable_bytes() > 0);
+    }
     #[test]
     fn units_and_missing_probes() {
         assert_eq!(available("MemAvailable:  123 kB"), 123 * 1024);

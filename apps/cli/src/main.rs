@@ -5,6 +5,7 @@ use std::{env, fs, path::Path, time::Duration};
 fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        #[cfg(unix)]
         Some(
             "nodes" | "weighted-reduce" | "weighted-allreduce" | "reduce" | "allreduce" | "matmul"
             | "plan" | "start" | "cancel" | "watch",

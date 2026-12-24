@@ -22,7 +22,8 @@ fn main() {
         .args(["-S", ".", "-B"])
         .arg(&out)
         .arg("-DCMAKE_BUILD_TYPE=Release");
-    let android = env::var("CARGO_CFG_TARGET_OS").unwrap() == "android";
+    let os = env::var("CARGO_CFG_TARGET_OS").unwrap();
+    let android = os == "android";
     if android {
         assert_eq!(env::var("CARGO_CFG_TARGET_ARCH").unwrap(), "aarch64");
         println!("cargo:rerun-if-env-changed=NDK");
@@ -41,6 +42,8 @@ fn main() {
     }
     run(&mut configure);
     run(Command::new("cmake").arg("--build").arg(&out).args([
+        "--config",
+        "Release",
         "--target",
         "theta_ggml",
         "--parallel",
@@ -57,7 +60,9 @@ fn main() {
         println!("cargo:rustc-link-lib=static:-bundle=c++_static");
         println!("cargo:rustc-link-lib=static:-bundle=c++abi");
         println!("cargo:rustc-link-lib=log");
-    } else {
+    } else if os == "macos" {
+        println!("cargo:rustc-link-lib=c++");
+    } else if os != "windows" {
         println!("cargo:rustc-link-lib=stdc++");
     }
 }

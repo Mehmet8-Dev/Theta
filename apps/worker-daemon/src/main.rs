@@ -8,13 +8,13 @@ use infer_worker::{Platform, Worker};
 use std::{env, fs, path::Path, time::Duration};
 use tokio::time::sleep;
 use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
-struct Linux {
+struct Desktop {
     pem: Vec<u8>,
     hub: Option<std::net::SocketAddr>,
     limit: u64,
     reserve: u64,
 }
-impl Platform for Linux {
+impl Platform for Desktop {
     fn resources(&self) -> (Budget, Health) {
         let b = infer_resource_manager::budget(self.limit, self.reserve);
         let (battery_percent, charging) = infer_resource_manager::battery();
@@ -62,7 +62,7 @@ async fn main() -> Result<()> {
             .tls_config(tls)?;
     let limit = bytes("WORKER_LIMIT_MIB", 256)?;
     let worker = Worker {
-        platform: Linux {
+        platform: Desktop {
             pem,
             hub: env::var("WORKER_QUIC_ADDR")
                 .ok()
