@@ -6,7 +6,31 @@ use std::{collections::BTreeMap, fs::File, io::Read, path::Path};
 const SIZE: usize = 1_185_376;
 pub const SHA256: &str = "270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d";
 
+pub mod sharding;
 mod tokenizer;
+fn geometry() -> Vec<(String, u64, u64)> {
+    let mut expected = vec![
+        ("token_embd".to_owned(), 64, 512),
+        ("output_norm".to_owned(), 64, 1),
+        ("output".to_owned(), 64, 512),
+    ];
+    for i in 0..5 {
+        for (name, k, n) in [
+            ("attn_q", 64, 64),
+            ("attn_k", 64, 32),
+            ("attn_v", 64, 32),
+            ("attn_output", 64, 64),
+            ("attn_norm", 64, 1),
+            ("ffn_gate", 64, 172),
+            ("ffn_down", 172, 64),
+            ("ffn_up", 64, 172),
+            ("ffn_norm", 64, 1),
+        ] {
+            expected.push((format!("blk.{i}.{name}"), k, n));
+        }
+    }
+    expected
+}
 
 struct Reader<'a>(&'a [u8]);
 impl<'a> Reader<'a> {
@@ -115,26 +139,7 @@ impl Model {
         }
         r.key("llama.attention.layer_norm_rms_epsilon", 6)?;
         ensure!(r.word()? == 1e-5f32.to_bits(), "invalid epsilon");
-        let mut expected = vec![
-            ("token_embd".to_owned(), 64, 512),
-            ("output_norm".to_owned(), 64, 1),
-            ("output".to_owned(), 64, 512),
-        ];
-        for i in 0..5 {
-            for (name, k, n) in [
-                ("attn_q", 64, 64),
-                ("attn_k", 64, 32),
-                ("attn_v", 64, 32),
-                ("attn_output", 64, 64),
-                ("attn_norm", 64, 1),
-                ("ffn_gate", 64, 172),
-                ("ffn_down", 172, 64),
-                ("ffn_up", 64, 172),
-                ("ffn_norm", 64, 1),
-            ] {
-                expected.push((format!("blk.{i}.{name}"), k, n));
-            }
-        }
+        let expected = geometry();
         let mut offset = 0;
         for (name, k, n) in &expected {
             r.key(&format!("{name}.weight"), if *n == 1 { 1 } else { 2 })?;

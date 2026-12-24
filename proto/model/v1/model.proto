@@ -1,0 +1,30 @@
+syntax = "proto3";
+package infer.model.v1;
+
+enum DType {
+  DTYPE_UNSPECIFIED = 0;
+  DTYPE_F32 = 1;
+}
+
+// Row-major rectangle [row_start,row_end) x [col_start,col_end).
+message Shard {
+  string tensor = 1;
+  uint32 rank = 2;
+  DType dtype = 3;
+  uint32 rows = 4;
+  uint32 cols = 5;
+  uint32 row_start = 6;
+  uint32 row_end = 7;
+  uint32 col_start = 8;
+  uint32 col_end = 9;
+  uint32 block_elements = 10;
+  bytes sha256 = 11;
+}
+
+message Manifest {
+  uint32 version = 1;
+  bytes model_sha256 = 2;
+  repeated uint32 kv_offsets = 3;
+  repeated uint32 ffn_offsets = 4;
+  repeated Shard shards = 5;
+}

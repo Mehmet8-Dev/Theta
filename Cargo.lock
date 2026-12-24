@@ -1287,7 +1287,11 @@ name = "infer-model-manager"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "infer-protocol",
+ "infer-scheduler",
+ "prost",
  "sha2",
+ "tempfile",
 ]
 
 [[package]]

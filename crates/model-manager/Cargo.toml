@@ -12,3 +12,7 @@ workspace = true
 [dependencies]
 anyhow = "1"
 sha2 = "0.10"
+infer-protocol.workspace = true
+infer-scheduler.workspace = true
+prost.workspace = true
+tempfile = "3"

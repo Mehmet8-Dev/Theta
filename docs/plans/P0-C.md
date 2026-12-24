@@ -25,7 +25,7 @@ C1.3 ve C1.5 fiziksel kabulü ertelendi. Yerel C2 ve C3 çalışmaları bu testl
 
 ## Dağıtık yürütme · C3–C5
 
-- [ ] **C3 · Model weight sharding** — C1 ve B5 sonrasında `proto/model/v1` için manifest oluştur. Model özeti, sürüm, tensor aralığı, dtype, rank, blok hizası ve parça özetini kaydet. Bozuk veya yanlış sürümlü parçayı reddet. Sıcak koşuda ağırlıklar tekrar taşınmamalı.
+- [x] **C3 · Model weight sharding** — [Yerel süreç testi](../../benchmarks/inference/c3/README.md) 2–4 rank üzerinde sürümlü manifesti, ağırlık bütçelerini ve bütünlük kontrollerini doğruladı. Tekrarda 0 B ağırlık taşındı. Worker servisi ve fiziksel dağıtım açık.
 - [ ] **C4 · Tensor Parallelism** — C2–C3 ve B4–B7 sonuçlarıyla sabit bir rank grubu seç. Ağırlık, KV, aktivasyon, çalışma alanı ve ağ tamponlarının toplamını cihaz bütçesiyle sınırla. İlk testi iki yerel rank ile yap. Ardından PC ve tek Android'e geç.
 - [ ] **C4 · Distributed attention ve MLP** — Q/K/V projeksiyonlarını GQA head gruplarına göre, gate/up projeksiyonlarını aynı ara boyut dilimine göre böl. Output ve down projection katkılarını ayrı All-Reduce adımlarında topla. Bias ve residual bir kez uygulanmalı. Her katmanda yerel referansla karşılaştır.
 

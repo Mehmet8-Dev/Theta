@@ -3,6 +3,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let files = [
         "../../proto/cluster/v1/cluster.proto",
         "../../proto/worker/v1/worker.proto",
+        "../../proto/model/v1/model.proto",
     ];
     for path in files {
         println!("cargo:rerun-if-changed={path}");
