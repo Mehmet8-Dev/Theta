@@ -4,6 +4,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "../../proto/cluster/v1/cluster.proto",
         "../../proto/worker/v1/worker.proto",
         "../../proto/model/v1/model.proto",
+        "../../proto/inference/v1/inference.proto",
     ];
     for path in files {
         println!("cargo:rerun-if-changed={path}");

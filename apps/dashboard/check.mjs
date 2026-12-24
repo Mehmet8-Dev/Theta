@@ -51,6 +51,10 @@ try {
   await label("Operatör anahtarı").fill(process.env.C2_WEB_TOKEN);
   await button("Giriş yap").click();
   await check("5 hazır");
+  if (process.env.THETA_SCREENSHOT) {
+    await page.evaluate(() => Promise.all(document.getAnimations().map(a => a.finished)));
+    await page.screenshot({path: process.env.THETA_SCREENSHOT, fullPage: true});
+  }
   expect(
     (
       await api.post(base + "/api/action", { data: { action: "logout" } })

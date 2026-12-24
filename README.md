@@ -2,7 +2,7 @@
 
 Yerel ağdaki cihazlarla dağıtık AI inference.
 
-Bir PC ile üç Android telefon ve bir tableti aynı yerel ağda kullanan, GGML tabanlı özel inference runtime'ı için çalışma alanı. PC, C2 sunucusunu ve ayrı bir worker sürecini barındırır. Yönetim CLI veya yerel React paneli üzerinden yapılır.
+Bir PC ile üç Android telefon ve bir tableti aynı yerel ağda kullanan, GGML tabanlı özel inference runtime'ı için çalışma alanı. PC, C2 sunucusunu ve ayrı bir worker sürecini barındırır. Worker yönetimi CLI veya yerel React paneli üzerinden yapılır. Metin üretimi için CLI araçları doğrudan [C2 yerel API’sine](benchmarks/inference/c6/README.md) bağlanır.
 
 **[P0 açık](docs/MVP.md).** Linux süreçleri arasında gRPC kontrolü, mTLS ile QUIC aktarımı, iptal ve PostgreSQL geçmişi çalışıyor. Android ARM64 debug paketi üretildi. Fiziksel Android ve Wi-Fi deneyleri bekliyor. Ağ deneyleri sentetik U8 verisi taşıyor. [B1](docs/architecture/runtime.md#b1--yerel-f32-çarpımı) ile tek cihazda GGML F32 matris çarpımı çalışıyor. [B2–B3](docs/architecture/matmul.md) ile iki worker gerçek QUIC üzerinden tek matris çarpımını paylaşabiliyor. [B4](docs/architecture/reduce.md) ile 2, 3 ve 5 Linux worker üzerinde Reduce ve All-Reduce doğrulandı. [B5](docs/architecture/weighted.md) ile C2, cihaz profillerine göre K dilimlerini seçebiliyor. [B6](tests/fault-injection/README.md) ile worker kaybında grup durduruluyor ve yeni planla yeniden çalışabiliyor. [C2 yerel örneği](benchmarks/inference/c2/README.md) Stories260K ile çok adımlı metin üretir. [C4](benchmarks/inference/c4/README.md) aynı modelin ileri geçişini 2–4 Linux CPU sürecine dağıtır. [C5](benchmarks/inference/c5/README.md) ile bu süreçler ortak token seçimi ve yerel KV önbellekleriyle metin üretir.
 

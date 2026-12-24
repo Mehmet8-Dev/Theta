@@ -39,6 +39,18 @@ await_probe() {
     echo "timeout on port $1/$2, expected $3" >&2
     return 1
 }
+if [[ ${1:-} == --api ]]; then
+    cargo build --locked -p infer-model-manager --example c3 -p infer-inference --example c5
+    export C2_PORT=$first C2_API_PORT=$second C2_DATA_DIR=$tmp
+    export C2_API_TOKEN=$(openssl rand -hex 32)
+    unset C2_WEB_TOKEN C2_GRPC_ADDR
+    python3 -B benchmarks/inference/c6/launch.py "$2" --ranks 3 >"$tmp/api.log" 2>&1 &
+    leader=$!
+    await_probe "$first" readyz epoch=1
+    python3 -B tests/integration/api.py "$leader"
+    ! grep -Eq 'Once upon|little girl' "$tmp/api.log" || exit 1
+    exit
+fi
 if [[ ${1:-} == --faults ]]; then
     export C2_PORT=$first C2_DATA_DIR=$tmp WORKER_LIMIT_MIB=256
     PYTHONPATH=tests/integration timeout 180 python3 -B tests/fault-injection/collectives.py

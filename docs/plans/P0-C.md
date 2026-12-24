@@ -2,7 +2,7 @@
 
 [Ana plan](../MVP.md) · [R1–R4 teknik tasarımı](../architecture/runtime.md) · [Hesaplama motoru](P0-B.md)
 
-**Hedef** — PC veya Flutter istemcisinden tek bir istek gönder. PC ve en az bir Android worker aynı GGUF modelini paylaşsın. Kullanıcı doğrulanmış yanıtı token akışı olarak alsın. İlk sürüm tek küçük dense decoder, tek GGUF varyantı, tek etkin istek ve batch 1 ile sınırlı. C1 için [Stories260K F32](../../benchmarks/inference/c1/README.md) seçildi.
+**Hedef** — Yerel CLI aracından C2 API’sine tek bir istek gönder. PC ve en az bir Android worker aynı GGUF modelini paylaşsın. Kullanıcı doğrulanmış yanıtı token akışı olarak alsın. İlk sürüm tek küçük dense decoder, tek GGUF varyantı, tek etkin istek ve batch 1 ile sınırlı. C1 için [Stories260K F32](../../benchmarks/inference/c1/README.md) seçildi.
 
 ## Yerel doğruluk · C1–C2
 
@@ -35,8 +35,8 @@ C1.3 ve C1.5 fiziksel kabulü ertelendi. Yerel C2 ve C3 çalışmaları bu testl
 
 ## Kullanıcıya yanıt ve karşılaştırma · C6–C7
 
-- [ ] **C6 · Streaming response** — `proto/inference/v1` üzerinde istek, token, iptal, hata ve bitiş mesajlarını tanımla. React ve Flutter'da sıralı metin göster. Greedy modunda akışlı ve akışsız yanıt birleşince aynı olmalı. İstemci ayrıldığında gereksiz üretimi durdur.
-- [ ] **C6 · OpenAI uyumlu temel API** — C2 sunucusunda [model listesi](https://platform.openai.com/docs/api-reference/models/list) ve [sohbet](https://platform.openai.com/docs/api-reference/chat/create) alt kümesini uygula. API erişimini operatör oturumundan ayır. Varsayılan loglara prompt ve yanıt yazma.
+- [x] **C6 · Streaming response** — [Yerel C2 deneyi](../../benchmarks/inference/c6/README.md) üç Linux CPU süreciyle greedy akış eşitliğini, istemci ayrıldığında iptali ve rank kaybında hatayı doğruladı. Web ve Flutter yalnızca worker yönetimine ayrıldı.
+- [x] **C6 · Yerel API** — Model listesi, Chat Completions ve Messages metin alt kümesi, token sayımı ve ayrı API anahtarı doğrulandı. Kayıtlı worker’lara model dağıtımı, araç çağrıları ve agy / Claude Code uçtan uca kabulü açık.
 - [ ] **C7 · Local ve distributed benchmark karşılaştırması** — `benchmarks/inference` içinde aynı model, prompt, bağlam, seed ve çıktı uzunluğuyla PC ve dağıtık koşuları dönüşümlü çalıştır. Soğuk yüklemeyi sıcak üretimden ayır.
 
 | API deneyi | Beklenen davranış |

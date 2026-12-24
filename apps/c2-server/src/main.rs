@@ -1,4 +1,5 @@
 //! Local C2 bootstrap and leader-scoped worker control plane.
+mod api;
 mod lease;
 mod membership;
 mod pairing;
@@ -112,8 +113,9 @@ async fn main() -> Result<()> {
     let app = Router::new()
         .route("/livez", get(|| async { "alive" }))
         .route("/readyz", get(ready))
-        .with_state(rx);
+        .with_state(rx.clone());
     tokio::select! {
+        result=api::run(rx)=>result,
         result=web::run(url.clone(),port("C2_WEB_PORT",18081)?)=>result,
         _=supervise(url,gw,tx)=>Err("supervisor stopped".into()),
         result=axum::serve(listener,app).into_future()=>Ok(result?),

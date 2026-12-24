@@ -1,0 +1,23 @@
+syntax = "proto3";
+package infer.inference.v1;
+
+// Local C2 -> rank. The prompt stays off the command line.
+message Generate {
+  string request_id = 1;
+  repeated uint32 input_ids = 2;
+  uint32 max_tokens = 3;
+  float temperature = 4;
+  uint64 seed = 5;
+}
+message Cancel { string request_id = 1; }
+message Token { uint32 index = 1; uint32 id = 2; }
+message Finish { uint32 count = 1; bool eos = 2; }
+message Failure { string code = 1; }
+message Event {
+  string request_id = 1;
+  oneof payload {
+    Token token = 2;
+    Finish finish = 3;
+    Failure failure = 4;
+  }
+}

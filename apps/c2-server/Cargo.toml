@@ -33,3 +33,6 @@ tower-http = {version="0.6",features=["fs"]}
 async-stream = "0.3"
 tokio = {workspace=true,features=["process","fs"]}
 infer-coordinator = {path="../../crates/coordinator"}
+infer-model-manager = { path = "../../crates/model-manager" }
+prost.workspace = true
+subtle = "2"

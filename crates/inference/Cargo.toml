@@ -21,6 +21,8 @@ infer-collectives = { path = "../collectives" }
 infer-transport = { path = "../transport" }
 
 [dev-dependencies]
+infer-protocol.workspace = true
+prost.workspace = true
 infer-core.workspace = true
 sha2 = "0.10"
 tokio.workspace = true

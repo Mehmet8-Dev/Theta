@@ -1,7 +1,7 @@
 import { useState, useEffect } from "react";
 import { createRoot } from "react-dom/client";
 import {
-  Network,
+  ChevronDown,
   LogOut,
   Plus,
   Activity,
@@ -173,9 +173,7 @@ function App() {
   if (!auth)
     return (
       <main className="login">
-        <Network size={36} />
-        <h1>Θ Theta</h1>
-        <p>Yerel küme yönetimi</p>
+        <div className="mast"><strong>Theta</strong><h1>Worker yönetimi</h1></div>
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -211,18 +209,17 @@ function App() {
   const detail = nodes.find((n) => n.id === selected);
   return (
     <main>
+      <div className="mast">
       <header>
-        <Network />
-        <strong>Θ Theta</strong>
-        <span> / Küme yönetimi</span>
+        <strong>Theta</strong>
         <button className="light" onClick={() => send("logout")}>
           <LogOut size={16} />
           Çıkış
         </button>
       </header>
       <div className="bar">
-        <h1>Genel bakış</h1>
-        <button onClick={() => setShow(!show)}>
+        <h1>Worker yönetimi</h1>
+        <button aria-expanded={show} onClick={() => setShow(!show)}>
           <Plus size={17} />
           {show ? "Kapat" : "Cihaz eşleştir"}
         </button>
@@ -231,6 +228,7 @@ function App() {
         {live ? "● Canlı · Lider " + snapshot.epoch : "Bağlantı bekleniyor"} ·{" "}
         {last ? age + " sn önce güncellendi" : "Veri bekleniyor"}
       </p>
+      </div>
       {warning}
       {show && (
         <section>
@@ -296,18 +294,23 @@ function App() {
       <div className="grid">
         <section>
           <h2>
-            <Monitor /> Cihazlar · {ready.length} hazır
+            <Monitor /> Cihazlar <small>{ready.length} hazır</small>
           </h2>
           {!nodes.length && <p>Bağlı worker yok.</p>}
+          {ready.length > 0 && (
+            <p className="summary">
+              {mib(ready.reduce((total, n) => total + n.usable_bytes, 0))} kullanılabilir · {ready.reduce((total, n) => total + n.threads, 0)} iş parçacığı
+            </p>
+          )}
           {nodes.map((n) => (
             <button
-              className="row"
+              className="row" aria-expanded={selected === n.id}
               key={n.id}
               onClick={() => select(n.id === selected ? "" : n.id)}
             >
               <code>{n.id.slice(0, 10)}</code>
               <span>{mib(n.usable_bytes)}</span>
-              <b className={n.state === "Ready" ? "ok" : ""}>{n.state}</b>
+              <b className={n.state === "Ready" ? "ok" : ""}>{n.state}</b><ChevronDown size={16} />
             </button>
           ))}
           {detail && (
@@ -343,7 +346,7 @@ function App() {
         </section>
         <section>
           <h2>
-            <Activity /> Koşu yönetimi
+            <Activity /> Worker testi
           </h2>
           {p && (
             <aside>

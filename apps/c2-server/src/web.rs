@@ -74,6 +74,8 @@ impl Panel {
         let mut child = tokio::process::Command::new(std::env::current_exe()?)
             .args(["pair", &addr])
             .env_remove("C2_WEB_TOKEN")
+            .env_remove("C2_API_TOKEN")
+            .env_remove("C2_API_ENGINE")
             .kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

@@ -280,11 +280,23 @@ impl Rank {
     /// The cache is scoped to this one link and dropped on any failure.
     /// Progress carries only the KV cursor. No output is returned before sealing.
     pub async fn generate(
+        self,
+        link: MatrixLink,
+        max_new: usize,
+        sampling: Sampling,
+        progress: impl FnMut(usize) -> Result<()>,
+    ) -> Result<Tokens> {
+        self.stream(link, max_new, sampling, progress, |_, _| Ok(()))
+            .await
+    }
+    /// Publish only after all peers acknowledge the token. Finish still requires the seal.
+    pub async fn stream(
         mut self,
         link: MatrixLink,
         max_new: usize,
         mut sampling: Sampling,
         mut progress: impl FnMut(usize) -> Result<()>,
+        mut publish: impl FnMut(usize, usize) -> Result<()>,
     ) -> Result<Tokens> {
         self.check_link(&link)?;
         let count = max_new.min(128 - self.ids.len());
@@ -321,6 +333,7 @@ impl Rank {
                 stop = Stop::Eos;
                 break;
             }
+            publish(ids.len(), token)?;
             ids.push(token);
             self.ids.clear();
             self.ids.push(token);

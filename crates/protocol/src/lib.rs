@@ -3,6 +3,11 @@ use infer_core::{
     BootId, Budget, Epoch, Error, NodeId, PROTOCOL_MAJOR, Registration, RunId, TransferPlan,
 };
 
+pub mod inference {
+    pub mod v1 {
+        tonic::include_proto!("infer.inference.v1");
+    }
+}
 pub mod model {
     pub mod v1 {
         tonic::include_proto!("infer.model.v1");

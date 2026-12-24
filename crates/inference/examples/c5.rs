@@ -63,6 +63,7 @@ async fn main() -> Result<()> {
             print!("{}{}", a[2], result.text);
             return Ok(());
         }
+        "api" => return serve(&a).await,
         "rank" => {}
         _ => anyhow::bail!("unknown mode"),
     }
@@ -90,4 +91,70 @@ async fn main() -> Result<()> {
     let output = result??;
     println!("{:?} {}", output.stop, csv(&output.ids));
     Ok(())
+}
+
+// One request per process. Only rank zero publishes the agreed stream.
+async fn serve(a: &[String]) -> Result<()> {
+    use infer_protocol::inference::v1::{Event, Failure, Finish, Generate, Token, event::Payload};
+    use prost::Message;
+    use std::io::{Read, Write};
+    let mut buf = vec![];
+    std::io::stdin().take(2049).read_to_end(&mut buf)?;
+    ensure!(buf.len() <= 2048, "oversize request");
+    let req = Generate::decode(&buf[..])?;
+    let ids: Vec<_> = req.input_ids.iter().map(|i| *i as usize).collect();
+    let count = req.max_tokens as usize;
+    let sampler = if req.temperature == 0. {
+        Sampling::Greedy
+    } else {
+        Sampling::Temperature {
+            seed: req.seed,
+            temperature: req.temperature,
+        }
+    };
+    let emit = |payload| -> Result<()> {
+        if a[1] == "0" {
+            let bytes = Event {
+                request_id: req.request_id.clone(),
+                payload: Some(payload),
+            }
+            .encode_to_vec();
+            let mut stdout = std::io::stdout().lock();
+            stdout.write_all(&(bytes.len() as u32).to_le_bytes())?;
+            stdout.write_all(&bytes)?;
+            stdout.flush()?;
+        }
+        Ok(())
+    };
+    let (rank, channel, pool) = common::prepare(a, &ids, count, &req.request_id)?;
+    let budget = rank.budget().network;
+    let result = tokio::time::timeout(Duration::from_secs(30), async {
+        rank.stream(
+            channel.matrix_link().await?,
+            count,
+            sampler,
+            |_| Ok(()),
+            |index, id| {
+                emit(Payload::Token(Token {
+                    index: index as u32,
+                    id: id as u32,
+                }))
+            },
+        )
+        .await
+    })
+    .await;
+    ensure!(pool.available() == budget, "network reservation leaked");
+    match result {
+        Ok(Ok(tokens)) => emit(Payload::Finish(Finish {
+            count: tokens.ids.len() as u32,
+            eos: tokens.stop == infer_inference::Stop::Eos,
+        })),
+        _ => {
+            emit(Payload::Failure(Failure {
+                code: "rank_failed".into(),
+            }))?;
+            anyhow::bail!("rank failed")
+        }
+    }
 }
