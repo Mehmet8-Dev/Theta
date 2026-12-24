@@ -22,6 +22,10 @@ jobs:
             name: Theta-Windows-x64
           - os: macos-latest
             name: Theta-macOS-arm64
+            arch: arm64
+          - os: macos-26-intel
+            name: Theta-macOS-x64
+            arch: x86_64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:
@@ -39,7 +43,7 @@ jobs:
           Compress-Archive pack/* ${{ matrix.name }}.zip
       - if: runner.os == 'macOS'
         run: |
-          test "$(uname -m)" = arm64
+          test "$(uname -m)" = "${{ matrix.arch }}"
           mkdir pack
           cp target/debug/{infer-cli,worker-daemon} infrastructure/desktop/{Theta.command,README.md} LICENSE pack/
           tar -czf ${{ matrix.name }}.tar.gz -C pack .
