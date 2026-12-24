@@ -236,7 +236,12 @@ def deploy(t, args):
                         "https://github.com/Mehmet8-Dev/Theta.git", source)
                 run("npm", "--prefix", "apps/dashboard", "ci", cwd=source)
                 archive = stage / "kit.tar.gz"
-                run(source / "scripts/quick-kit.sh", archive, cwd=source)
+                # CMake caches absolute source paths. A fresh checkout cannot reuse
+                # the caller's Cargo target directory from an unrelated workspace.
+                build_env = os.environ.copy()
+                if not first:
+                    build_env["CARGO_TARGET_DIR"] = str(stage / "target")
+                run(source / "scripts/quick-kit.sh", archive, cwd=source, env=build_env)
                 unpack(archive, stage)
             kit = stage / "theta"
             require(all((kit / f).is_file() for f in REQUIRED), "Eksik kurulum paketi.")
