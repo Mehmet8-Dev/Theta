@@ -14,7 +14,8 @@ for name in c2-server infer-cli worker-daemon; do
     strip --strip-debug -o "$root/bin/$name" "${CARGO_TARGET_DIR:-target}/debug/$name"
     chmod 755 "$root/bin/$name"
 done
-cp theta LICENSE "$root"
+cp theta theta_ops.py LICENSE "$root"
+git rev-parse HEAD > "$root/VERSION"
 cp docs/quick-start.md "$root/README.md"
 cp infrastructure/docker/compose.yaml "$root/infrastructure/docker/"
 cp -r apps/dashboard/dist "$root/apps/dashboard/"

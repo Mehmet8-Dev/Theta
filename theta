@@ -18,7 +18,11 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parent
-DATA = Path(os.environ.get("C2_DATA_DIR", ROOT / "var")).resolve()
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(ROOT))
+import theta_ops as ops
+INSTALLED = ROOT.parent == ops.BASE
+DATA = Path(os.environ.get("C2_DATA_DIR", (ops.BASE if INSTALLED else ROOT) / "var")).resolve()
 KIT = (ROOT / "bin/c2-server").is_file()
 BIN = ROOT / "bin" if KIT else Path(os.getenv("CARGO_TARGET_DIR", ROOT / "target")).resolve() / "debug"
 C2 = BIN / "c2-server"
@@ -73,9 +77,9 @@ def selected_ip(value):
     if path.exists():
         return address(path.read_text().strip())
     check(shutil.which("ip"), "Sunucunun LAN IP adresini belirtin.")
-    links = json.loads(sp.check_output(["ip", "-j", "-4", "addr", "show", "up", "scope", "global"]))
-    ips = [a["local"] for link in links if not link["ifname"].startswith(("docker", "br-", "veth"))
-           for a in link["addr_info"] if a["family"] == "inet"]
+    links = json.loads(sp.check_output(["ip", "-j", "addr", "show", "up", "scope", "global"]))
+    ips = [a["local"] for link in links if link.get("link_type") == "ether" and not link["ifname"].startswith(("docker", "br-", "veth"))
+           for a in link["addr_info"] if a.get("family") == "inet"]
     check(len(ips) == 1, "LAN adresi belirsiz. Örnek kullanım: ./theta up 192.168.1.20")
     return address(ips[0])
 
@@ -175,6 +179,8 @@ def pc(args, ip):
     check(re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.@-]*", args.host), "Geçersiz SSH hedefi.")
     ssh = ["ssh", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=8", args.host]
     if args.command == "connect":
+        if args.autostart:
+            return remote_service(ssh, ip)
         run_remote(ssh, ip)
     # Upload only worker tools. Never copy the controller directory or existing keys.
     setup = ('set -eu; umask 077; test "$(uname -sm)" = "Linux x86_64"; '
@@ -188,7 +194,19 @@ def pc(args, ip):
         bundle.seek(0)
         sp.run([*ssh, setup], stdin=bundle, env=public_env(), timeout=180, check=True)
     pair(ip, [*ssh, REMOTE + "./infer-cli pair - worker.pem 2>&1"])
+    if getattr(args, "autostart", False):
+        return remote_service(ssh, ip)
     run_remote(ssh, ip)
+
+
+def remote_service(ssh, ip):
+    body = ops.unit("%h/.local/share/theta/worker-daemon",
+                    f"{ip}:18444 %h/.local/share/theta/worker.pem", "worker")
+    setup = ('set -eu; cd "$HOME/.local/share/theta"; test -s worker.pem; umask 077; '
+             'loginctl enable-linger "$(id -u)"; mkdir -p "$HOME/.config/systemd/user"; '
+             'cat > "$HOME/.config/systemd/user/theta-worker.service"; '
+             'systemctl --user daemon-reload; systemctl --user enable theta-worker.service; systemctl --user restart theta-worker.service')
+    sp.run([*ssh, setup], input=body.encode(), env=public_env(), check=True)
 
 
 def run_remote(ssh, ip):
@@ -233,34 +251,63 @@ def usb_invite(ip, adb):
 
 def android(args, ip):
     check(sys.stdout.isatty() and sys.stdin.isatty(), "Eşleştirme için etkileşimli terminal açın.")
-    if args.usb or args.serial or args.update:
-        adb = ["adb"] + (["-s", args.serial] if args.serial else ["-d"])
-        sp.run([*adb, "get-state"], env=public_env(), check=True, timeout=10)
-        installed = sp.run([*adb, "shell", "pm", "path", "local.infer.worker"],
-                           env=public_env(), stdout=sp.PIPE, timeout=10)
-        if args.update or not installed.stdout.startswith(b"package:"):
-            check(APK.is_file(), "Önce apps/mobile/build-arm64.sh ile APK hazırlayın.")
-            sp.run([*adb, "install", "-r", APK], env=public_env(), check=True, timeout=180)
-        return usb_invite(ip, adb)
+    if args.all or args.serial:
+        devices = args.serial
+        if args.all:
+            listing = sp.check_output(["adb", "devices", "-l"], text=True, env=public_env(), timeout=10)
+            devices = [row.split()[0] for row in listing.splitlines() if len(row.split()) > 1
+                       and row.split()[1] == "device" and "usb:" in row]
+        check(devices, "Yetkilendirilmiş USB cihazı bulunamadı. adb devices -l ile kontrol edin.")
+        failed = []
+        for device in dict.fromkeys(devices):
+            print("Android:", device, flush=True)
+            try:
+                android_one(args, ip, ["adb", "-s", device])
+            except (OSError, RuntimeError, sp.SubprocessError) as exc:
+                print(f"{device}: {exc}", file=sys.stderr)
+                failed.append(device)
+        check(not failed, "Başarısız cihazlar: " + ", ".join(failed))
+        return
+    if args.usb or args.update:
+        return android_one(args, ip, ["adb", "-d"])
     print("Telefonda QR ile eşleştir'i seçin. CSR değerlerini karşılaştırıp ilk 12 haneyi girin.", flush=True)
     os.execve(C2, [C2, "pair-qr", ip + ":18443"], server_env())
+
+
+def android_one(args, ip, adb):
+    sp.run([*adb, "get-state"], env=public_env(), check=True, timeout=10)
+    installed = sp.run([*adb, "shell", "pm", "path", "local.infer.worker"],
+                       env=public_env(), stdout=sp.PIPE, timeout=10)
+    if args.update or not installed.stdout.startswith(b"package:"):
+        check(APK.is_file(), "Önce apps/mobile/build-arm64.sh ile APK hazırlayın.")
+        sp.run([*adb, "install", "-r", APK], env=public_env(), check=True, timeout=180)
+    return usb_invite(ip, adb)
 
 
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description="Theta · Yerel küme kurulumu ve katılım")
     commands = parser.add_subparsers(dest="command", required=True)
+    ops.configure(commands)
     commands.add_parser("up", help="C2 ve yerel worker başlat").add_argument("ip", nargs="?")
     add = commands.add_parser("add", help="Cihaz ekle").add_subparsers(dest="kind", required=True)
-    add.add_parser("pc").add_argument("host", help="kullanıcı@PC_IP (doğrulanmış SSH)")
+    desktop = add.add_parser("pc")
+    desktop.add_argument("--autostart", action="store_true")
+    desktop.add_argument("host", help="kullanıcı@PC_IP (doğrulanmış SSH)")
     phone = add.add_parser("android")
     phone.add_argument("--usb", action="store_true", help="USB ile APK kur ve aç")
     phone.add_argument("--update", action="store_true", help="USB ile mevcut APK’yı güncelle ve eşleştir")
-    phone.add_argument("--serial", help="ADB cihaz seri numarası, --usb içerir")
-    commands.add_parser("connect", help="Eşleşmiş PC worker’ı başlat").add_argument("host")
+    targets = phone.add_mutually_exclusive_group()
+    targets.add_argument("--all", action="store_true", help="Tüm yetkili USB cihazlarını sırayla ekle")
+    targets.add_argument("--serial", action="append", help="ADB cihaz seri numarası, --usb içerir")
+    connect = commands.add_parser("connect", help="Eşleşmiş PC worker’ı başlat")
+    connect.add_argument("host")
+    connect.add_argument("--autostart", action="store_true")
     commands.add_parser("nodes", help="Worker listesini göster")
     commands.add_parser("deps-stop", help="Yerel Docker servislerini verileri silmeden durdur")
     args = parser.parse_args()
+    if args.command in ("doctor", "install", "update", "backup", "restore", "service"):
+        return ops.dispatch(sys.modules[__name__], args)
     if args.command == "up":
         up(args)
     elif args.command == "deps-stop":
@@ -281,5 +328,5 @@ if __name__ == "__main__":
         main()
     except KeyboardInterrupt:
         sys.exit(130)
-    except (OSError, ValueError, RuntimeError, sp.SubprocessError) as exc:
+    except (OSError, ValueError, RuntimeError, sp.SubprocessError, tarfile.TarError) as exc:
         sys.exit(f"Theta: {exc}")

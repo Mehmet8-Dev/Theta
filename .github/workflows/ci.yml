@@ -5,7 +5,7 @@ permissions:
 jobs:
   linux:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
@@ -42,3 +42,9 @@ jobs:
           npm run build
           npx playwright install --with-deps chromium
       - run: tests/integration/c2-restart.sh --web
+      - name: Test CLI and installed Linux package
+        run: |
+          python3 -B -m unittest discover -s tests -p test_ops.py
+          tests/integration/c2-restart.sh --quick
+          scripts/quick-kit.sh "$RUNNER_TEMP/theta.tar.gz"
+          python3 -B tests/integration/kit.py "$RUNNER_TEMP/theta.tar.gz"
