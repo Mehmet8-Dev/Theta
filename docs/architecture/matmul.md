@@ -7,7 +7,6 @@ Bu demo, [B1 CPU çekirdeğini](runtime.md) iki ayrı worker sürecinde çalış
 Docker Compose, Rust ve [yerel derleme araçları](../../README.md) hazırken depo kökünde çalıştır.
 
 ```bash
-git submodule update --init third_party/ggml
 tests/integration/c2-restart.sh --matmul
 ```
 
@@ -42,10 +41,10 @@ cli="${CARGO_TARGET_DIR:-target}/debug/infer-cli"
 | Adım | İşlem | Girdi → çıktı | Davranış |
 |---|---|---|---|
 | 1 | Broadcast | 1 → 3 | Merkez X[4,8] matrisini yerelde tutar ve diğer worker'a 128 byte F32 yollar. |
-| 2 | MatMul | 3, 2 → 4 | Rank 0 W[:,0..3], rank 1 W[:,3..7] dilimini oluşturur. GGML her süreçte yerel çarpımı çalıştırır. |
+| 2 | MatMul | 3, 2 → 4 | Rank 0 W[:,0..3], rank 1 W[:,3..7] dilimini oluşturur. Theta her süreçte yerel çarpımı çalıştırır. |
 | 3 | Gather | 4 → 5 | Rank 1 Y[4,4] dilimini 64 byte olarak geri yollar. Merkez Y[4,3] ile sütun konumlarına göre Y[4,7] üretir. |
 
-İki süreç de aynı sabit tohumdan (42) sıra düzeninde veri üretir. W'nin yalnızca atanmış sütunları yerel GGML girdisine yazılır. Birleştirme, dilimler ters sırayla gelse de doğru konumu kullanır. Çakışan, eksik veya kesik dilimler geçersizdir. Katkıların toplanması B4 kapsamındadır.
+İki süreç de aynı sabit tohumdan (42) sıra düzeninde veri üretir. W'nin yalnızca atanmış sütunları yerel Theta girdisine yazılır. Birleştirme, dilimler ters sırayla gelse de doğru konumu kullanır. Çakışan, eksik veya kesik dilimler geçersizdir. Katkıların toplanması B4 kapsamındadır.
 
 Merkez 28 elemanı bağımsız F64 skaler referansa karşı tek tek sınar. Her değer için `abs(y-ref) <= 1e-5 + 1e-5 * abs(ref)` gerekir. NaN ve sonsuz değerler reddedilir. İkinci worker merkezden doğrulama kapanışını almadan başarı bildiremez. C2 iki geçerli rapor olmadan başarı kaydetmez.
 

@@ -8,8 +8,6 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
       - name: Select workspace Rust version
         run: |
           rustup toolchain install 1.88.0 --profile minimal --component rustfmt,clippy
@@ -47,4 +45,5 @@ jobs:
           python3 -B -m unittest discover -s tests -p test_ops.py
           tests/integration/c2-restart.sh --quick
           scripts/quick-kit.sh "$RUNNER_TEMP/theta.tar.gz"
+          THETA_STAGE_BIN=target/release/examples/stage python3 -B -m unittest discover -s tests -p test_native_model.py
           python3 -B tests/integration/kit.py "$RUNNER_TEMP/theta.tar.gz"

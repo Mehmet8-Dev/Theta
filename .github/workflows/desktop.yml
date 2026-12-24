@@ -30,8 +30,6 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
       - run: rustup toolchain install 1.88.0 --profile minimal
       - run: cargo +1.88.0 build --locked -p worker-daemon -p infer-cli
       - run: cargo +1.88.0 test --locked -p infer-resource-manager -p infer-identity -p infer-cpu

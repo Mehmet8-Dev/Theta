@@ -65,7 +65,7 @@ pub(super) fn attend(
     heads: usize,
 ) -> Result<Vec<f32>> {
     ensure!(k.len() == v.len(), "KV mismatch");
-    if backend.name() != "cpu:ggml" {
+    if backend.name() != "cpu:theta" {
         if let Some(y) = dispatch(
             backend,
             Op::Attention { heads, offset },

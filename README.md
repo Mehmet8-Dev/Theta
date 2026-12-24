@@ -2,9 +2,9 @@
 
 Yerel ağdaki cihazlarla dağıtık AI inference.
 
-Bir PC ile üç Android telefon ve bir tableti aynı yerel ağda kullanan, GGML tabanlı özel inference runtime'ı için çalışma alanı. PC, C2 sunucusunu ve ayrı bir worker sürecini barındırır. Worker yönetimi CLI veya yerel React paneli üzerinden yapılır. Metin üretimi için CLI araçları doğrudan [C2 yerel API’sine](benchmarks/inference/c6/README.md) bağlanır.
+Bir PC ile üç Android telefon ve bir tableti aynı yerel ağda kullanan, [Theta model motoru](docs/architecture/runtime.md) için çalışma alanı. PC, C2 sunucusunu ve ayrı bir worker sürecini barındırır. Worker yönetimi CLI veya yerel React paneli üzerinden yapılır. Metin üretimi için CLI araçları doğrudan [C2 yerel API’sine](benchmarks/inference/c6/README.md) bağlanır.
 
-**[P0 açık](docs/MVP.md).** Linux süreçleri arasında gRPC kontrolü, mTLS ile QUIC aktarımı, iptal ve PostgreSQL geçmişi çalışıyor. Android ARM64 debug paketi üretildi. Fiziksel Android ve Wi-Fi deneyleri bekliyor. Ağ deneyleri sentetik U8 verisi taşıyor. [B1](docs/architecture/runtime.md#b1--yerel-f32-çarpımı) ile tek cihazda GGML F32 matris çarpımı çalışıyor. [B2–B3](docs/architecture/matmul.md) ile iki worker gerçek QUIC üzerinden tek matris çarpımını paylaşabiliyor. [B4](docs/architecture/reduce.md) ile 2, 3 ve 5 Linux worker üzerinde Reduce ve All-Reduce doğrulandı. [B5](docs/architecture/weighted.md) ile C2, cihaz profillerine göre K dilimlerini seçebiliyor. [B6](tests/fault-injection/README.md) ile worker kaybında grup durduruluyor ve yeni planla yeniden çalışabiliyor. [C2 yerel örneği](benchmarks/inference/c2/README.md) Stories260K ile çok adımlı metin üretir. [C4](benchmarks/inference/c4/README.md) aynı modelin ileri geçişini 2–4 Linux CPU sürecine dağıtır. [C5](benchmarks/inference/c5/README.md) ile bu süreçler ortak token seçimi ve yerel KV önbellekleriyle metin üretir.
+**[P0 açık](docs/MVP.md).** Linux süreçleri arasında gRPC kontrolü, mTLS ile QUIC aktarımı, iptal ve PostgreSQL geçmişi çalışıyor. Android ARM64 debug paketi üretildi. Fiziksel Android ve Wi-Fi deneyleri bekliyor. Ağ deneyleri sentetik U8 verisi taşıyor. [B1](docs/architecture/runtime.md#b1--yerel-f32-çarpımı) ile tek cihazda Theta F32 matris çarpımı çalışıyor. [B2–B3](docs/architecture/matmul.md) ile iki worker gerçek QUIC üzerinden tek matris çarpımını paylaşabiliyor. [B4](docs/architecture/reduce.md) ile 2, 3 ve 5 Linux worker üzerinde Reduce ve All-Reduce doğrulandı. [B5](docs/architecture/weighted.md) ile C2, cihaz profillerine göre K dilimlerini seçebiliyor. [B6](tests/fault-injection/README.md) ile worker kaybında grup durduruluyor ve yeni planla yeniden çalışabiliyor. [C2 yerel örneği](benchmarks/inference/c2/README.md) Stories260K ile çok adımlı metin üretir. [C4](benchmarks/inference/c4/README.md) aynı modelin ileri geçişini 2–4 Linux CPU sürecine dağıtır. [C5](benchmarks/inference/c5/README.md) ile bu süreçler ortak token seçimi ve yerel KV önbellekleriyle metin üretir.
 
 ## Başlangıç
 
@@ -24,7 +24,7 @@ Kalıcı kurulum için `./theta doctor` ve `./theta install --autostart` kullan.
 | Sıradaki işler neler? | [Ana plan](docs/MVP.md) · [Altyapı](docs/plans/P0-A.md) · [Hesaplama](docs/plans/P0-B.md) · [Inference](docs/plans/P0-C.md) · [P1](docs/plans/P1.md) |
 | Altyapı nasıl doğrulanıyor? | [P0-A iş listesi](docs/P0.md) |
 | Durum nerede tutulur, hata olursa ne yapılır? | [Sistem mimarisi](docs/architecture/system.md) |
-| GGML, Rust ve llama.cpp sınırı nerede? | [Runtime tasarımı](docs/architecture/runtime.md) |
+| Theta motoru hangi modelleri destekliyor? | [Runtime tasarımı](docs/architecture/runtime.md) |
 | Cihaz nasıl katılır, tensor nasıl taşınır? | [v1 protokol taslağı](docs/protocol/v1.md) |
 | Hangi kararlar sabit, hangileri ölçüm bekliyor? | [Karar kayıtları](docs/adr/README.md) |
 | Wi-Fi 6 üzerinde hangi karşılaştırmalar yapılacak? | [Deney planı](docs/research/wifi6.md) |
@@ -32,10 +32,9 @@ Kalıcı kurulum için `./theta doctor` ve `./theta install --autostart` kullan.
 
 ## Derleme ve test
 
-Depo kökünde Rust 1.88 veya uyumlu daha yeni bir sürüm ve bir sistem bağlayıcısı, pkg-config ve OpenSSL geliştirme dosyaları ile çalıştır. GGML için CMake, Make ve C/C++ derleyicileri gerekir. İlk derlemeden önce ve GGML sürümü değiştiğinde sabitlenmiş alt modülü al.
+Depo kökünde Rust 1.88 veya uyumlu daha yeni bir sürüm ve bir sistem bağlayıcısı, pkg-config ve OpenSSL geliştirme dosyaları ile çalıştır.
 
 ```sh
-git submodule update --init third_party/ggml
 cargo test --locked -p infer-tensor -p infer-cpu
 cargo fmt --all --check
 cargo check --workspace --all-targets --all-features --locked
@@ -51,7 +50,7 @@ Rust testleri sistemde protoc veya çalışan bir veritabanı servisi gerektirme
 
 - `apps/` C2, PC worker, komut satırı, React paneli ve Flutter uygulaması.
 - `crates/` protokol, kimlik, koordinasyon, taşıma ve inference bileşenleri.
-- `backends/` GGML bağları ve CPU, CUDA, Vulkan adaptörleri.
+- `backends/` Theta kuantizasyonu ve CPU, CUDA, Vulkan adaptörleri.
 - `proto/*/v1/` dört ayrı sözleşme alanı.
 - `infrastructure/` yerel servis tanımları ve izleme ayarları.
 - `benchmarks/` ağ, tensor, kolektif iletişim ve inference deneyleri.
@@ -84,7 +83,7 @@ WORKER_QUIC_ADDR="$PC_IP:19444" "${CARGO_TARGET_DIR:-target}/debug/worker-daemon
     "$PC_IP:18444" var/worker.pem
 ```
 
-4. [Panelde](http://127.0.0.1:18081) `var/operator` içeriğiyle oturum aç. İlk hazır cihazın kimliğini merkez olarak sakla. **Cihaz eşleştir** ile `PC_IP:18443` adresinde davet oluştur. [Android uygulamasında](apps/mobile/README.md) QR okut. Parmak izleri eşleşiyorsa ilk 12 haneyi PC'de onayla. Her cihaz için ayrı davet kullan.
+4. [Panelde](http://127.0.0.1:18081) `var/operator` içeriğiyle oturum aç. İlk hazır cihazın kimliğini merkez olarak sakla. **Cihaz eşleştir** ile `PC_IP:18443` adresinde davet oluştur. [Android uygulamasında](apps/mobile/README.md) QR okut. Parmak izleri eşleşiyorsa PC’de **Onayla** düğmesine bas. Her cihaz için ayrı davet kullan.
 5. Telefonda Worker modunu başlat. Panelde PC worker'ı, `PC_IP:19444`, 8 KiB ve 5 tur seç. **Plan hazırla** ve ardından **Başlat** ile doğrulanmış sonucu geçmişte kontrol et. Grup tüm uygun cihazlardan oluşur. Dışarıda kalacak cihazları önce duraklat.
 6. 16 MiB ile uzun bir koşu başlatıp **İptal et** düğmesini dene. Cihaz kaybı için ayrı bir koşuda tek telefonu duraklat. İlk işin başarısız olduğunu ve yeni grubun farklı bir kimlik aldığını doğrula. Bir cihazı kalıcı olarak çıkarmak için ayrıntısından sertifikasını iptal et.
 

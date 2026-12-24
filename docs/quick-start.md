@@ -42,7 +42,7 @@ Aynı yerel ağa bağlan. USB yalnızca ilk kurulum ve davet için kullanılır.
 
 Uygulama yoksa paketteki debug APK kurulur. Eski Theta sürümünü güncellemek gerekirse etkin worker’ı durdurup `./theta add android --update` kullan. Sürümün aynı anahtarla imzalanmış olması gerekir. Birden fazla telefon bağlıysa `adb devices` ile seri numarasını bulup `./theta add android --serial SERI_NO` çalıştır. Davet uygulamanın özel önbelleğine gider. Bu özellik debug paketindeki run-as desteğini kullanır.
 
-Telefonda sunucu adresini kontrol et ve **Katıl** seçeneğine dokun. Terminal ve telefondaki CSR SHA256 değerlerinin tamamı aynıysa ilk 12 haneyi terminale gir. Bellek sınırı ile şarj ayarını kontrol edip **Başlat** seçeneğine dokun. USB kablosu çıktıktan sonra da çalışması için cihaz şarjda kalmalı veya yalnızca şarjdayken çalıştırma ayarı kapalı olmalı. İşin bitince USB hata ayıklamasını kapatabilirsin.
+Telefonda sunucu adresini kontrol et ve **Katıl** seçeneğine dokun. Terminal ve telefondaki CSR SHA256 değerlerinin tamamı aynıysa terminalde `e` ile onayla. Bellek sınırı ile şarj ayarını kontrol edip **Başlat** seçeneğine dokun. USB kablosu çıktıktan sonra da çalışması için cihaz şarjda kalmalı veya yalnızca şarjdayken çalıştırma ayarı kapalı olmalı. İşin bitince USB hata ayıklamasını kapatabilirsin.
 
 Uygulama kuruluysa kablosuz eşleştirme için `./theta add android` çalıştır. Geniş bir terminal kullan, yazıyı küçültüp QR kodunun tamamını göster. Telefonda **QR ile eşleştir** seç. Aynı parmak izi kontrolünü yap. Davet tek kullanımlık ve 120 saniye geçerlidir. Ekran görüntüsünü paylaşma. Eşleşmiş cihazın tekrar çalışması için yalnızca **Başlat** yeterli.
 
@@ -135,3 +135,17 @@ En fazla üç telefon için `--android` seçeneğini tekrarla. Bu deney APK'dan 
 APK ile katılan worker’lar matris, Reduce ve All-Reduce görevlerini alır. Panelden kayıtlı telefonların tamamı otomatik olarak model grubuna girmez. Android GPU’nun fiziksel kabulü bekliyor.
 
 Kaynak koddan ARM64 programını üretmek için NDK ve aarch64-linux-android hedefi kurulu ortamda `apps/mobile/build-arm64.sh` çalıştır. Linux paketini oluştururken `THETA_ANDROID_RANK` değerini Cargo hedef dizini altındaki aarch64-linux-android/release/examples/c5 dosyasına ayarla. APK için `THETA_APK` kullan. Android programı içermeyen kaynak güncellemelerinde bu deney kullanılamaz.
+
+## Theta model motoru
+
+```sh
+./theta model inspect model.gguf
+./theta model quantize model.gguf compact.gguf Q4_K_M
+./theta model run compact.gguf --ranks 3 --repeat 2 --tokens 24
+./theta model run compact.gguf --ranks 3 --hybrid --backends cuda:0,vulkan:0,cpu
+./theta up --model compact.gguf --parallel pipeline
+```
+
+`--ranks 3` aynı bilgisayarda üç süreç açar. Android için debug APK’da worker’ı başlat. İlk dağıtımda yetkili USB üzerinden `./theta model run compact.gguf --hub PC_IP --android SERI --apk --backends cpu,vulkan --repeat 2` kullan. Her ek Android için bir `--android` ve bir backend ekle. Cihaz eşleştirmek tek başına model aktarmıyor. Android’de servis durunca model kapanır.
+
+`model serve` ve `up --parallel pipeline` yerel API’yi 127.0.0.1 üzerinde açar. Anahtar veri dizinindeki `api-token` dosyasındadır. Model adı dosyanın uzantısız adıdır. Bu mod düz metin ve greedy üretim içindir. Streaming, araç çağrıları ve modele özel sohbet şablonları henüz desteklenmez. Varsayılan `up --model` yolu eski Stories260K tensor akışıdır.

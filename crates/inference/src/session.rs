@@ -56,7 +56,7 @@ mod tests {
     fn explicit_selection_never_silently_falls_back() {
         assert!(Session::new("npu").is_err());
         assert!(Session::new("cuda:-1").is_err());
-        assert_eq!(Session::new("cpu").unwrap().name(), "cpu:ggml");
+        assert_eq!(Session::new("cpu").unwrap().name(), "cpu:theta");
     }
 
     #[test]
@@ -84,7 +84,7 @@ mod tests {
             if fallback {
                 assert_eq!(result.unwrap(), [11.]);
                 assert_eq!(calls, 2);
-                assert_eq!(session.name(), "cpu:ggml");
+                assert_eq!(session.name(), "cpu:theta");
                 assert!(session.warnings[0].contains("lost device"));
             } else {
                 assert!(result.is_err());

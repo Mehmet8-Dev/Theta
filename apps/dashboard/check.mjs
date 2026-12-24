@@ -75,8 +75,8 @@ try {
   const exit = once(client, "exit");
   const [buffer] = await once(client.stderr, "data");
   const digest = buffer.toString().trim().split(" ")[2];
-  await check(digest);
-  await label("Cihazdaki ilk 12 hane").fill(digest.slice(0, 12));
+  await check(digest.match(/.{4}/g).join(" "));
+  await expect(page.locator('input[name="code"]')).toHaveCount(0);
   await button("Onayla").click();
   expect((await exit)[0]).toBe(0);
   await check("Eşleştirildi");

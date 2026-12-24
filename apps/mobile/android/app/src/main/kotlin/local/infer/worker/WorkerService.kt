@@ -41,6 +41,7 @@ class WorkerService : Service() {
     }
 
     private var worker: NativeWorker? = null
+    private var stage: ModelStage? = null
     private val main = Handler(Looper.getMainLooper())
     private val manager by lazy { getSystemService(NotificationManager::class.java) }
     private val wake by lazy {
@@ -110,6 +111,7 @@ class WorkerService : Service() {
                 val config = JSONObject(prefs.all).put("mib", limit).put("backend", backend)
                     .put("boot", UUID.randomUUID().toString().replace("-", ""))
                 check(current.start(config.toString()))
+                stage = ModelStage(applicationContext, limit, backend).also { it.start() }
             }
         } catch (_: Exception) {
             end("error")
@@ -139,6 +141,8 @@ class WorkerService : Service() {
     }
 
     private fun release(reason: String) {
+        stage?.stop()
+        stage = null
         worker?.stop()
         worker = null
         if (wake.isHeld) wake.release()

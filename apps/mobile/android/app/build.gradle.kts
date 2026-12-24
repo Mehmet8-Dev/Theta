@@ -7,6 +7,8 @@ plugins {
 
 android {
     packaging.resources.excludes += "META-INF/versions/9/OSGI-INF/MANIFEST.MF"
+    packaging.jniLibs.useLegacyPackaging = true
+    packaging.jniLibs.keepDebugSymbols += "**/libtheta_stage.so"
     // Cargo supplies prebuilt JNI libraries. No CMake project is needed.
     externalNativeBuild.cmake.path = null
     namespace = "local.infer.worker"

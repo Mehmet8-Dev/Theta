@@ -35,6 +35,13 @@ impl<'a> Projection<'a> {
 }
 
 pub trait Backend: Send {
+    /// Upload immutable row-major weights once. The handle belongs to this device.
+    fn pin_rows(&mut self, _w: &[f32], _k: usize) -> Result<usize> {
+        anyhow::bail!("resident weights unavailable")
+    }
+    fn matvec(&mut self, _slot: usize, _x: &[f32]) -> Result<Vec<f32>> {
+        anyhow::bail!("unknown weight handle")
+    }
     /// None selects the reference implementation for this operation.
     fn kernel(&mut self, _: Kernel<'_>) -> Result<Option<Vec<f32>>> {
         Ok(None)
@@ -154,4 +161,18 @@ mod kernel_tests {
             assert!(Kernel::new(Op::Attention { heads, offset: 0 }, &[0.; 16], &[0.; 16]).is_err());
         }
     }
+}
+
+/// One bounded matrix stripe, valid on both GPU adapters.
+pub fn stripe(w: &[f32], k: usize) -> Result<usize> {
+    ensure!(
+        (1..=65536).contains(&k)
+            && !w.is_empty()
+            && w.len() % k == 0
+            && w.len() <= 4 * 1024 * 1024
+            && w.len() / k <= 65536
+            && w.iter().all(|x| x.is_finite()),
+        "invalid resident matrix"
+    );
+    Ok(w.len() / k)
 }

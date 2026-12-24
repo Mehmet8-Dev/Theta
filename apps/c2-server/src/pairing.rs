@@ -126,12 +126,29 @@ pub async fn run(url: &str, args: &[String]) -> Result<()> {
         drop(files);
         let csr = csr_from_request(&req)?;
         let digest = csr_id(&csr)?;
-        println!("CSR SHA256 {digest}");
-        println!("Compare the worker fingerprint and type its first 12 characters to approve:");
+        let interactive = operation == "pair-qr";
+        if interactive {
+            let groups = (0..64)
+                .step_by(4)
+                .map(|i| &digest[i..i + 4])
+                .collect::<Vec<_>>();
+            println!(
+                "{}\nTelefondaki parmak izi aynı mı? [e/H]",
+                groups.join(" ")
+            );
+        } else {
+            println!("CSR SHA256 {digest}");
+            println!("Compare the worker fingerprint and type its first 12 characters to approve:");
+        }
         let mut answer = String::new();
         io::stdin().read_line(&mut answer)?;
         ensure!(
-            Instant::now() < deadline && answer.trim() == &digest[..12],
+            Instant::now() < deadline
+                && if interactive {
+                    answer.trim().eq_ignore_ascii_case("e")
+                } else {
+                    answer.trim() == &digest[..12]
+                },
             "approval rejected or expired"
         );
         let cert = ca.sign_worker(&node, &csr)?;

@@ -1,4 +1,4 @@
-//! Operator-supplied costs for the fixed GGML F32 demo. Never infer speed from core count.
+//! Operator-supplied costs for the fixed Theta F32 demo. Never infer speed from core count.
 use anyhow::{Context, Result, ensure};
 use infer_coordinator::{K, M, Mode, N};
 use infer_scheduler::partition::{Profile, weighted};

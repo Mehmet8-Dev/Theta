@@ -1,6 +1,6 @@
 # P0-C2 · Stories260K ile yerel metin üretimi
 
-Depo kökünde [C1 gereksinimleri](../c1/README.md) ile çalıştır. İlk komut sabit GGUF dosyasını indirir, llama.cpp referansını derler ve C1 ile C2 testlerini yürütür. Sonraki üretim çağrıları yerel modelle çevrimdışı çalışır.
+Depo kökünde [C1 gereksinimleri](../c1/README.md) ile çalıştır. İlk komut sabit GGUF dosyasını indirir, C1 ile C2 testlerini yürütür. Sonraki üretim çağrıları yerel modelle çevrimdışı çalışır.
 
 ```sh
 work=$(mktemp -d)
@@ -26,4 +26,4 @@ cargo run --release --locked -p infer-inference --example c2 -- "$work/model.ggu
 benchmarks/inference/c2/check.sh "$work" cuda vulkan:0 vulkan:1
 ```
 
-Model gerektiren test normal çalışma alanı testlerinden ayrı yürütülür. Boş metin, İngilizce, Türkçe ve emoji, tekrarlı boşluk ve özel token yazımı içeren beş girdide kodlama ve ilk 16 greedy token llama.cpp ile karşılaştırılır. Her adımda 512 logit, tam CPU hesabıyla C1 toleransında karşılaştırılır. Ayrıca sabit tohum, ilk çekilişte EOS, sıfır çıktı, bütçe yetersizliği, bağlam sınırı ve decode sırasında iptal sınanır. Fiziksel Android doğrulaması ertelendi.
+Model gerektiren test normal çalışma alanı testlerinden ayrı yürütülür. Boş metin, İngilizce, Türkçe ve emoji, tekrarlı boşluk ve özel token yazımı içeren beş girdide metin dönüşümü ve en fazla 16 greedy token tam CPU hesabıyla karşılaştırılır. İngilizce örneğin token kimlikleri ayrıca sabittir. Her adımda 512 logit, tam CPU hesabıyla C1 toleransında karşılaştırılır. Ayrıca sabit tohum, ilk çekilişte EOS, sıfır çıktı, bütçe yetersizliği, bağlam sınırı ve decode sırasında iptal sınanır. Fiziksel Android doğrulaması ertelendi.

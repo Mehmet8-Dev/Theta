@@ -1214,7 +1214,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "infer-backend",
- "infer-ggml",
  "infer-tensor",
 ]
 
@@ -1247,13 +1246,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "infer-ggml"
-version = "0.1.0"
-dependencies = [
- "infer-tensor",
-]
-
-[[package]]
 name = "infer-identity"
 version = "0.1.0"
 dependencies = [
@@ -1270,6 +1262,7 @@ name = "infer-inference"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "hex",
  "infer-backend",
  "infer-collectives",
  "infer-core",
@@ -1280,6 +1273,8 @@ dependencies = [
  "infer-tensor",
  "infer-transport",
  "prost",
+ "serde",
+ "serde_json",
  "sha2",
  "tokio",
 ]

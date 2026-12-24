@@ -7,6 +7,17 @@ import 'package:mobile_scanner/mobile_scanner.dart';
 const ink = Color(0xff151515);
 const sun = Color(0xffefda88);
 
+String pairingMessage(String digest) {
+  if (!RegExp(r'^[0-9a-f]{64}$').hasMatch(digest)) return digest;
+  final lines = [
+    for (var start = 0; start < 64; start += 16)
+      [
+        for (var i = start; i < start + 16; i += 4) digest.substring(i, i + 4),
+      ].join(' '),
+  ];
+  return "PC’de aynıysa onayla\n${lines.join('\n')}";
+}
+
 // Fixed hit area. Only the button face and its label move.
 ButtonStyle actionStyle({bool secondary = false}) {
   const radius = BorderRadius.all(Radius.circular(16));
@@ -415,8 +426,7 @@ class _WorkerPageState extends State<WorkerPage> {
                               children: [...previous, ?current],
                             ),
                             child: SelectableText(
-                              labels[state] ??
-                                  'PC’de ilk 12 haneyi doğrula\n$state',
+                              labels[state] ?? pairingMessage(state),
                               key: ValueKey(state),
                               style: const TextStyle(
                                 color: Colors.white,
@@ -483,7 +493,7 @@ class _WorkerPageState extends State<WorkerPage> {
                               running && selected != null
                                   ? 'Hesaplama · ${selected!.startsWith("vulkan")
                                         ? "Vulkan GPU"
-                                        : selected == "cpu:ggml"
+                                        : selected == "cpu:theta"
                                         ? "CPU"
                                         : "Kullanılamıyor"}'
                                   : 'Hesaplama',

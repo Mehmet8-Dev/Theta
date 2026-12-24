@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Theta Linux kit and source-tree launcher. Uses the existing C2 enrollment protocol."""
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import http.client
 import ipaddress
 import json
@@ -143,8 +143,11 @@ def local_worker():
 def up(args):
     ip = selected_ip(args.ip)
     check(not args.android or (args.model and not ip.startswith("127.")), "--android için --model ve LAN adresi gerekli.")
+    native=args.parallel!="tensor"
+    check(not native or args.model, "--parallel için --model gerekli.")
+    check(not args.apk or (args.android and native),"--apk için Android ve pipeline veya hybrid gerekli.")
     if args.model:
-        if args.android:
+        if args.android and not native:
             check(shutil.which("adb"), "ADB gerekli.")
             check((BIN / "android/c5" if KIT else BIN.parent / "aarch64-linux-android/release/examples/c5").is_file(),
                   "Android ARM64 c5 eksik. GPU paketini veya ARM64 derlemesini kullanın.")
@@ -154,7 +157,7 @@ def up(args):
     if not KIT:
         sp.run(["cargo", "build", "--locked", "-p", "c2-server", "-p", "infer-cli",
                 "-p", "worker-daemon"], cwd=ROOT, check=True)
-        if args.model:
+        if args.model and not native:
             sp.run(["cargo", "build", "--locked", "-p", "infer-model-manager", "--example", "c3",
                     "-p", "infer-inference", "--example", "c5"], cwd=ROOT, check=True)
         if not (ROOT / "apps/dashboard/dist/index.html").is_file():
@@ -170,7 +173,7 @@ def up(args):
     env.update(C2_WEB_TOKEN=secret("operator", True), C2_GRPC_ADDR=ip + ":18444",
                C2_DASHBOARD=str(ROOT / "apps/dashboard/dist"))
     command = [C2]
-    if args.model:
+    if args.model and not native:
         env["C2_API_TOKEN"] = secret("api-token", True)
         choices = [backend] + [args.android_backend] * len(args.android)
         command = [sys.executable, "-B", ROOT / "benchmarks/inference/c6/launch.py",
@@ -180,13 +183,24 @@ def up(args):
             for serial in args.android:
                 command.extend(["--android", serial])
 
-    with child(command, env=env, cwd=ROOT, shutdown_timeout=20 if args.android else 4) as server:
+    with ExitStack() as resources:
+        server=resources.enter_context(child(command, env=env, cwd=ROOT, shutdown_timeout=20 if args.android else 4))
+        if native:
+            choices=[backend]+[args.android_backend]*len(args.android)
+            cmd=[ROOT/"theta","model","serve",args.model.resolve(),"--hub",ip,
+                "--backends",",".join(choices),"--port",env.get("C2_API_PORT","18082")]
+            if args.parallel=="hybrid":cmd.append("--hybrid")
+            if args.apk:cmd.append("--apk")
+            for serial in args.android:cmd.extend(["--android",serial])
+            runner=resources.enter_context(child(cmd,env={**public_env(),"C2_DATA_DIR":str(DATA)},shutdown_timeout=20))
+        else:
+            runner=server
         if args.model:
             port = int(env.get("C2_API_PORT", 18082))
             deadline = time.monotonic() + (240 if args.android else 45)
             # The control socket can be ready before rank initialization finishes.
             while time.monotonic() < deadline:
-                check(server.poll() is None, "Model veya backend başlatılamadı.")
+                check(server.poll() is None and runner.poll() is None, "Model veya backend başlatılamadı.")
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
                 try:
                     conn.request("GET", "/v1/models")
@@ -216,7 +230,7 @@ def up(args):
                    env={**public_env(), "THETA_BACKEND": backend, "WORKER_QUIC_ADDR": ip + ":19444"}) as worker:
             print(f"Theta {ip} · Panel http://127.0.0.1:{env.get('C2_WEB_PORT', '18081')} · Anahtar {DATA/'operator'}",
                   flush=True)
-            while server.poll() is None and worker.poll() is None:
+            while server.poll() is None and runner.poll() is None and worker.poll() is None:
                 time.sleep(.5)
             raise RuntimeError("C2 veya yerel worker durdu.")
 
@@ -280,11 +294,12 @@ def usb_invite(ip, adb):
             print("Telefonda Katıl'a dokunun. Mevcut worker çalışıyorsa önce durdurun.", flush=True)
             proof = line(issuer.stdout, deadline)
             check(re.fullmatch("CSR SHA256 [a-f0-9]{64}", proof), "CSR alınamadı.")
-            print(proof, flush=True)
-            print("Telefondaki değerle karşılaştırın ve eşleşiyorsa ilk 12 haneyi girin:", flush=True)
+            digest = proof.split()[-1]
+            print(" ".join(re.findall("....", digest)), flush=True)
+            print("Telefondaki parmak izi aynı mı? [e/H]", flush=True)
             answer = line(sys.stdin.buffer, deadline)
-            check(answer == proof.split()[-1][:12], "Eşleştirme reddedildi.")
-            issuer.stdin.write((answer + "\n").encode())
+            check(answer.strip().lower() == "e", "Eşleştirme reddedildi.")
+            issuer.stdin.write((digest[:12] + "\n").encode())
             check(issuer.wait(timeout=10) == 0, "Sertifika verilemedi.")
             print("Sertifika gönderildi. Telefonda Başlat'a dokunun.")
         finally:
@@ -317,7 +332,7 @@ def android(args, ip):
         return
     if args.usb or args.update:
         return android_one(args, ip, ["adb", "-d"])
-    print("Telefonda QR ile eşleştir'i seçin. CSR değerlerini karşılaştırıp ilk 12 haneyi girin.", flush=True)
+    print("Telefonda QR ile eşleştir'i seçin. Parmak izleri aynıysa e ile onaylayın.", flush=True)
     os.execve(C2, [C2, "pair-qr", ip + ":18443"], server_env())
 
 
@@ -336,10 +351,14 @@ def main():
     parser = argparse.ArgumentParser(description="Theta · Yerel küme kurulumu ve katılım")
     commands = parser.add_subparsers(dest="command", required=True)
     ops.configure(commands)
+    import theta_model
+    theta_model.configure(commands)
     start = commands.add_parser("up", help="C2 ve yerel worker başlat")
     start.add_argument("ip", nargs="?")
     ops.backend_option(start)
-    start.add_argument("--model", type=Path, help="Stories260K GGUF ile yerel API aç")
+    start.add_argument("--model", type=Path, help="GGUF ile yerel API aç")
+    start.add_argument("--parallel", choices=["tensor","pipeline","hybrid"], default="tensor")
+    start.add_argument("--apk", action="store_true", help="Android modelini WorkerService içinde çalıştır")
     start.add_argument("--android", action="append", default=[], metavar="SERI", help="ADB ile geçici model katılımcısı")
     start.add_argument("--android-backend", choices=["vulkan", "auto", "cpu"], default="auto")
     add = commands.add_parser("add", help="Cihaz ekle").add_subparsers(dest="kind", required=True)
@@ -360,6 +379,8 @@ def main():
     commands.add_parser("nodes", help="Worker listesini göster")
     commands.add_parser("deps-stop", help="Yerel Docker servislerini verileri silmeden durdur")
     args = parser.parse_args()
+    if args.command == "model":
+        return theta_model.main(args,ROOT,DATA,KIT)
     if args.command in ("doctor", "install", "update", "backup", "restore", "service"):
         return ops.dispatch(sys.modules[__name__], args)
     if args.command == "up":
@@ -382,5 +403,5 @@ if __name__ == "__main__":
         main()
     except KeyboardInterrupt:
         sys.exit(130)
-    except (OSError, ValueError, RuntimeError, sp.SubprocessError, tarfile.TarError) as exc:
+    except (OSError, ValueError, RuntimeError, KeyError, sp.SubprocessError, tarfile.TarError) as exc:
         sys.exit(f"Theta: {exc}")

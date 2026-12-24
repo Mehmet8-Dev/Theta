@@ -136,6 +136,54 @@ impl MatrixLink {
         }
     }
 
+    /// Authenticated control messages use their own frame type. Request
+    /// boundaries advance only after all ranks have sealed the prior pass.
+    pub fn advance(&mut self, epoch: u64) -> Result<()> {
+        let p = &mut self.channel.plan;
+        ensure!(
+            p.epoch.get().checked_add(1) == Some(epoch),
+            "stale or skipped stage epoch"
+        );
+        p.epoch = infer_core::Epoch::new(epoch)?;
+        Ok(())
+    }
+    fn control_header(&self, peer: usize, tag: u32, reply: bool) -> [u8; 68] {
+        let p = &self.channel.plan;
+        let mut h = frame::header(p, p.rank.max(peer as u32), u64::from(tag), reply);
+        h[6] = 4;
+        h
+    }
+    pub async fn send_control(&self, peer: usize, tag: u32, data: &[u8]) -> Result<()> {
+        ensure!(data.len() <= 131072, "oversize control");
+        let mut stream = self
+            .peers
+            .get(&peer)
+            .context("unknown peer")?
+            .open_uni()
+            .await?;
+        stream
+            .write_all(&self.control_header(peer, tag, self.channel.plan.rank != 0))
+            .await?;
+        stream.write_all(data).await?;
+        stream.finish()?;
+        Ok(())
+    }
+    pub async fn control(&self, peer: usize, tag: u32) -> Result<Vec<u8>> {
+        let mut stream = self
+            .peers
+            .get(&peer)
+            .context("unknown peer")?
+            .accept_uni()
+            .await?;
+        let mut header = [0; 68];
+        stream.read_exact(&mut header).await?;
+        ensure!(
+            header == self.control_header(peer, tag, peer != 0),
+            "unexpected stage control"
+        );
+        Ok(stream.read_to_end(131072).await?)
+    }
+
     pub fn transfer_plan(&self) -> &infer_core::TransferPlan {
         &self.channel.plan
     }
@@ -151,27 +199,52 @@ impl MatrixLink {
     }
 
     pub async fn send(&self, step: u32, shape: [usize; 2], values: &[f32]) -> Result<()> {
+        self.send_subset(None, step, shape, values).await
+    }
+    /// A pipeline sends one activation to exactly one stage.
+    pub async fn send_to(
+        &self,
+        peer: usize,
+        step: u32,
+        shape: [usize; 2],
+        values: &[f32],
+    ) -> Result<()> {
+        ensure!(self.peers.contains_key(&peer), "unknown stage");
+        self.send_subset(Some(peer), step, shape, values).await
+    }
+    async fn send_subset(
+        &self,
+        target: Option<usize>,
+        step: u32,
+        shape: [usize; 2],
+        values: &[f32],
+    ) -> Result<()> {
         let p = &self.channel.plan;
         ensure!(
             elements(p, step, shape)? == values.len(),
             "wrong matrix length"
         );
         ensure!(values.iter().all(|v| v.is_finite()), "invalid matrix value");
-        try_join_all(self.peers.iter().map(|(&peer, conn)| async move {
-            let mut stream = conn.open_uni().await?;
-            let mut buf = Vec::with_capacity(CHUNK.min(values.len()) * 4);
-            for (index, part) in values.chunks(CHUNK).enumerate() {
-                let h = header(p, peer, step, p.rank != 0, shape, index, part.len());
-                buf.clear();
-                for v in part {
-                    buf.extend_from_slice(&v.to_le_bytes());
-                }
-                stream.write_all(&h).await?;
-                stream.write_all(&buf).await?;
-            }
-            stream.finish()?;
-            Ok::<_, anyhow::Error>(())
-        }))
+        try_join_all(
+            self.peers
+                .iter()
+                .filter(|(id, _)| target.is_none_or(|t| t == **id))
+                .map(|(&peer, conn)| async move {
+                    let mut stream = conn.open_uni().await?;
+                    let mut buf = Vec::with_capacity(CHUNK.min(values.len()) * 4);
+                    for (index, part) in values.chunks(CHUNK).enumerate() {
+                        let h = header(p, peer, step, p.rank != 0, shape, index, part.len());
+                        buf.clear();
+                        for v in part {
+                            buf.extend_from_slice(&v.to_le_bytes());
+                        }
+                        stream.write_all(&h).await?;
+                        stream.write_all(&buf).await?;
+                    }
+                    stream.finish()?;
+                    Ok::<_, anyhow::Error>(())
+                }),
+        )
         .await?;
         Ok(())
     }
@@ -250,6 +323,25 @@ impl MatrixLink {
 mod tests {
     use super::*;
     use crate::tests::cluster;
+
+    #[tokio::test]
+    async fn stage_control_rejects_replay_and_cross_rank_traffic() {
+        let (mut channels, _) = cluster(2, 256, 1);
+        let (mut hub, mut leaf) = tokio::try_join!(
+            channels.remove(0).matrix_link(),
+            channels.remove(0).matrix_link()
+        )
+        .unwrap();
+        let epoch = hub.transfer_plan().epoch.get();
+        assert!(hub.advance(epoch).is_err());
+        assert!(hub.advance(epoch + 2).is_err());
+        assert!(hub.send_to(0, 1, [1, 1], &[0.]).await.is_err());
+        hub.send_control(1, 11, b"first").await.unwrap();
+        assert_eq!(leaf.control(0, 11).await.unwrap(), b"first");
+        hub.send_control(1, 11, b"stale").await.unwrap();
+        leaf.advance(epoch + 1).unwrap();
+        assert!(leaf.control(0, 11).await.is_err());
+    }
 
     #[tokio::test]
     async fn chunks_bind_identity_shape_length_and_sequence() {

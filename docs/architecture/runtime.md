@@ -1,25 +1,33 @@
-# GGML üzerinde özel inference runtime'ı
+# Theta ile GGUF çıkarımı
 
-**Kapsam** • Yalnızca AI inference. P0 altyapısında çalışan ilk yük deterministik byte dizisidir. Aşağıdaki R1–R4 işleri sonraki hesaplama ve model aşamalarını tarif eder. Sayısal doğruluk testi geçmeden performans sonucu kabul edilmez.
+## Theta model motoru
 
-## Sahiplik
+```sh
+./theta model inspect model.gguf
+./theta model quantize model.gguf compact.gguf Q4_K_M
+./theta model run compact.gguf --ranks 3 --repeat 2 --tokens 24
+./theta model run compact.gguf --ranks 3 --hybrid --backends cuda:0,vulkan:0,cpu
+./theta up --model compact.gguf --parallel pipeline
+```
 
-| Bileşen | Sorumluluk |
-|---|---|
-| Rust model-manager | GGUF metadata ve desteklenen mimari kontrolü, dosya ve shard hash'leri, yerleşim manifesti |
-| Rust inference | model grafiği, prefill, decode, KV cache bütçesi, örnekleme ve iptal |
-| Rust scheduler ve collectives | rank ataması, bölüm sınırları, işlem sırası, bekleme süresi ve grup iptali |
-| backends/ggml | [GGML](https://github.com/ggml-org/ggml) C API bağları, sahiplik ve grafik yürütme |
-| backends/cpu, cuda, vulkan | [C1 projeksiyonları](../../benchmarks/inference/c1/backends.md) için GGML CPU, CUDA PTX ve Vulkan WGSL yürütme |
-| [llama.cpp](https://github.com/ggml-org/llama.cpp) | mimari ve tokenizer davranışı için kaynak okuma, bağımsız referans çıktısı |
+`--ranks 3` aynı bilgisayarda üç süreç açar. Android için debug APK’da worker’ı başlat. İlk dağıtımda yetkili USB üzerinden `./theta model run compact.gguf --hub PC_IP --android SERI --apk --backends cpu,vulkan --repeat 2` kullan. Her ek Android için bir `--android` ve bir backend ekle. Cihaz eşleştirmek tek başına model aktarmıyor. Android’de servis durunca model kapanır.
 
-llama.cpp sunucusu veya RPC katmanı ürünün zorunlu bağımlılığı olmayacak. İlk entegrasyonda GGML commit'i, derleyici seçenekleri, desteklenen backend'ler ve llama.cpp referans commit'i kayda alınır. Kaynak taşınırsa lisans, telif bildirimi ve dosya kökeni incelenip korunur. GGML, kendi [MIT lisansını](https://github.com/ggml-org/ggml/blob/1b7fc2e968acd728a254926a97e673ce375e0942/LICENSE) koruyan bir Git alt modülüdür. [C1 referansında](../../benchmarks/inference/c1/README.md) llama.cpp b6000 ve Stories260K F32 sabitlendi.
+`model serve` ve `up --parallel pipeline` yerel API’yi 127.0.0.1 üzerinde açar. Anahtar veri dizinindeki `api-token` dosyasındadır. Model adı dosyanın uzantısız adıdır. Bu mod düz metin ve greedy üretim içindir. Streaming, araç çağrıları ve modele özel sohbet şablonları henüz desteklenmez. Varsayılan `up --model` yolu eski Stories260K tensor akışıdır.
+
+### Destek ve maliyet
+
+- `theta_model` küçük uçlu GGUF v3 dizinini, tensor sınırlarını ve dense Llama şekillerini doğrular. Standart RoPE, tam dikkat, GQA, SentencePiece BPE ve sınırlı GPT-2 BPE desteklenir. MoE, kayan pencere ve diğer mimariler kapsam dışıdır.
+- Rust CPU motoru paketli blokları doğrudan okur. Q8_0 ve Q4_K_M yazıcı F32, F16 veya BF16 kaynak alır. Theta Q4_K_M politikası 256’ya bölünebilen satırlarda Q4_K ve seçili Q6_K, diğerlerinde mümkünse Q8_0 kullanır. Vektörler korunur. Tip dağılımını komut çıktısından kontrol et.
+- CUDA ve Vulkan projeksiyonları ağırlıkları F32 olarak cihazda tutar. Embedding, paylaşılan çıktı tablosu, dikkat ve KV CPU’dadır. `--memory` her süreç için MiB cinsinden ağırlık ve KV bütçesidir. Sürücü ve geçici tamponlar ayrıca yer kaplar.
+- Başlangıç ölçümü ve dinamik programlama 1–4 ardışık katman grubu seçer. `--profile` JSON dizisinde süreç başına `ns` (katman), `network_ns` (aktarım, varsayılan sıfır), `budget` (bayt) verilebilir. Çalışırken katman taşıma yoktur.
+- Pipeline prefill sırasında iki tokenı örtüştürebilir. `--window 1` bunu kapatır. Hibrit yol ilk katmanın FFN matrislerini blok hizalı böler, kısmi sonuçları merkezde toplar ve diğer katmanlarda pipeline kullanır. Decode her token için mutabakat bekler. Bu iki plan All-Reduce çağırmaz.
+- `forward_ns` içindeki `gpu_dispatch_ns` kopyalar dahil ana işlemcinin beklediği süredir. `transfer_wait_ns` uzak hesaplamayı da içerebilir. `token_sync_ns` mutabakatı ölçer. Sayaçlar toplanarak saf ağ gecikmesi bulunamaz. Aynı süreç ve bağlantılar istekler arasında korunur, KV sıfırlanır. Hata alan grup yeniden başlatılmalıdır.
 
 ## R1 · Yerel doğruluk referansı
 
 - Bir küçük dense decoder ve tek GGUF varyantı seç. İlk seçim için tokenizer, RoPE, GQA head sayıları ve quantization bloklarını incele. Desteklenmeyen model sessiz dönüştürülmez.
 - CPU'da küçük sabit matris → tek katman → tek token → kısa deterministik decode sırasını izle. Ardından CUDA ve Android CPU/Vulkan uyumluluğunu ölç.
-- Sabit token ID girdisiyle llama.cpp referansının logits ve top-k değerlerini karşılaştır. Tokenizer ve özel token davranışını ayrıca sına. Dtype başına mutlak ve göreli toleransı referans koşularından belirleyip testten önce sabitle. NaN/Inf ve boyut farkı koşulsuz hata.
+- Sabit token ID girdisiyle sabit C1 referansının logits ve top-k değerlerini karşılaştır. Tokenizer ve özel token davranışını ayrıca sına. Dtype başına mutlak ve göreli toleransı referans koşularından belirleyip testten önce sabitle. NaN/Inf ve boyut farkı koşulsuz hata.
 - FFI'da pointer'lar yerel adaptörde kalır. Graph, backend ve buffer ömürleri sahiplik tipleriyle bağlanır. GPU işi bitmeden tamponu havuza iade etme. Async ağ görevinde uzun GPU/CPU çağrısı çalıştırma.
 
 ## R2 · Gerçek tensor paralelliği
@@ -45,24 +53,23 @@ PC CPU+GPU referansını aynı GGUF, context, prompt ve üretim uzunluğu ile k�
 
 ## B1 · Yerel F32 çarpımı
 
-[GGML v1.3.0](https://github.com/ggml-org/ggml/tree/1b7fc2e968acd728a254926a97e673ce375e0942) alt modül olarak sabitlendi. [CMake ayarları](../../backends/ggml/CMakeLists.txt) statik CPU kütüphaneleri üretir. Yerel işlemciye özel derleme, OpenMP ve harici BLAS kapalıdır. Bu yol tek iş parçacıklı doğruluk referansıdır.
+Theta CPU backend’i F32 çarpımını Rust ile hesaplar.
 
 - [Tensor](../../crates/tensor/src/lib.rs) 1–4 eksenli, sıfır boyut içermeyen, satır öncelikli F32 veriyi sahiplenir. Stride eleman sayısıyla ifade edilir. Çarpım yalnızca iki boyutlu tensör kabul eder.
-- [Havuz](../../crates/tensor/src/pool.rs) etkin ve önbellekteki tamponların toplamını sınırlar. Aynı boyutlu tamponlar yeniden tahsiste sıfırlanır. İptalde etkin kullanım başlangıç değerine döner. Boş tamponlar için `Pool::trim` kullanılabilir. Limit süreç RSS'ini, GGML'nin iç kontrol nesnelerini ve QUIC bütçesini kapsamaz.
-- [CPU adaptörü](../../backends/cpu/src/lib.rs) X[M,K] ve W[K,N] alır. W'yi [GGML çağrısı](../../backends/ggml/bridge.c) için [N,K] biçiminde hazırlar. Çıktı, dönüştürülmüş ağırlıklar, hizalı grafik alanı ve istenen geçici çalışma belleği havuzdan alınır. Yerel hesaplama grafiği tek matris çarpımına aittir. Dağıtık yürütme grafiği [B2–B3](matmul.md) kapsamında uygulanır.
+- [Havuz](../../crates/tensor/src/pool.rs) etkin ve önbellekteki tamponların toplamını sınırlar. Aynı boyutlu tamponlar yeniden tahsiste sıfırlanır. İptalde etkin kullanım başlangıç değerine döner. Boş tamponlar için `Pool::trim` kullanılabilir. Limit süreç RSS'ini, sürücü belleğini ve QUIC bütçesini kapsamaz.
+- [CPU adaptörü](../../backends/cpu/src/lib.rs) X[M,K] ve W[K,N] alır. Dağıtık matris çarpımı [B2–B3](matmul.md) bölümünde açıklanır.
 - `matmul_cancellable` hazırlıkta, en fazla 32 satırlık yerel çağrıların arasında ve dönüşte iptali kontrol eder. Devam eden bir C çağrısı bitmeden kaynakları bırakmaz. Worker bu senkron hesabı Tokio spawn_blocking ile ayrı bir iş parçacığında çalıştırır.
 
 ### Doğrulama
 
 ```sh
-git submodule update --init third_party/ggml
 cargo test --locked -p infer-tensor -p infer-cpu -- --nocapture
 cargo test --release --locked -p infer-tensor -p infer-cpu
 ```
 
 [CPU testleri](../../backends/cpu/tests/matmul.rs) sabit tohumlu F32 girdiler için bağımsız F64 skaler çarpımı kullanır. Linux'ta X[4,8] × W[8,7] örneğinde en büyük mutlak hata yaklaşık 7,21 × 10⁻⁸ çıktı. Her eleman için kabul koşulu `abs(y-ref) <= 1e-5 + 1e-5 * abs(ref)`. NaN ve sonsuz değerler reddedilir. İlk blok sonrası iptal, arena tahsisinde bütçe tükenmesi ve ardından tekrar kullanım da sınanır.
 
-Android ARM64 için Linux üzerinde NDK 27.3.13750724, API 24 ve Rust hedefi kurulu olmalı. Aşağıdaki komut yalnızca test programını derler. B3 ile GGML, Android worker derlemesine dahil edildi. Fiziksel cihaz ölçümü A11 kapsamında açık.
+Android ARM64 için Linux üzerinde NDK 27.3.13750724, API 24 ve Rust hedefi kurulu olmalı. Aşağıdaki komut yalnızca test programını derler. B3 ile CPU desteği, Android worker derlemesine dahil edildi. Fiziksel cihaz ölçümü A11 kapsamında açık.
 
 ```sh
 export NDK="$ANDROID_HOME/ndk/27.3.13750724"

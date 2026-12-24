@@ -1,0 +1,101 @@
+"""Theta model CLI."""
+
+import json
+import os
+import subprocess as sp
+from pathlib import Path
+
+from .gguf import Model, check, quantize
+from .runtime import Group
+
+
+def configure(commands):
+    sub = commands.add_parser("model", help="Theta GGUF motoru").add_subparsers(
+        dest="op", required=True
+    )
+    for op in ("inspect", "quantize", "run", "serve"):
+        p = sub.add_parser(op)
+        p.add_argument("path", type=Path)
+        p.add_argument("--context", type=int, default=512)
+        if op == "quantize":
+            p.add_argument("target", type=Path)
+            p.add_argument("scheme", choices=["Q4_K_M", "Q8_0"])
+        if op in ("run", "serve"):
+            p.add_argument("--ranks", type=int, default=1, help="same-host ranks")
+            p.add_argument("--android", action="append", default=[], metavar="SERIAL")
+            p.add_argument("--hub", default="127.0.0.1")
+            p.add_argument("--backends", default="cpu")
+            p.add_argument("--memory", default="2048", help="MiB per stage, comma-separated")
+            p.add_argument("--profile", type=Path)
+            p.add_argument("--apk", action="store_true", help="Use active Android WorkerService")
+            p.add_argument("--hybrid", action="store_true")
+            p.add_argument("--window", type=int, choices=(1, 2), default=2)
+            if op == "run":
+                p.add_argument("--prompt", default="Once upon a time")
+                p.add_argument("--tokens", type=int, default=24)
+                p.add_argument("--repeat", type=int, default=1)
+            else:
+                p.add_argument("--port", type=int, default=18082)
+
+
+def main(args, root, data, kit):
+    model = Model(args.path)
+    if args.op == "inspect":
+        print(
+            json.dumps(
+                dict(
+                    spec=model.spec(args.context),
+                    tensors=len(model.tensors),
+                    types=sorted({t for _, t, _ in model.tensors.values()}),
+                )
+            )
+        )
+        return
+    dist = (
+        root / "bin"
+        if kit
+        else Path(os.getenv("CARGO_TARGET_DIR", root / "target")).resolve() / "release"
+    )
+    binary = dist / "examples/stage"
+    arm = (
+        dist / "android/stage"
+        if kit
+        else dist.parent / "aarch64-linux-android/release/examples/stage"
+    )
+    if not kit:
+        sp.run(
+            [
+                "cargo",
+                "build",
+                "--locked",
+                "--release",
+                "--example",
+                "stage",
+                "-p",
+                "infer-inference",
+            ],
+            cwd=root,
+            check=True,
+        )
+    if args.op == "quantize":
+        print(json.dumps(quantize(model, args.target, args.scheme, binary)))
+        return
+    with Group(root, binary, arm, model, args) as g:
+        print(
+            json.dumps(
+                dict(
+                    stages=g.ready, layers=g.plan["cuts"], ffn=g.plan["split"], profiles=g.profiles
+                )
+            ),
+            flush=True,
+        )
+        if args.op == "serve":
+            from .server import serve
+
+            serve(g, data, args.port)
+        else:
+            check(1 <= args.repeat <= 1000, "Expected 1–1000 requests")
+            for _ in range(args.repeat):
+                print(
+                    json.dumps(g.generate(args.prompt, args.tokens), ensure_ascii=False), flush=True
+                )

@@ -32,7 +32,7 @@ pub fn matmul_cancellable(
         return Err(Error::Cancelled);
     }
     let mut y = Tensor::zeros(pool, output)?;
-    // ggml_mul_mat consumes the right matrix as rows of dot-product weights.
+    // Pack right-hand columns once for sequential loads.
     let mut wt = Tensor::zeros(pool, Layout::contiguous(&[n, k])?)?;
     for (row, values) in w.data().chunks_exact(n).enumerate() {
         if row % ROWS_PER_CALL == 0 && cancelled() {
@@ -57,7 +57,7 @@ pub fn matmul_cancellable(
         if input.iter().any(|v| !v.is_finite()) {
             return Err(Error::NonFinite);
         }
-        infer_ggml::multiply_rows(pool, input, &wt, out)?;
+        multiply_rows(input, wt.data(), k, out)?;
         if out.iter().any(|v| !v.is_finite()) {
             return Err(Error::NonFinite);
         }
@@ -68,7 +68,7 @@ pub fn matmul_cancellable(
     Ok(y)
 }
 
-/// One reusable GGML CPU workspace per inference session.
+/// The projection path borrows immutable row-major weights without repacking.
 pub struct Cpu(pub Pool);
 impl Default for Cpu {
     fn default() -> Self {
@@ -80,14 +80,52 @@ impl infer_backend::Backend for Cpu {
         self.0.usage().active_bytes
     }
     fn name(&self) -> &str {
-        "cpu:ggml"
+        "cpu:theta"
     }
     fn multiply(&mut self, p: infer_backend::Projection<'_>) -> anyhow::Result<Vec<f32>> {
         let (m, n, k) = p.shape();
         let (x, w) = p.inputs();
-        let wt = Tensor::from_slice(&self.0, Layout::contiguous(&[n, k])?, w)?;
+
         let mut y = vec![0.; m * n];
-        infer_ggml::multiply_rows(&self.0, x, &wt, &mut y)?;
+        multiply_rows(x, w, k, &mut y)?;
         Ok(y)
     }
 }
+
+/// Independent lanes expose vectorization without requiring a platform ABI.
+pub fn dot(x: &[f32], w: &[f32]) -> f32 {
+    assert_eq!(x.len(), w.len());
+    let mut sums = [0f32; 8];
+    let mut a = x.chunks_exact(8);
+    let mut b = w.chunks_exact(8);
+    for (l, r) in a.by_ref().zip(b.by_ref()) {
+        for j in 0..8 {
+            sums[j] += l[j] * r[j];
+        }
+    }
+    sums.iter().sum::<f32>()
+        + a.remainder()
+            .iter()
+            .zip(b.remainder())
+            .map(|(p, q)| p * q)
+            .sum::<f32>()
+}
+pub fn multiply_rows(x: &[f32], w: &[f32], k: usize, y: &mut [f32]) -> Result<(), Error> {
+    if k == 0 || x.is_empty() || w.is_empty() || x.len() % k != 0 || w.len() % k != 0 {
+        return Err(Error::Shape);
+    }
+    let n = w.len() / k;
+    if (x.len() / k).checked_mul(n) != Some(y.len()) {
+        return Err(Error::Length);
+    }
+    for (input, output) in x.chunks_exact(k).zip(y.chunks_exact_mut(n)) {
+        for (dst, weight) in output.iter_mut().zip(w.chunks_exact(k)) {
+            *dst = dot(input, weight);
+            if !dst.is_finite() {
+                return Err(Error::NonFinite);
+            }
+        }
+    }
+    Ok(())
+}
+pub mod packed;

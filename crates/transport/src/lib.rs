@@ -79,6 +79,7 @@ fn limits() -> Arc<TransportConfig> {
         .send_window(2 << 20)
         .receive_window((2u32 << 20).into())
         .stream_receive_window((2u32 << 20).into())
+        .keep_alive_interval(Some(Duration::from_secs(5)))
         .max_idle_timeout(Some(Duration::from_secs(15).try_into().unwrap()));
     Arc::new(config)
 }

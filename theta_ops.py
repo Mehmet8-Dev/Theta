@@ -90,9 +90,8 @@ def doctor(t, args):
         for binary in [t.CLI, t.C2, t.WORKER]:
             report(binary.name + " çalıştırılabilir", os.access(binary, os.X_OK))
     else:
-        for name in ("cargo", "cmake", "npm", "node", "git", "cc", "c++", "pkg-config", "strip"):
+        for name in ("cargo", "npm", "node", "git", "cc", "pkg-config", "strip"):
             report(name, shutil.which(name))
-        report("GGML", (t.ROOT / "third_party/ggml/CMakeLists.txt").is_file())
     if t.WORKER.is_file():
         choice = args.backend or os.getenv("THETA_BACKEND", "auto")
         try:
@@ -238,7 +237,7 @@ def deploy(t, args):
         with tempfile.TemporaryDirectory(dir=BASE) as tmp:
             stage = Path(tmp)
             if first and t.KIT:
-                for name in (*REQUIRED[:3], "bin", "benchmarks", "apps/dashboard/dist", "infrastructure/docker",
+                for name in (*REQUIRED[:3], "theta_model", "bin", "benchmarks", "apps/dashboard/dist", "infrastructure/docker",
                              "Theta.apk", "README.md", "LICENSE"):
                     src, dst = t.ROOT / name, stage / "theta" / name
                     dst.parent.mkdir(exist_ok=True, parents=True)
@@ -255,7 +254,7 @@ def deploy(t, args):
                 source = t.ROOT
                 if not first:
                     source = stage / "src"
-                    run("git", "clone", "--depth=1", "--recurse-submodules", "--shallow-submodules",
+                    run("git", "clone", "--depth=1",
                         "https://github.com/Mehmet8-Dev/Theta.git", source)
                 run("npm", "--prefix", "apps/dashboard", "ci", cwd=source)
                 archive = stage / "kit.tar.gz"

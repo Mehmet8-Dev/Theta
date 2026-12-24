@@ -118,7 +118,7 @@ impl Device {
         self.name().split_whitespace().next().unwrap_or("unknown")
     }
     pub fn is_cpu(&self) -> bool {
-        self.name() == "cpu:ggml"
+        self.name() == "cpu:theta"
     }
     pub fn logged(name: &str) -> Result<Self> {
         let this = Self::new(name)?;

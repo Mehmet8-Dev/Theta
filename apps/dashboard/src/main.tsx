@@ -259,20 +259,10 @@ function App() {
               )}
             </>
           ) : q?.fingerprint ? (
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                send("approve", {
-                  code: new FormData(e.currentTarget).get("code"),
-                });
-              }}
-            >
-              <code>{q.fingerprint}</code>
-              <label>
-                Cihazdaki ilk 12 hane
-                <input name="code" pattern="[a-f0-9]{12}" required />
-              </label>
-              <button disabled={locked}>Onayla</button>
+            <div>
+              <p>Yalnızca cihazdaki parmak izi aynıysa onaylayın.</p>
+              <code>{q.fingerprint.match(/.{4}/g)?.join(" ")}</code>
+              <button disabled={locked} onClick={() => send("approve", { code: q.fingerprint?.slice(0, 12) })}>Onayla</button>
               <button
                 type="button"
                 className="light"
@@ -280,7 +270,7 @@ function App() {
               >
                 Reddet
               </button>
-            </form>
+            </div>
           ) : (
             <>
               <p>

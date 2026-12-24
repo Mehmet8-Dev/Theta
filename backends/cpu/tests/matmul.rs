@@ -17,7 +17,7 @@ fn asymmetric_product_has_row_major_orientation() {
 }
 
 #[test]
-fn ggml_matches_independent_scalar_reference() {
+fn theta_matches_independent_scalar_reference() {
     let mut seed = 42_u32;
     let mut random = |len: usize| {
         (0..len)
@@ -60,23 +60,24 @@ fn cancelled_after_first_native_block_releases_every_temporary() {
         checks == 4 // entry, pack, first block, second block
     });
     assert!(matches!(result, Err(Error::Cancelled)));
-    assert!(pool.usage().peak_active_bytes > baseline + 65 * 4 + 2 * 4);
+    assert_eq!(pool.usage().peak_active_bytes, baseline + 65 * 4 + 2 * 4);
     assert_eq!(pool.usage().active_bytes, baseline);
     assert_eq!(matmul(&pool, &x, &w).unwrap().data(), &[7.; 65]);
     assert_eq!(pool.usage().active_bytes, baseline);
 }
 
 #[test]
-fn insufficient_arena_budget_rolls_back_packed_weights_and_output() {
-    // Inputs, output and transposed weights fit exactly. The native graph cannot.
-    let pool = Pool::new(16);
+fn packed_weights_have_an_exact_budget_and_rollback() {
+    let pool = Pool::new(15);
     let x = matrix(&pool, [1, 1], &[2.]);
     let w = matrix(&pool, [1, 1], &[3.]);
     assert!(matches!(matmul(&pool, &x, &w), Err(Error::Budget)));
     let usage = pool.usage();
     assert_eq!(usage.active_bytes, 8);
-    assert_eq!(usage.peak_active_bytes, 16);
-    assert_eq!(usage.active_bytes + usage.cached_bytes, 16);
+    assert_eq!(usage.peak_active_bytes, 12);
+    assert!(usage.active_bytes + usage.cached_bytes <= 15);
+    let exact = Pool::new(8);
+    assert_eq!(matmul(&exact, &x, &w).unwrap().data(), &[6.]);
 }
 
 #[test]
@@ -85,11 +86,11 @@ fn rejects_invalid_shapes_lengths_and_nonfinite_values() {
     let x = matrix(&pool, [1, 2], &[1., 2.]);
     assert!(matches!(matmul(&pool, &x, &x), Err(Error::Shape)));
     assert_eq!(
-        infer_ggml::multiply_rows(&pool, &[1.], &x, &mut [0.]),
+        infer_cpu::multiply_rows(&[1.], x.data(), 2, &mut [0.]),
         Err(Error::Shape)
     );
     assert_eq!(
-        infer_ggml::multiply_rows(&pool, x.data(), &x, &mut []),
+        infer_cpu::multiply_rows(x.data(), x.data(), 2, &mut []),
         Err(Error::Length)
     );
     let w = matrix(&pool, [2, 1], &[0., f32::NAN]);

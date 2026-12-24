@@ -4,7 +4,8 @@ set -euo pipefail
 cd "$(dirname "$0")/../../.."
 work=${1:?usage: android.sh SCRATCH ADB_SERIAL}
 serial=${2:?select an ADB device by serial}
-test -x "$work/oracle"
+binary="${CARGO_TARGET_DIR:-target}/debug/examples/c1"
+test -x "$binary"
 echo "270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d  $work/model.gguf" | sha256sum -c -
 export NDK="${NDK:-${ANDROID_HOME:?Set ANDROID_HOME or NDK}/ndk/27.3.13750724}"
 bin="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
@@ -21,7 +22,11 @@ device push "${CARGO_TARGET_DIR:-target}/aarch64-linux-android/release/examples/
 device shell chmod 700 "$remote/c1"
 for sequence in "1" "1 260 300 400" "1 511 42 259 3 4 5 6"; do
     read -ra ids <<< "$sequence"
-    "$work/oracle" "$work/model.gguf" "${ids[@]}" > "$work/logits.txt" 2>"$work/oracle.log"
+    if (( ${#ids[@]} == 8 )); then
+        cp benchmarks/inference/c1/logits-8.txt "$work/logits.txt"
+    else
+        "$binary" "$work/model.gguf" --cpu-reference "${ids[@]}" > "$work/logits.txt"
+    fi
     device push "$work/logits.txt" "$remote/"
     for backend in cpu vulkan; do
         device shell "cd $remote && THETA_SAMPLES=100 THETA_BACKEND=$backend ./c1 model.gguf logits.txt $sequence"

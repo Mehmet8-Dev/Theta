@@ -25,3 +25,6 @@ prost.workspace = true
 infer-core.workspace = true
 sha2 = "0.10"
 tokio.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+hex = "0.4"

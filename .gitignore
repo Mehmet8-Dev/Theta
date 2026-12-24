@@ -31,3 +31,6 @@ control.sock
 
 # Local Graphify index and runtime files
 /graphify-out/
+/third_party/ggml/
+
+__pycache__/

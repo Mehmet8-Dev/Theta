@@ -32,4 +32,4 @@ Hedef, Yerel CLI aracından gelen bir metin isteğini PC ve en az bir Android wo
 
 ## Teknik belgeler
 
-[Altyapı iş listesi](P0.md) · [Kabul ve arıza testleri](acceptance.md) · [GGML ve model tasarımı](architecture/runtime.md) · [Protokol](protocol/v1.md) · [Wi-Fi deneyleri](research/wifi6.md) · [Mimari kararlar](adr/README.md)
+[Altyapı iş listesi](P0.md) · [Kabul ve arıza testleri](acceptance.md) · [Theta model motoru](architecture/runtime.md) · [Protokol](protocol/v1.md) · [Wi-Fi deneyleri](research/wifi6.md) · [Mimari kararlar](adr/README.md)

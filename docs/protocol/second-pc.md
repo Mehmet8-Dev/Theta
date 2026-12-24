@@ -24,7 +24,7 @@ mkdir -p "$HOME/.local/share/theta"
 ./infer-cli pair theta.invite.json "$HOME/.local/share/theta/worker.pem"
 ```
 
-5. Terminal ve paneldeki CSR SHA256 değerlerinin tamamını karşılaştır. Eşleşiyorsa ilk 12 haneyi panelde onayla. Eşleştirmeden sonra davet dosyasının iki kopyasını da sil.
+5. Terminal ve paneldeki CSR SHA256 değerlerinin tamamını karşılaştır. Eşleşiyorsa panelde **Onayla** düğmesine bas. Eşleştirmeden sonra davet dosyasının iki kopyasını da sil.
 
 ## Worker başlatma
 

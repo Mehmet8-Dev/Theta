@@ -14,6 +14,12 @@ fn main() -> Result<()> {
         .iter()
         .map(|s| s.parse())
         .collect::<Result<_, _>>()?;
+    if args[2] == "--cpu-reference" {
+        for value in infer_inference::logits(&model, &ids)? {
+            println!("{value}");
+        }
+        return Ok(());
+    }
     let mut session = infer_inference::Session::new(
         &std::env::var("THETA_BACKEND").unwrap_or_else(|_| "cpu".into()),
     )?;

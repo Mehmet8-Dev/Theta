@@ -9,6 +9,9 @@ export AR_aarch64_linux_android="$bin/llvm-ar"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
 cargo build --locked --target aarch64-linux-android --release -p infer-mobile-ffi
 cargo build --locked --target aarch64-linux-android --release -p infer-inference --example c5
+cargo build --locked --target aarch64-linux-android --release -p infer-inference --example stage
+install -Dm755 "${CARGO_TARGET_DIR:-target}/aarch64-linux-android/release/examples/stage" \
+    apps/mobile/android/app/src/main/jniLibs/arm64-v8a/libtheta_stage.so
 install -Dm755 "${CARGO_TARGET_DIR:-target}/aarch64-linux-android/release/libinfer_mobile_ffi.so" \
     apps/mobile/android/app/src/main/jniLibs/arm64-v8a/libinfer_mobile_ffi.so
 cd apps/mobile
