@@ -28,7 +28,7 @@ with tempfile.TemporaryDirectory(prefix="theta kit ") as tmp:
 
     def cli(*args, ok=True):
         result = sp.run([entry, *args], env=env, capture_output=True, timeout=60)
-        assert (result.returncode == 0) == ok, (args, result.stderr[-500:])
+        assert (result.returncode == 0) == ok, (args, result.stdout[-800:], result.stderr[-500:])
         return result.stdout
 
     def sql(query):
@@ -38,6 +38,11 @@ with tempfile.TemporaryDirectory(prefix="theta kit ") as tmp:
 
     sp.run(["./theta", "install", "--ip", "127.0.0.1"], check=True, env=env)
     cli("doctor")
+    with socket.socket() as busy:
+        busy.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        busy.bind(("127.0.0.1", int(env["C2_PORT"])))
+        busy.listen()
+        assert b"ERR 127.0.0.1:" in cli("doctor", ok=False)
     before = entry.resolve()
     cli("update", archive, "--sha256", "0"*64, ok=False)
     assert entry.resolve() == before

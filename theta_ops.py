@@ -113,6 +113,9 @@ def doctor(t, args):
         for host, port, kind in ports:
             try:
                 with socket.socket(type=kind) as sock:
+                    # Match Rust TCP listeners after a recent close (TIME_WAIT).
+                    if kind == socket.SOCK_STREAM:
+                        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                     sock.bind((host, port))
                 free = True
             except OSError:
