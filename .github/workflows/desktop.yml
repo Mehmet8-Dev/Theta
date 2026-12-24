@@ -20,7 +20,7 @@ jobs:
         include:
           - os: windows-2022
             name: Theta-Windows-x64
-          - os: macos-15
+          - os: macos-latest
             name: Theta-macOS-arm64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40

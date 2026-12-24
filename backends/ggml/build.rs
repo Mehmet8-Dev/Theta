@@ -62,7 +62,9 @@ fn main() {
         println!("cargo:rustc-link-lib=log");
     } else if os == "macos" {
         println!("cargo:rustc-link-lib=c++");
-    } else if os != "windows" {
+    } else if os == "windows" {
+        println!("cargo:rustc-link-lib=advapi32");
+    } else {
         println!("cargo:rustc-link-lib=stdc++");
     }
 }
