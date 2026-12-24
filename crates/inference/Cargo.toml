@@ -17,3 +17,10 @@ infer-cuda = { path = "../../backends/cuda" }
 infer-vulkan = { path = "../../backends/vulkan" }
 infer-cpu = { path = "../../backends/cpu" }
 infer-tensor = { path = "../tensor" }
+infer-collectives = { path = "../collectives" }
+infer-transport = { path = "../transport" }
+
+[dev-dependencies]
+infer-core.workspace = true
+sha2 = "0.10"
+tokio.workspace = true

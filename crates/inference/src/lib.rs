@@ -1,5 +1,6 @@
 //! Stories260K full-prefix reference and request-local cached generation.
 mod generation;
+pub mod parallel;
 use anyhow::{Result, ensure};
 use generation::Cache;
 pub use generation::{Generation, KV_BYTES_PER_TOKEN, Sampling, Stop};
@@ -45,13 +46,18 @@ fn rope(x: &mut [f32], width: usize, offset: usize) {
 }
 
 fn attention(q: &[f32], k: &[f32], v: &[f32], offset: usize) -> Vec<f32> {
+    grouped_attention(q, k, v, offset, 8)
+}
+
+fn grouped_attention(q: &[f32], k: &[f32], v: &[f32], offset: usize, heads: usize) -> Vec<f32> {
+    let stride = heads / 2 * 8;
     let mut y = vec![0.; q.len()];
     for (h, query) in q.chunks_exact(8).enumerate() {
-        let pos = offset + h / 8;
-        let kv = (h % 8) / 2 * 8;
+        let pos = offset + h / heads;
+        let kv = (h % heads) / 2 * 8;
         let mut scores: Vec<_> = (0..=pos)
             .map(|t| {
-                let key = &k[t * 32 + kv..][..8];
+                let key = &k[t * stride + kv..][..8];
                 query.iter().zip(key).map(|(a, b)| a * b).sum::<f32>() / 8f32.sqrt()
             })
             .collect();
@@ -62,7 +68,7 @@ fn attention(q: &[f32], k: &[f32], v: &[f32], offset: usize) -> Vec<f32> {
         let sum = scores.iter().sum::<f32>();
         for (t, s) in scores.iter().enumerate() {
             for j in 0..8 {
-                y[h * 8 + j] += s / sum * v[t * 32 + kv + j];
+                y[h * 8 + j] += s / sum * v[t * stride + kv + j];
             }
         }
     }
@@ -79,7 +85,7 @@ fn run(model: &Model, ids: &[usize], backend: &mut dyn Backend) -> Result<Vec<f3
         "invalid C1 token sequence"
     );
 
-    forward(model, ids, backend, None, &|| false)
+    forward(model, ids, backend, None, &|| false, &mut |_, _| Ok(()))
 }
 
 fn forward(
@@ -88,6 +94,7 @@ fn forward(
     backend: &mut dyn Backend,
     mut cache: Option<&mut Cache>,
     cancel: &dyn Fn() -> bool,
+    observe: &mut parallel::Observer<'_>,
 ) -> Result<Vec<f32>> {
     let offset = cache.as_ref().map_or(0, |c| c.len);
     let emb = model.weight("token_embd")?;
@@ -114,6 +121,7 @@ fn forward(
         {
             *r += b;
         }
+        observe(2 * layer, &x)?;
         let a = norm(&x, w("ffn_norm")?);
         let mut gate = project(backend, &a, w("ffn_gate")?, 64)?;
         for (g, u) in gate.iter_mut().zip(project(backend, &a, w("ffn_up")?, 64)?) {
@@ -126,6 +134,7 @@ fn forward(
             *r += b;
         }
         ensure!(x.iter().all(|v| v.is_finite()), "nonfinite layer {layer}");
+        observe(2 * layer + 1, &x)?;
     }
     let last = norm(&x[x.len() - 64..], model.weight("output_norm")?);
     project(backend, &last, model.weight("output")?, 64)

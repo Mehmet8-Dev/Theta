@@ -26,8 +26,8 @@ C1.3 ve C1.5 fiziksel kabulü ertelendi. Yerel C2 ve C3 çalışmaları bu testl
 ## Dağıtık yürütme · C3–C5
 
 - [x] **C3 · Model weight sharding** — [Yerel süreç testi](../../benchmarks/inference/c3/README.md) 2–4 rank üzerinde sürümlü manifesti, ağırlık bütçelerini ve bütünlük kontrollerini doğruladı. Tekrarda 0 B ağırlık taşındı. Worker servisi ve fiziksel dağıtım açık.
-- [ ] **C4 · Tensor Parallelism** — C2–C3 ve B4–B7 sonuçlarıyla sabit bir rank grubu seç. Ağırlık, KV, aktivasyon, çalışma alanı ve ağ tamponlarının toplamını cihaz bütçesiyle sınırla. İlk testi iki yerel rank ile yap. Ardından PC ve tek Android'e geç.
-- [ ] **C4 · Distributed attention ve MLP** — Q/K/V projeksiyonlarını GQA head gruplarına göre, gate/up projeksiyonlarını aynı ara boyut dilimine göre böl. Output ve down projection katkılarını ayrı All-Reduce adımlarında topla. Bias ve residual bir kez uygulanmalı. Her katmanda yerel referansla karşılaştır.
+- [x] **C4 · Tensor Parallelism** — [Linux süreç deneyinde](../../benchmarks/inference/c4/README.md) 2, 3 ve 4 rank kendi parçalarını yükledi. Ağırlık, KV, aktivasyon, çalışma alanı ve ağ rezervasyonları toplamı yükleme öncesinde denetlendi. PC ve Android kabulü ertelendi.
+- [x] **C4 · Distributed attention ve MLP** — Her katmanda iki QUIC All-Reduce ile attention ve MLP katkıları birleştirildi. 12 koşuda ara sonuçlar ve son logits tek CPU referansıyla karşılaştırıldı.
 
 **C5 · Dağıtık token döngüsü** — Merkez tek token seçip yayınlar. Rank'lar aynı konumu onaylar. Kopma durumunda koşuyu sonlandır. Eski epoch, plan, model veya konuma ait KV verisini yeniden kullanma. Yeni istek kendi kimliğiyle başlamalı.
 

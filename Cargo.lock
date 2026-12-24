@@ -1255,11 +1255,16 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "infer-backend",
+ "infer-collectives",
+ "infer-core",
  "infer-cpu",
  "infer-cuda",
  "infer-model-manager",
  "infer-tensor",
+ "infer-transport",
  "infer-vulkan",
+ "sha2",
+ "tokio",
 ]
 
 [[package]]

@@ -45,7 +45,7 @@ impl Cache {
             "invalid cache append"
         );
         ensure!(self.len == 0 || ids.len() == 1, "decode requires one token");
-        let y = forward(model, ids, backend, Some(self), cancel)?;
+        let y = forward(model, ids, backend, Some(self), cancel, &mut |_, _| Ok(()))?;
         self.len += ids.len();
         Ok(y)
     }

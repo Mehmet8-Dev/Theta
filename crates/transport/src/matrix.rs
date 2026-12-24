@@ -81,6 +81,10 @@ fn header(
 }
 
 impl MatrixLink {
+    pub fn transfer_plan(&self) -> &infer_core::TransferPlan {
+        &self.channel.plan
+    }
+
     /// Cumulative QUIC datagram payload across this rank's connections.
     pub fn udp_bytes(&self) -> (u64, u64) {
         self.peers
