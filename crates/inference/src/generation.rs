@@ -72,7 +72,7 @@ pub enum Sampling {
     Temperature { seed: u64, temperature: f32 },
 }
 impl Sampling {
-    fn sample(&mut self, scores: &[f32]) -> Result<usize> {
+    pub(super) fn sample(&mut self, scores: &[f32]) -> Result<usize> {
         ensure!(
             !scores.is_empty() && scores.iter().all(|v| v.is_finite()),
             "invalid logits"

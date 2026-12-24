@@ -80,7 +80,62 @@ fn header(
     h
 }
 
+// Token control uses a distinct type from U8 and F32. Acknowledgements bind
+// the sender, run, epoch, manifest, exact KV cursor and selected vocabulary ID.
+fn token_frame(p: &TransferPlan, leaf: u32, position: u32, token: u32, ack: bool) -> [u8; 104] {
+    let mut out = [0; 104];
+    out[..68].copy_from_slice(&frame::header(p, leaf, position.into(), ack));
+    out[6] = 3;
+    out[56..64].copy_from_slice(&4u64.to_be_bytes());
+    out[64..68].copy_from_slice(&1u32.to_be_bytes());
+    out[68..100].copy_from_slice(&p.plan_hash);
+    out[100..].copy_from_slice(&token.to_be_bytes());
+    out
+}
+
 impl MatrixLink {
+    /// The hub proposes one token. Leaves echo it only at their own KV cursor.
+    pub async fn agree_token(&self, position: u32, choice: Option<u32>, vocab: u32) -> Result<u32> {
+        let p = &self.channel.plan;
+        ensure!(
+            position > 0 && (p.rank == 0) == choice.is_some(),
+            "invalid token role or position"
+        );
+        if let Some(token) = choice {
+            ensure!(token < vocab, "invalid token");
+            try_join_all(self.peers.iter().map(|(&leaf, conn)| async move {
+                let mut stream = conn.open_uni().await?;
+                stream
+                    .write_all(&token_frame(p, leaf as u32, position, token, false))
+                    .await?;
+                stream.finish()?;
+                let ack = conn.accept_uni().await?.read_to_end(104).await?;
+                ensure!(
+                    ack == token_frame(p, leaf as u32, position, token, true),
+                    "incorrect token acknowledgement"
+                );
+                Ok::<_, anyhow::Error>(())
+            }))
+            .await?;
+            Ok(token)
+        } else {
+            let conn = &self.peers[&0];
+            let data = conn.accept_uni().await?.read_to_end(104).await?;
+            ensure!(data.len() == 104, "truncated token");
+            let token = u32::from_be_bytes(data[100..].try_into()?);
+            ensure!(
+                token < vocab && data == token_frame(p, p.rank, position, token, false),
+                "token or KV position mismatch"
+            );
+            let mut stream = conn.open_uni().await?;
+            stream
+                .write_all(&token_frame(p, p.rank, position, token, true))
+                .await?;
+            stream.finish()?;
+            Ok(token)
+        }
+    }
+
     pub fn transfer_plan(&self) -> &infer_core::TransferPlan {
         &self.channel.plan
     }
@@ -272,5 +327,47 @@ mod tests {
         assert_eq!(hub.receive_from(1, 3, [4, 7]).await.unwrap(), [1.; 28]);
         drop((hub, leaf));
         assert_eq!(pool.available(), 256);
+    }
+
+    #[tokio::test]
+    async fn token_requires_current_position_run_manifest_and_exact_ack() {
+        let (mut channels, _) = cluster(2, 256, 1);
+        let (hub, leaf) = tokio::try_join!(
+            channels.remove(0).matrix_link(),
+            channels.remove(0).matrix_link()
+        )
+        .unwrap();
+        assert!(leaf.agree_token(3, Some(4), 512).await.is_err());
+        assert!(hub.agree_token(3, Some(512), 512).await.is_err());
+        for offset in [6, 8, 24, 47, 52, 68, 100] {
+            let mut frame = token_frame(&hub.channel.plan, 1, 3, 42, false);
+            frame[offset] ^= 1;
+            let mut s = hub.peers[&1].open_uni().await.unwrap();
+            s.write_all(&frame).await.unwrap();
+            s.finish().unwrap();
+            assert!(leaf.agree_token(3, None, 512).await.is_err());
+        }
+        let (a, b) = tokio::try_join!(
+            hub.agree_token(3, Some(42), 512),
+            leaf.agree_token(3, None, 512)
+        )
+        .unwrap();
+        assert_eq!((a, b), (42, 42));
+        let wrong = async {
+            leaf.peers[&0]
+                .accept_uni()
+                .await
+                .unwrap()
+                .read_to_end(104)
+                .await
+                .unwrap();
+            let mut s = leaf.peers[&0].open_uni().await.unwrap();
+            s.write_all(&token_frame(&leaf.channel.plan, 1, 4, 41, true))
+                .await
+                .unwrap();
+            s.finish().unwrap();
+        };
+        let (result, _) = tokio::join!(hub.agree_token(4, Some(42), 512), wrong);
+        assert!(result.is_err());
     }
 }

@@ -29,7 +29,7 @@ C1.3 ve C1.5 fiziksel kabulü ertelendi. Yerel C2 ve C3 çalışmaları bu testl
 - [x] **C4 · Tensor Parallelism** — [Linux süreç deneyinde](../../benchmarks/inference/c4/README.md) 2, 3 ve 4 rank kendi parçalarını yükledi. Ağırlık, KV, aktivasyon, çalışma alanı ve ağ rezervasyonları toplamı yükleme öncesinde denetlendi. PC ve Android kabulü ertelendi.
 - [x] **C4 · Distributed attention ve MLP** — Her katmanda iki QUIC All-Reduce ile attention ve MLP katkıları birleştirildi. 12 koşuda ara sonuçlar ve son logits tek CPU referansıyla karşılaştırıldı.
 
-**C5 · Dağıtık token döngüsü** — Merkez tek token seçip yayınlar. Rank'lar aynı konumu onaylar. Kopma durumunda koşuyu sonlandır. Eski epoch, plan, model veya konuma ait KV verisini yeniden kullanma. Yeni istek kendi kimliğiyle başlamalı.
+- [x] **C5 · Dağıtık token döngüsü** — [Linux süreç testi](../../benchmarks/inference/c5/README.md) 2–4 rank üzerinde merkezi seçim, KV konum onayı, EOS, üretim sınırları ve tek CPU eşleşmesini doğruladı. Merkez ve eş kaybında grup durdu. Yeni koşu boş KV ile başladı.
 
 **Sayısal kabul** — Her dtype için toleransı testten önce referans örnekleriyle sabitle. Katman çıktılarında ve logits değerlerinde boyut farkını, NaN ve sonsuz değerleri hata say. İlk ayrışan katmanı, token konumunu ve en büyük hatayı raporla.
 

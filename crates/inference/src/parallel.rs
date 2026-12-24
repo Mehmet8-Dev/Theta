@@ -1,4 +1,4 @@
-//! C4: one CPU rank, one pinned C3 plan and one QUIC link per prefill.
+//! One CPU rank, pinned C3 plan and QUIC link per request.
 use super::*;
 use anyhow::Context;
 use infer_model_manager::sharding::Plan;
@@ -37,7 +37,43 @@ impl Budget {
     }
 }
 
+struct LayerKv {
+    keys: Vec<f32>,
+    values: Vec<f32>,
+}
+impl LayerKv {
+    fn allocate(groups: usize, capacity: usize) -> Vec<Self> {
+        (0..5)
+            .map(|_| Self {
+                keys: Vec::with_capacity(groups * 8 * capacity),
+                values: Vec::with_capacity(groups * 8 * capacity),
+            })
+            .collect()
+    }
+    fn append(&mut self, offset: usize, width: usize, k: &[f32], v: &[f32]) -> Result<()> {
+        ensure!(
+            self.keys.len() == offset * width && self.values.len() == offset * width,
+            "stale KV cursor"
+        );
+        ensure!(
+            k.len() == v.len()
+                && k.len() % width == 0
+                && self.keys.len() + k.len() <= self.keys.capacity(),
+            "KV capacity or shape mismatch"
+        );
+        self.keys.extend_from_slice(k);
+        self.values.extend_from_slice(v);
+        Ok(())
+    }
+}
+
+pub struct Tokens {
+    pub ids: Vec<usize>,
+    pub stop: Stop,
+}
+
 pub struct Rank {
+    capacity: usize,
     index: u32,
     count: usize,
     digest: [u8; 32],
@@ -50,7 +86,18 @@ pub struct Rank {
 }
 impl Rank {
     pub fn load(plan: &Plan, index: u32, dir: &Path, ids: &[usize], limit: usize) -> Result<Self> {
+        Self::load_for(plan, index, dir, ids, limit, 0)
+    }
+    pub fn load_for(
+        plan: &Plan,
+        index: u32,
+        dir: &Path,
+        ids: &[usize],
+        limit: usize,
+        max_new: usize,
+    ) -> Result<Self> {
         validate(ids)?;
+        let capacity = ids.len().saturating_add(max_new).min(128);
         let bytes = plan.bytes(index)?;
         let m = plan.manifest();
         let i = index as usize;
@@ -62,8 +109,8 @@ impl Rank {
         // slots, scores, SwiGLU, logits and a temporary shard during loading.
         let budget = Budget {
             weights: bytes,
-            kv: 5 * 2 * rows * groups * 8 * 4,
-            activations: 4 * (rows * (10 * HIDDEN + 2 * intermediate + rows) + 512),
+            kv: 5 * 2 * capacity * groups * 8 * 4,
+            activations: 4 * (rows * (10 * HIDDEN + 2 * intermediate + capacity) + 512),
             workspace: WORKSPACE + 512 * 64 * 4,
             network: rows * HIDDEN * 4 * if index == 0 { count - 1 } else { 1 },
         };
@@ -77,6 +124,7 @@ impl Rank {
             weights.insert(s.tensor.clone(), plan.load_weight(index, &s.tensor, dir)?);
         }
         Ok(Self {
+            capacity,
             index,
             count,
             digest: plan.digest(),
@@ -96,7 +144,8 @@ impl Rank {
         &mut self,
         x: &[f32],
         layer: usize,
-        cache: &mut Vec<(Vec<f32>, Vec<f32>)>,
+        cache: &mut LayerKv,
+        offset: usize,
     ) -> Result<Vec<f32>> {
         let weights = &self.weights;
         let w = |s: &str| &weights[&format!("blk.{layer}.{s}")];
@@ -105,11 +154,10 @@ impl Rank {
         let mut k = project(&mut self.cpu, &a, w("attn_k"), 64)?;
         let v = project(&mut self.cpu, &a, w("attn_v"), 64)?;
         let width = self.groups * 16;
-        rope(&mut q, width, 0);
-        rope(&mut k, width / 2, 0);
-        cache.push((k, v));
-        let (k, v) = &cache[layer];
-        let local = grouped_attention(&q, k, v, 0, 2 * self.groups);
+        rope(&mut q, width, offset);
+        rope(&mut k, width / 2, offset);
+        cache.append(offset, width / 2, &k, &v)?;
+        let local = grouped_attention(&q, &cache.keys, &cache.values, offset, 2 * self.groups);
         project(&mut self.cpu, &local, w("attn_output"), width)
     }
 
@@ -125,14 +173,8 @@ impl Rank {
         project(&mut self.cpu, &gate, w("ffn_down"), self.intermediate)
     }
 
-    async fn all_reduce(
-        &self,
-        link: &MatrixLink,
-        phase: usize,
-        part: Vec<f32>,
-    ) -> Result<Vec<f32>> {
-        let step = 2 + 2 * phase as u32;
-        let shape = [self.ids.len(), HIDDEN];
+    async fn all_reduce(&self, link: &MatrixLink, step: u32, part: Vec<f32>) -> Result<Vec<f32>> {
+        let shape = [part.len() / HIDDEN, HIDDEN];
         if self.index != 0 {
             link.send(step, shape, &part).await?;
             return link.receive_from(0, step + 1, shape).await;
@@ -147,13 +189,7 @@ impl Rank {
         Ok(sum)
     }
 
-    /// Only rank zero owns the vocabulary projection. No partial logits escape
-    /// before all ranks have acknowledged the final residual.
-    pub async fn prefill(
-        mut self,
-        link: MatrixLink,
-        observe: &mut Observer<'_>,
-    ) -> Result<Option<Vec<f32>>> {
+    fn check_link(&self, link: &MatrixLink) -> Result<()> {
         let p = link.transfer_plan();
         ensure!(
             p.rank == self.index
@@ -162,27 +198,42 @@ impl Rank {
                 && infer_transport::required(p)? == self.budget.network as u64,
             "link does not match rank plan"
         );
-        let shape = [self.ids.len(), HIDDEN];
+        Ok(())
+    }
+    async fn pass(
+        &mut self,
+        link: &MatrixLink,
+        cache: &mut [LayerKv],
+        offset: usize,
+        observe: &mut Observer<'_>,
+    ) -> Result<Option<Vec<f32>>> {
+        let rows = self.ids.len();
+        ensure!(
+            offset + rows <= self.capacity && (offset == 0 || rows == 1),
+            "invalid decode cursor"
+        );
+        let base = 32 * offset as u32;
+        let shape = [rows, HIDDEN];
         let mut x = if self.index == 0 {
             let emb = &self.weights["token_embd"];
             let mut data = Vec::with_capacity(self.ids.len() * HIDDEN);
             for &id in &self.ids {
                 data.extend_from_slice(&emb[id * HIDDEN..][..HIDDEN]);
             }
-            link.send(1, shape, &data).await?;
+            link.send(base + 1, shape, &data).await?;
             data
         } else {
-            link.receive_from(0, 1, shape).await?
+            link.receive_from(0, base + 1, shape).await?
         };
-        let mut cache = Vec::with_capacity(5);
+
         for phase in 0..10 {
             let part = if phase % 2 == 0 {
-                self.attention_part(&x, phase / 2, &mut cache)?
+                self.attention_part(&x, phase / 2, &mut cache[phase / 2], offset)?
             } else {
                 self.mlp_part(&x, phase / 2)?
             };
             let sum = self
-                .all_reduce(&link, phase, part)
+                .all_reduce(link, base + 2 + 2 * phase as u32, part)
                 .await
                 .with_context(|| format!("rank {} phase {phase}", self.index))?;
             ensure!(sum.len() == x.len(), "invalid reduction length");
@@ -201,19 +252,98 @@ impl Rank {
         } else {
             None
         };
+        Ok(result)
+    }
+
+    async fn finish(self, link: MatrixLink) -> Result<()> {
         link.seal().await?;
         link.verified().await?;
         ensure!(
             self.cpu.0.usage().active_bytes == 0,
             "workspace reservation leaked"
         );
+        Ok(())
+    }
+
+    pub async fn prefill(
+        mut self,
+        link: MatrixLink,
+        observe: &mut Observer<'_>,
+    ) -> Result<Option<Vec<f32>>> {
+        self.check_link(&link)?;
+        let mut cache = LayerKv::allocate(self.groups, self.capacity);
+        let result = self.pass(&link, &mut cache, 0, observe).await?;
+        self.finish(link).await?;
         Ok(result)
+    }
+
+    /// The cache is scoped to this one link and dropped on any failure.
+    /// Progress carries only the KV cursor. No output is returned before sealing.
+    pub async fn generate(
+        mut self,
+        link: MatrixLink,
+        max_new: usize,
+        mut sampling: Sampling,
+        mut progress: impl FnMut(usize) -> Result<()>,
+    ) -> Result<Tokens> {
+        self.check_link(&link)?;
+        let count = max_new.min(128 - self.ids.len());
+        ensure!(
+            self.ids.len() + count == self.capacity,
+            "generation budget mismatch"
+        );
+        let mut cache = LayerKv::allocate(self.groups, self.capacity);
+        let mut ids = Vec::with_capacity(count);
+        let mut stop = if count < max_new {
+            Stop::Context
+        } else {
+            Stop::Limit
+        };
+        let mut offset = 0;
+        for _ in 0..count {
+            let scores = self
+                .pass(&link, &mut cache, offset, &mut |_, _| Ok(()))
+                .await?;
+            offset += self.ids.len();
+            ensure!(
+                cache
+                    .iter()
+                    .all(|kv| kv.keys.len() == offset * self.groups * 8
+                        && kv.values.len() == kv.keys.len()),
+                "inconsistent KV positions"
+            );
+            let choice = scores
+                .map(|y| sampling.sample(&y).map(|t| t as u32))
+                .transpose()?;
+            progress(offset)?;
+            let token = link.agree_token(offset as u32, choice, 512).await? as usize;
+            if token == 2 {
+                stop = Stop::Eos;
+                break;
+            }
+            ids.push(token);
+            self.ids.clear();
+            self.ids.push(token);
+        }
+        self.finish(link).await?;
+        Ok(Tokens { ids, stop })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn kv_rejects_replay_gaps_and_overflow() {
+        let mut c = LayerKv::allocate(1, 2);
+        let kv = &mut c[0];
+        let append = |kv: &mut LayerKv, i| kv.append(i, 8, &[0.; 8], &[0.; 8]);
+        append(kv, 0).unwrap();
+        assert!(append(kv, 0).is_err());
+        assert!(append(kv, 2).is_err());
+        append(kv, 1).unwrap();
+        assert!(append(kv, 2).is_err());
+    }
     #[test]
     fn invalid_sequences_never_enter_prefill() {
         assert!(validate(&[]).is_err());
