@@ -1,12 +1,16 @@
 use anyhow::{Context, Result, ensure};
 use infer_coordinator::{CAPABILITY, Program, SUM_CAPABILITY, TENSOR_BUDGET};
 use infer_core::{Epoch, NodeId, PROTOCOL_MAJOR, TransferPlan};
+pub use infer_device::Device;
 use infer_protocol::{
     cluster::v1::{cluster_service_client::ClusterServiceClient, *},
     worker::v1::{command::Action, *},
 };
 use infer_transport::{Channel as DataChannel, Pool, Route};
-use std::time::Duration;
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::{
     sync::mpsc,
     time::{Instant, sleep, timeout},
@@ -53,11 +57,19 @@ impl Pending {
 }
 pub struct Worker<P> {
     pub platform: P,
+    pub device: Arc<Mutex<Device>>,
     pub pool: Pool,
     pub node: NodeId,
     pub boot: Vec<u8>,
 }
 impl<P: Platform> Worker<P> {
+    fn backend(&self) -> Result<String> {
+        let dev = self
+            .device
+            .lock()
+            .map_err(|_| anyhow::anyhow!("device unavailable"))?;
+        Ok(dev.label().to_owned())
+    }
     fn prepare(
         &self,
         plan: TransferPlan,
@@ -112,13 +124,20 @@ impl<P: Platform> Worker<P> {
     }
     pub async fn session(&self, channel: Channel) -> Result<()> {
         let mut client = ClusterServiceClient::new(channel);
+        let backend = self.backend()?;
+        self.platform.event(&format!("backend={backend}"));
         let req = RegisterRequest {
             protocol_major: PROTOCOL_MAJOR,
             node_id: self.node.as_bytes().to_vec(),
             boot_id: self.boot.clone(),
             capabilities: Some(Capabilities {
                 cpu_threads: std::thread::available_parallelism()?.get() as u32,
-                backends: vec!["cpu".into(), CAPABILITY.into(), SUM_CAPABILITY.into()],
+                backends: vec![
+                    "cpu".into(),
+                    CAPABILITY.into(),
+                    SUM_CAPABILITY.into(),
+                    backend,
+                ],
                 budget: Some(self.platform.resources().0),
             }),
         };
@@ -170,6 +189,7 @@ impl<P: Platform> Worker<P> {
                         Err(_) => eprintln!("transfer task interrupted"),
                     }
                     held.take().unwrap().release(&self.pool)?;
+                    self.platform.event(&format!("backend={}", self.backend()?));
                     self.platform.event(if outcome.verified {
                         "completed"
                     } else {
@@ -241,11 +261,14 @@ impl<P: Platform> Worker<P> {
                         let hash = job.plan.plan_hash;
                         let until = job.until;
                         let tensors = job.tensors.clone();
+                        let device = self.device.clone();
                         transfer.spawn(async move {
                             if let Some(program) = program {
                                 let report = tokio::time::timeout_at(
                                     until,
-                                    infer_collectives::execute(channel, program, hash, tensors),
+                                    infer_collectives::execute(
+                                        channel, program, hash, tensors, device,
+                                    ),
                                 )
                                 .await??;
                                 Ok((vec![], Some(report)))

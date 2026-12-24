@@ -2,6 +2,8 @@
 
 [Ana plan](../MVP.md) · [R1–R4 teknik tasarımı](../architecture/runtime.md) · [Hesaplama motoru](P0-B.md)
 
+**GPU durumu** — [Worker ve model çalıştırma](../quick-start.md#gpu) artık CPU, CUDA ve Vulkan seçeneklerini destekler. C6 geçici Android grubu ADB simülasyonunda sınandı. Fiziksel Android ve kayıtlı worker’lara otomatik model ataması açık.
+
 **Hedef** — Yerel CLI aracından C2 API’sine tek bir istek gönder. PC ve en az bir Android worker aynı GGUF modelini paylaşsın. Kullanıcı doğrulanmış yanıtı token akışı olarak alsın. İlk sürüm tek küçük dense decoder, tek GGUF varyantı, tek etkin istek ve batch 1 ile sınırlı. C1 için [Stories260K F32](../../benchmarks/inference/c1/README.md) seçildi.
 
 ## Yerel doğruluk · C1–C2

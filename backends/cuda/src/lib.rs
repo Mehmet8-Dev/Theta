@@ -1,7 +1,10 @@
-//! Linux CUDA driver adapter. No toolkit or CUDA runtime required at build time.
+//! Linux and Windows CUDA driver adapter. No toolkit or CUDA runtime required at build time.
 use infer_backend::Backend;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-mod linux {
+#[cfg(all(
+    any(target_os = "linux", target_os = "windows"),
+    target_arch = "x86_64"
+))]
+mod driver {
     use super::*;
     use cudarc::{
         driver::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg},
@@ -16,7 +19,11 @@ mod linux {
     pub fn open(index: usize) -> anyhow::Result<Box<dyn Backend>> {
         // SAFETY: probe the system driver ABI before cudarc's infallible lazy loader.
         unsafe {
-            cudarc::driver::sys::Lib::new("libcuda.so.1")?;
+            cudarc::driver::sys::Lib::new(if cfg!(windows) {
+                "nvcuda.dll"
+            } else {
+                "libcuda.so.1"
+            })?;
         }
         let ctx = CudaContext::new(index)?;
         let module = ctx.load_module(Ptx::from_src(include_str!("project.ptx")))?;
@@ -33,7 +40,20 @@ mod linux {
         fn multiply(&mut self, p: infer_backend::Projection<'_>) -> anyhow::Result<Vec<f32>> {
             let (x, w) = p.inputs();
             let (m, n, k) = p.shape();
-            let (count, n, k) = ((m * n) as u32, n as u32, k as u32);
+            self.dispatch(x, w, [(m * n) as u32, n as u32, k as u32, 0])
+        }
+        fn kernel(&mut self, op: infer_backend::Kernel<'_>) -> anyhow::Result<Option<Vec<f32>>> {
+            let (x, w, args) = op.buffers();
+            self.dispatch(x, w, args).map(Some)
+        }
+    }
+    impl Cuda {
+        fn dispatch(
+            &self,
+            x: &[f32],
+            w: &[f32],
+            [count, n, k, op]: [u32; 4],
+        ) -> anyhow::Result<Vec<f32>> {
             let x = self.stream.memcpy_stod(x)?;
             let w = self.stream.memcpy_stod(w)?;
             let mut y = self.stream.alloc_zeros::<f32>(count as usize)?;
@@ -44,19 +64,28 @@ mod linux {
                 .arg(&mut y)
                 .arg(&count)
                 .arg(&n)
-                .arg(&k);
-            // SAFETY: the PTX signature matches these six arguments. Projection
+                .arg(&k)
+                .arg(&op);
+            // SAFETY: the PTX signature matches these seven arguments. Projection or Kernel
             // bounds all products, each thread writes one unique in-range element.
             unsafe {
-                launch.launch(LaunchConfig::for_num_elems(count))?;
+                launch.launch(LaunchConfig::for_num_elems(infer_backend::threads(
+                    count, op,
+                )))?;
             }
             Ok(self.stream.memcpy_dtov(&y)?)
         }
     }
 }
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub use linux::open;
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "windows"),
+    target_arch = "x86_64"
+))]
+pub use driver::open;
+#[cfg(not(all(
+    any(target_os = "linux", target_os = "windows"),
+    target_arch = "x86_64"
+)))]
 pub fn open(_: usize) -> anyhow::Result<Box<dyn Backend>> {
     anyhow::bail!("CUDA unavailable on this platform")
 }

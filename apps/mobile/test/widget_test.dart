@@ -33,10 +33,17 @@ void main() {
     expect(find.text('Başlat'), findsNothing);
     await tester.tap(find.text('Worker'));
     await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('Vulkan'));
+    await tester.tap(find.text('Vulkan'));
+    await tester.pumpAndSettle();
     await tester.ensureVisible(find.text('Başlat'));
     await tester.tap(find.text('Başlat'));
     await tester.pumpAndSettle();
-    expect(calls.last.arguments, {'charging': true, 'mib': 128});
+    expect(calls.last.arguments, {
+      'charging': true,
+      'mib': 128,
+      'backend': 'vulkan',
+    });
     await tester.tap(find.text('Durdur'));
     await tester.pumpAndSettle();
     expect(calls.last.method, 'stop');
@@ -57,6 +64,8 @@ void main() {
           'state': 'ready',
           'charging': false,
           'mib': 256,
+          'backend': 'auto',
+          'selected': 'vulkan:0',
         };
       });
       await tester.pumpWidget(
@@ -64,6 +73,7 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.text('Hazır'), findsOneWidget);
+      expect(find.text('Hesaplama · Vulkan GPU'), findsOneWidget);
       expect(find.text('Aktarım belleği · 256 MiB'), findsOneWidget);
       expect(find.text('Durdur'), findsOneWidget);
       expect(

@@ -10,6 +10,8 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+infer-backend = { path = "../backend" }
+infer-device = { path = "../device" }
 anyhow = "1"
 infer-coordinator = { path = "../coordinator" }
 infer-cpu = { path = "../../backends/cpu" }

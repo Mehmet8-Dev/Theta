@@ -45,16 +45,37 @@ if [[ ${1:-} == --quick ]]; then
     test "$(sql "SELECT count(*) FROM nodes")" = 3
     exit
 fi
-if [[ ${1:-} == --api ]]; then
+if [[ ${1:-} == --api || ${1:-} == --api-android ]]; then
     cargo build --locked -p infer-model-manager --example c3 -p infer-inference --example c5
     export C2_PORT=$first C2_API_PORT=$second C2_DATA_DIR=$tmp
     export C2_API_TOKEN=$(openssl rand -hex 32)
     unset C2_WEB_TOKEN C2_GRPC_ADDR
-    python3 -B benchmarks/inference/c6/launch.py "$2" --ranks 3 >"$tmp/api.log" 2>&1 &
+    extra=()
+    if [[ $1 == --api-android ]]; then
+        # Stage Linux binaries under a disposable target so no physical phone is contacted.
+        dest="$tmp/target"
+        mkdir -p "$tmp/test1" "$tmp/test2" "$dest/debug/examples" "$dest/aarch64-linux-android/release/examples"
+        install -m755 tests/integration/adb_rank.py "$tmp/adb"
+        ln -s "$(realpath "$binary")" "$dest/debug/c2-server"
+        for example in c3 c5; do
+            ln -s "$(realpath "$(dirname "$binary")/examples/$example")" "$dest/debug/examples/$example"
+        done
+        ln -s "$dest/debug/examples/c5" "$dest/aarch64-linux-android/release/examples/c5"
+        export PATH="$tmp:$PATH" CARGO_TARGET_DIR="$dest"
+        extra=(--android test1 --android test2 --hub 127.0.0.1)
+    fi
+    python3 -B benchmarks/inference/c6/launch.py "$2" --ranks 3 "${extra[@]}" >"$tmp/api.log" 2>&1 &
     leader=$!
     await_probe "$first" readyz epoch=1
     python3 -B tests/integration/api.py "$leader"
     ! grep -Eq 'Once upon|little girl' "$tmp/api.log" || exit 1
+    if [[ $1 == --api-android ]]; then
+        kill "$leader"
+        wait "$leader" || true
+        leader=
+        test -z "$(find "$tmp/test1" "$tmp/test2" -mindepth 1 -print -quit)"
+        echo "PASS Android rank simulation, per-device shards and cleanup"
+    fi
     exit
 fi
 if [[ ${1:-} == --faults ]]; then

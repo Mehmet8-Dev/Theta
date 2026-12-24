@@ -1,9 +1,22 @@
-//! One CPU rank, pinned C3 plan and QUIC link per request.
+//! One compute rank, pinned C3 plan and QUIC link per request.
 use super::*;
 use anyhow::Context;
 use infer_model_manager::sharding::Plan;
 use infer_transport::MatrixLink;
 use std::{collections::BTreeMap, path::Path};
+
+fn selection(index: usize, count: usize) -> Result<String> {
+    let value = std::env::var("THETA_BACKEND").unwrap_or_else(|_| "cpu".into());
+    if !value.contains(',') {
+        return Ok(value);
+    }
+    let list: Vec<_> = value.split(',').collect();
+    ensure!(
+        list.len() == count && list.iter().all(|s| !s.is_empty()),
+        "expected one backend per rank"
+    );
+    Ok(list[index].to_owned())
+}
 
 const HIDDEN: usize = 64;
 const WORKSPACE: usize = 8 << 20;
@@ -81,7 +94,7 @@ pub struct Rank {
     groups: usize,
     intermediate: usize,
     weights: BTreeMap<String, Vec<f32>>,
-    cpu: Cpu,
+    device: infer_device::Device,
     budget: Budget,
 }
 impl Rank {
@@ -132,7 +145,7 @@ impl Rank {
             groups,
             intermediate,
             weights,
-            cpu: Cpu(infer_tensor::Pool::new(WORKSPACE)),
+            device: infer_device::Device::logged(&selection(index as usize, count)?)?,
             budget,
         })
     }
@@ -149,31 +162,41 @@ impl Rank {
     ) -> Result<Vec<f32>> {
         let weights = &self.weights;
         let w = |s: &str| &weights[&format!("blk.{layer}.{s}")];
-        let a = norm(x, w("attn_norm"));
-        let mut q = project(&mut self.cpu, &a, w("attn_q"), 64)?;
-        let mut k = project(&mut self.cpu, &a, w("attn_k"), 64)?;
-        let v = project(&mut self.cpu, &a, w("attn_v"), 64)?;
+        let a = norm(&mut self.device, x, w("attn_norm"))?;
+        let mut q = project(&mut self.device, &a, w("attn_q"), 64)?;
+        let mut k = project(&mut self.device, &a, w("attn_k"), 64)?;
+        let v = project(&mut self.device, &a, w("attn_v"), 64)?;
         let width = self.groups * 16;
-        rope(&mut q, width, offset);
-        rope(&mut k, width / 2, offset);
+        rope(&mut self.device, &mut q, width, offset)?;
+        rope(&mut self.device, &mut k, width / 2, offset)?;
         cache.append(offset, width / 2, &k, &v)?;
-        let local = grouped_attention(&q, &cache.keys, &cache.values, offset, 2 * self.groups);
-        project(&mut self.cpu, &local, w("attn_output"), width)
+        let local = attend(
+            &mut self.device,
+            &q,
+            &cache.keys,
+            &cache.values,
+            offset,
+            2 * self.groups,
+        )?;
+        project(&mut self.device, &local, w("attn_output"), width)
     }
 
     fn mlp_part(&mut self, x: &[f32], layer: usize) -> Result<Vec<f32>> {
         let weights = &self.weights;
         let w = |s: &str| &weights[&format!("blk.{layer}.{s}")];
-        let a = norm(x, w("ffn_norm"));
-        let mut gate = project(&mut self.cpu, &a, w("ffn_gate"), 64)?;
-        let up = project(&mut self.cpu, &a, w("ffn_up"), 64)?;
-        for (g, u) in gate.iter_mut().zip(up) {
-            *g = *g / (1. + (-*g).exp()) * u;
-        }
-        project(&mut self.cpu, &gate, w("ffn_down"), self.intermediate)
+        let a = norm(&mut self.device, x, w("ffn_norm"))?;
+        let mut gate = project(&mut self.device, &a, w("ffn_gate"), 64)?;
+        let up = project(&mut self.device, &a, w("ffn_up"), 64)?;
+        swiglu(&mut self.device, &mut gate, &up)?;
+        project(&mut self.device, &gate, w("ffn_down"), self.intermediate)
     }
 
-    async fn all_reduce(&self, link: &MatrixLink, step: u32, part: Vec<f32>) -> Result<Vec<f32>> {
+    async fn all_reduce(
+        &mut self,
+        link: &MatrixLink,
+        step: u32,
+        part: Vec<f32>,
+    ) -> Result<Vec<f32>> {
         let shape = [part.len() / HIDDEN, HIDDEN];
         if self.index != 0 {
             link.send(step, shape, &part).await?;
@@ -184,7 +207,7 @@ impl Rank {
         for peer in 1..self.count {
             parts.push((peer, link.receive_from(peer, step, shape).await?));
         }
-        infer_collectives::reduce_into(self.count, parts, &mut sum)?;
+        infer_collectives::reduce_with(Some(&mut self.device), self.count, parts, &mut sum)?;
         link.send(step + 1, shape, &sum).await?;
         Ok(sum)
     }
@@ -237,9 +260,7 @@ impl Rank {
                 .await
                 .with_context(|| format!("rank {} phase {phase}", self.index))?;
             ensure!(sum.len() == x.len(), "invalid reduction length");
-            for (v, s) in x.iter_mut().zip(sum) {
-                *v += s;
-            }
+            add(&mut self.device, &mut x, &sum)?;
             ensure!(
                 x.iter().all(|v| v.is_finite()),
                 "nonfinite residual at phase {phase}"
@@ -247,8 +268,17 @@ impl Rank {
             observe(phase, &x)?;
         }
         let result = if self.index == 0 {
-            let last = norm(&x[x.len() - 64..], &self.weights["output_norm"]);
-            Some(project(&mut self.cpu, &last, &self.weights["output"], 64)?)
+            let last = norm(
+                &mut self.device,
+                &x[x.len() - 64..],
+                &self.weights["output_norm"],
+            )?;
+            Some(project(
+                &mut self.device,
+                &last,
+                &self.weights["output"],
+                64,
+            )?)
         } else {
             None
         };
@@ -259,7 +289,7 @@ impl Rank {
         link.seal().await?;
         link.verified().await?;
         ensure!(
-            self.cpu.0.usage().active_bytes == 0,
+            self.device.active_bytes() == 0,
             "workspace reservation leaked"
         );
         Ok(())

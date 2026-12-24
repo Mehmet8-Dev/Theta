@@ -16,6 +16,16 @@ pub struct Engine {
     pub cache: PathBuf,
     pub digest: String,
     pub pins: Vec<String>,
+    #[serde(default)]
+    phones: Vec<Phone>,
+    hub: Option<std::net::Ipv4Addr>,
+}
+
+#[derive(Deserialize)]
+struct Phone {
+    adb: PathBuf,
+    serial: String,
+    directory: String,
 }
 
 // Owned by the HTTP future or SSE body. Dropping either cancels all ranks.
@@ -29,6 +39,43 @@ pub struct Run {
     pub eos: bool,
 }
 impl Engine {
+    fn command(&self, rank: usize, frame_len: usize) -> Result<(Command, PathBuf)> {
+        let selection = std::env::var("THETA_BACKEND").unwrap_or_else(|_| "cpu".into());
+        if rank == 0 || self.phones.is_empty() {
+            let mut cmd = Command::new(&self.binary);
+            cmd.env_clear().env("THETA_BACKEND", selection).arg("api");
+            return Ok((cmd, self.cache.clone()));
+        }
+        let phone = &self.phones[rank - 1];
+        // adb shell joins arguments into a shell string. Only allow generated
+        // paths, numbers, validated backend names and hex digests after -T.
+        let suffix = phone
+            .directory
+            .strip_prefix("/data/local/tmp/theta-")
+            .context("invalid staging path")?;
+        let hex = |v: &str, n| v.len() == n && v.bytes().all(|b| b.is_ascii_hexdigit());
+        ensure!(
+            hex(suffix, 24) && hex(&self.digest, 64) && self.pins.iter().all(|s| hex(s, 64)),
+            "invalid rank setup"
+        );
+        let choice = if selection.contains(',') {
+            selection.split(',').nth(rank).context("missing backend")?
+        } else {
+            &selection
+        };
+        ensure!(
+            matches!(choice, "auto" | "cpu" | "vulkan" | "vulkan:0"),
+            "unsupported Android backend"
+        );
+        let mut cmd = Command::new(&phone.adb);
+        cmd.env_clear()
+            .args(["-s", &phone.serial, "shell", "-T", "exec", "env"])
+            .arg(format!("THETA_BACKEND={choice}"))
+            .arg(format!("{}/c5", phone.directory))
+            .arg(format!("api-{frame_len}"));
+        Ok((cmd, PathBuf::from(&phone.directory)))
+    }
+
     pub async fn start(&self, ids: Vec<usize>, max_tokens: u32, temperature: f32) -> Result<Run> {
         ensure!((2..=4).contains(&self.pins.len()), "invalid group");
         let mut nonce = [0u8; 16];
@@ -41,18 +88,26 @@ impl Engine {
             seed: u64::from_le_bytes(nonce[..8].try_into()?),
         };
         let frame = request.encode_to_vec();
-        let addr = UdpSocket::bind("127.0.0.1:0")?.local_addr()?;
+        let ip = if self.phones.is_empty() {
+            std::net::Ipv4Addr::LOCALHOST
+        } else {
+            ensure!(
+                self.phones.len() + 1 == self.pins.len(),
+                "missing Android ranks"
+            );
+            self.hub.context("missing LAN address")?
+        };
+        let addr = UdpSocket::bind((ip, 0))?.local_addr()?;
         let mut children = vec![];
         for rank in 0..self.pins.len() {
-            let mut child = Command::new(&self.binary)
-                .env_clear()
-                .arg("api")
+            let (mut command, cache) = self.command(rank, frame.len())?;
+            let mut child = command
                 .arg(rank.to_string())
-                .arg(&self.cache)
+                .arg(&cache)
                 .arg(&self.digest)
                 .arg("10485760")
                 .arg(addr.to_string())
-                .arg(self.cache.join(format!("{rank}.pem")))
+                .arg(cache.join(format!("{rank}.pem")))
                 .args(&self.pins)
                 .kill_on_drop(true)
                 .stdin(Stdio::piped())

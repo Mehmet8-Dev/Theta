@@ -76,6 +76,9 @@ impl Default for Cpu {
     }
 }
 impl infer_backend::Backend for Cpu {
+    fn active_bytes(&self) -> usize {
+        self.0.usage().active_bytes
+    }
     fn name(&self) -> &str {
         "cpu:ggml"
     }

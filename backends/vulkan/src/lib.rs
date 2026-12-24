@@ -17,6 +17,10 @@ struct Vulkan {
 }
 
 pub fn open(index: usize) -> Result<Box<dyn Backend>> {
+    anyhow::ensure!(
+        wgpu::Instance::enabled_backend_features().contains(wgpu::Backends::VULKAN),
+        "Vulkan unavailable in this build"
+    );
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
         backends: wgpu::Backends::VULKAN,
         ..Default::default()
@@ -34,7 +38,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         .context("no matching Vulkan GPU")?;
     let (device, queue) = pollster::block_on(adapter.request_device(
         &wgpu::DeviceDescriptor {
-            required_limits: wgpu::Limits::downlevel_defaults(),
+            required_limits: wgpu::Limits::downlevel_defaults().using_alignment(adapter.limits()),
             ..Default::default()
         },
         None,
@@ -42,7 +46,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
     device.push_error_scope(wgpu::ErrorFilter::Validation);
     let module = device.create_shader_module(wgpu::include_wgsl!("project.wgsl"));
     let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some("C1 projection"),
+        label: Some("Theta F32 projection"),
         layout: None,
         module: &module,
         entry_point: Some("project"),
@@ -106,9 +110,20 @@ impl Backend for Vulkan {
         &self.name
     }
     fn multiply(&mut self, p: Projection<'_>) -> Result<Vec<f32>> {
+        let (m, n, k) = p.shape();
+        let (x, w) = p.inputs();
+        self.compute(x, w, [(m * n) as u32, n as u32, k as u32, 0])
+    }
+    fn kernel(&mut self, op: infer_backend::Kernel<'_>) -> Result<Option<Vec<f32>>> {
+        let (x, w, args) = op.buffers();
+        self.compute(x, w, args).map(Some)
+    }
+}
+impl Vulkan {
+    fn compute(&self, x: &[f32], w: &[f32], args: [u32; 4]) -> Result<Vec<f32>> {
         self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let result = self.dispatch(p);
+        let result = self.dispatch(x, w, args);
         let validation = pollster::block_on(self.device.pop_error_scope());
         let memory = pollster::block_on(self.device.pop_error_scope());
         if let Some(e) = validation.or(memory) {
@@ -118,24 +133,19 @@ impl Backend for Vulkan {
     }
 }
 impl Vulkan {
-    fn dispatch(&self, p: Projection<'_>) -> Result<Vec<f32>> {
-        let (m, n, k) = p.shape();
-        let (x, w) = p.inputs();
-        let size = (m * n * 4) as u64;
+    fn dispatch(&self, x: &[f32], w: &[f32], args: [u32; 4]) -> Result<Vec<f32>> {
+        let size = u64::from(args[0]) * 4;
         let d = &self.device;
         self.queue.write_buffer(&self.x, 0, bytemuck::cast_slice(x));
         self.queue.write_buffer(&self.w, 0, bytemuck::cast_slice(w));
-        self.queue.write_buffer(
-            &self.shape,
-            0,
-            bytemuck::cast_slice(&[m as u32, n as u32, k as u32, 0]),
-        );
+        self.queue
+            .write_buffer(&self.shape, 0, bytemuck::cast_slice(&args));
         let mut encoder = d.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_compute_pass(&Default::default());
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.group, &[]);
-            pass.dispatch_workgroups((m * n).div_ceil(64) as u32, 1, 1);
+            pass.dispatch_workgroups(infer_backend::threads(args[0], args[3]).div_ceil(64), 1, 1);
         }
         encoder.copy_buffer_to_buffer(&self.y, 0, &self.read, 0, size);
         self.queue.submit([encoder.finish()]);

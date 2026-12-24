@@ -148,7 +148,7 @@ class MainActivity : FlutterActivity() {
                         check(visible && !pairing && !WorkerService.active)
                         check(prefs.contains("alias"))
                         WorkerService.launch(this, call.argument<Boolean>("charging") ?: true,
-                            requireNotNull(call.argument<Int>("mib")))
+                            requireNotNull(call.argument<Int>("mib")), call.argument<String>("backend") ?: "auto")
                         result.success(true)
                         if (android.os.Build.VERSION.SDK_INT >= 33 &&
                             checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=

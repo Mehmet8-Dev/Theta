@@ -54,7 +54,11 @@ pub fn prepare(
         .collect::<Result<Vec<_>>>()?;
     let mut nonce = Sha256::new();
     nonce.update(hash);
-    nonce.update(a[0].as_bytes());
+    nonce.update(if a[0].starts_with("api-") {
+        b"api"
+    } else {
+        a[0].as_bytes()
+    });
     nonce.update((max_new as u64).to_be_bytes());
     nonce.update(config.as_bytes());
     for pin in &pins {

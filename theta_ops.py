@@ -93,6 +93,13 @@ def doctor(t, args):
         for name in ("cargo", "cmake", "npm", "node", "git", "cc", "c++", "pkg-config", "strip"):
             report(name, shutil.which(name))
         report("GGML", (t.ROOT / "third_party/ggml/CMakeLists.txt").is_file())
+    if t.WORKER.is_file():
+        choice = args.backend or os.getenv("THETA_BACKEND", "auto")
+        try:
+            probe = sp.run([t.WORKER, "--probe", choice], capture_output=True, text=True, timeout=30)
+            report("Worker · " + (probe.stdout.strip() if probe.returncode == 0 else choice + " kullanılamıyor"), probe.returncode == 0)
+        except (OSError, sp.TimeoutExpired) as exc:
+            report(f"Worker ({exc})", False)
     try:
         ip = t.selected_ip(args.ip)
         with socket.socket() as sock:
@@ -129,13 +136,26 @@ def doctor(t, args):
         raise SystemExit(1)
 
 
-def unit(executable, args, description):
+def backend(value):
+    if not re.fullmatch(r"cpu|auto|(?:cuda|vulkan)(?::[0-9]{1,5})?", value):
+        raise ValueError("auto, cpu, cuda:N veya vulkan:N seçin.")
+    if ":" in value and int(value.split(":")[1]) > 65535:
+        raise ValueError("Geçersiz GPU numarası.")
+    return value
+
+
+def backend_option(parser):
+    parser.add_argument("--backend", type=backend, help="auto, cpu, cuda:0 veya vulkan:0")
+
+
+def unit(executable, args, description, selection="auto"):
     return f"""[Unit]
 Description=Theta {description}
 After=network-online.target
 StartLimitIntervalSec=0
 [Service]
 Type=simple
+Environment=THETA_BACKEND={backend(selection)}
 ExecStart={executable} {args}
 UMask=0077
 Restart=on-failure
@@ -162,7 +182,7 @@ def service(args):
     elif args.action == "status":
         run("systemctl", "--user", "status", "--no-pager", "theta.service")
     else:
-        enable("theta.service", unit("%h/.local/bin/theta", "up", "C2 ve worker"), True)
+        enable("theta.service", unit("%h/.local/bin/theta", "up", "C2 ve worker", getattr(args,"backend",None) or "auto"), True)
 
 
 def unpack(archive, dest, names=None):
@@ -218,7 +238,7 @@ def deploy(t, args):
         with tempfile.TemporaryDirectory(dir=BASE) as tmp:
             stage = Path(tmp)
             if first and t.KIT:
-                for name in (*REQUIRED[:3], "bin", "apps/dashboard/dist", "infrastructure/docker",
+                for name in (*REQUIRED[:3], "bin", "benchmarks", "apps/dashboard/dist", "infrastructure/docker",
                              "Theta.apk", "README.md", "LICENSE"):
                     src, dst = t.ROOT / name, stage / "theta" / name
                     dst.parent.mkdir(exist_ok=True, parents=True)
@@ -251,6 +271,8 @@ def deploy(t, args):
             require(not (kit / "var").exists(), "Paket veri dizini içeriyor.")
             version = (kit / "VERSION").read_text().strip()
             require(re.fullmatch("[0-9a-f]{7,40}", version), "Geçersiz sürüm.")
+            if (t.ROOT / "bin/android/c5").is_file() and not (kit / "bin/android/c5").is_file():
+                print("Bu sürüm Android model çalıştırıcısı içermiyor. Android rank için tam GPU paketini kurun.")
             if not (kit / "Theta.apk").exists() and t.APK.is_file():
                 shutil.copy2(t.APK, kit / "Theta.apk")
                 print("Mevcut Android APK korundu.")
@@ -277,21 +299,26 @@ def deploy(t, args):
             run("systemctl", "--user", "restart", "theta.service")
             raise
     elif first and args.autostart:
-        enable("theta.service", unit("%h/.local/bin/theta", "up", "C2 ve worker"), True)
+        enable("theta.service", unit("%h/.local/bin/theta", "up", "C2 ve worker", getattr(args,"backend",None) or "auto"), True)
     else:
         print("Başlatmak için ~/.local/bin/theta up çalıştırın.")
 
 
 def configure(commands):
-    commands.add_parser("doctor", help="Yerel bağımlılık, izin ve port kontrolü").add_argument("ip", nargs="?")
+    doctor_parser = commands.add_parser("doctor", help="Yerel bağımlılık, izin ve port kontrolü")
+    doctor_parser.add_argument("ip", nargs="?")
+    backend_option(doctor_parser)
     install = commands.add_parser("install", help="Kullanıcı hesabına kur")
+    backend_option(install)
     install.add_argument("--ip")
     install.add_argument("--autostart", action="store_true")
     update = commands.add_parser("update", help="GitHub main veya doğrulanmış paket ile güncelle")
     update.add_argument("archive", type=Path, nargs="?")
     update.add_argument("--sha256")
     update.add_argument("--rollback", action="store_true")
-    commands.add_parser("service", help="systemd kullanıcı servisi").add_argument(
+    service_parser = commands.add_parser("service", help="systemd kullanıcı servisi")
+    backend_option(service_parser)
+    service_parser.add_argument(
         "action", choices=["enable", "disable", "status"])
     commands.add_parser("backup", help="Yerel PostgreSQL ve kimlikleri yedekle").add_argument(
         "action", choices=["now", "enable", "disable"], nargs="?", default="now")

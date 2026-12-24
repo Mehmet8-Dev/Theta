@@ -34,7 +34,15 @@ impl<'a> Projection<'a> {
     }
 }
 
-pub trait Backend {
+pub trait Backend: Send {
+    /// None selects the reference implementation for this operation.
+    fn kernel(&mut self, _: Kernel<'_>) -> Result<Option<Vec<f32>>> {
+        Ok(None)
+    }
+    /// Outstanding temporary tensor reservations after synchronous dispatch.
+    fn active_bytes(&self) -> usize {
+        0
+    }
     fn name(&self) -> &str;
     fn multiply(&mut self, p: Projection<'_>) -> Result<Vec<f32>>;
 }
@@ -54,5 +62,96 @@ mod tests {
             assert!(Projection::new(x, &[1.], k).is_err());
         }
         assert!(Projection::new(&[1.], &[0.; 513], 1).is_err());
+    }
+}
+
+/// Additional transformer operations. The validation boundary is shared by
+/// both hardware APIs. A GPU receives only bounded, complete F32 buffers.
+#[derive(Clone, Copy)]
+pub enum Op {
+    Add,
+    SwiGlu,
+    RmsNorm,
+    Rotary,
+    Attention { heads: usize, offset: usize },
+}
+
+#[derive(Clone, Copy)]
+pub struct Kernel<'a> {
+    x: &'a [f32],
+    aux: &'a [f32],
+    args: [u32; 4],
+}
+impl<'a> Kernel<'a> {
+    pub fn new(op: Op, x: &'a [f32], aux: &'a [f32]) -> Result<Self> {
+        let count = x.len();
+        ensure!((1..=128 * 512).contains(&count), "invalid kernel length");
+        let (code, n, k, expected) = match op {
+            Op::Add => (1, 0, 0, count),
+            Op::SwiGlu => (2, 0, 0, count),
+            Op::RmsNorm => {
+                ensure!(count % 64 == 0, "invalid RMS row");
+                (3, 0, 0, 64)
+            }
+            Op::Rotary => {
+                ensure!(count % 8 == 0, "invalid rotary head");
+                (4, 0, 0, count)
+            }
+            Op::Attention { heads, offset } => {
+                ensure!(
+                    matches!(heads, 2 | 4 | 6 | 8) && count % (8 * heads) == 0,
+                    "invalid attention shape"
+                );
+                let rows = count / (8 * heads);
+                ensure!(offset < 128 && offset + rows <= 128, "invalid KV cursor");
+                (5, heads, offset, (offset + rows) * 8 * heads)
+            }
+        };
+        ensure!(
+            aux.len() == expected && x.iter().chain(aux).all(|v| v.is_finite()),
+            "invalid kernel input"
+        );
+        Ok(Self {
+            x,
+            aux,
+            args: [count as u32, n as u32, k as u32, code],
+        })
+    }
+    pub fn buffers(self) -> (&'a [f32], &'a [f32], [u32; 4]) {
+        (self.x, self.aux, self.args)
+    }
+}
+
+/// RMS is row-wise, rotary is pair-wise and attention runs once per head.
+pub fn threads(count: u32, op: u32) -> u32 {
+    count
+        / match op {
+            3 => 64,
+            4 => 2,
+            5 => 8,
+            _ => 1,
+        }
+}
+
+#[cfg(test)]
+mod kernel_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_bad_rows_and_out_of_bounds_cache_reads() {
+        assert!(Kernel::new(Op::Add, &[1.], &[]).is_err());
+        assert!(Kernel::new(Op::SwiGlu, &[f32::NAN], &[1.]).is_err());
+        assert!(Kernel::new(Op::RmsNorm, &[0.; 63], &[0.; 64]).is_err());
+        assert!(Kernel::new(Op::Rotary, &[1.; 9], &[2.; 9]).is_err());
+        let valid = Op::Attention {
+            heads: 2,
+            offset: 127,
+        };
+        assert!(Kernel::new(valid, &[0.; 16], &[0.; 2048]).is_ok());
+        assert!(Kernel::new(valid, &[0.; 16], &[0.; 2047]).is_err());
+        assert!(Kernel::new(valid, &[0.; 32], &[0.; 2064]).is_err());
+        for heads in [0, 1, 3, usize::MAX] {
+            assert!(Kernel::new(Op::Attention { heads, offset: 0 }, &[0.; 16], &[0.; 16]).is_err());
+        }
     }
 }

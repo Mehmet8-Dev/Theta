@@ -12,12 +12,13 @@ import time
 import urllib.request
 
 archive = Path(sys.argv[1]).resolve()
+model = Path(sys.argv[2]).resolve() if len(sys.argv)>2 else None
 with tempfile.TemporaryDirectory(prefix="theta kit ") as tmp:
     sp.run(["tar", "-xzf", archive, "-C", tmp], check=True)
     os.chdir(Path(tmp) / "theta")
     env = dict(PATH=os.environ["PATH"], HOME=tmp, COMPOSE_PROJECT_NAME="theta-kit-" + secrets.token_hex(6))
-    sockets = [socket.socket() for _ in range(4)]
-    for sock, name in zip(sockets, ["PG_PORT", "ETCD_PORT", "C2_PORT", "C2_WEB_PORT"]):
+    sockets = [socket.socket() for _ in range(5)]
+    for sock, name in zip(sockets, ["PG_PORT", "ETCD_PORT", "C2_PORT", "C2_WEB_PORT", "C2_API_PORT"]):
         sock.bind(("127.0.0.1", 0))
         env[name] = str(sock.getsockname()[1])
     for sock in sockets:
@@ -54,7 +55,8 @@ with tempfile.TemporaryDirectory(prefix="theta kit ") as tmp:
     previous = None
     try:
         for launch in range(2):
-            p = sp.Popen([entry, "up"], env=env)
+            extra = ["--model", model, "--backend", os.getenv("THETA_BACKEND","auto")] if model and launch==0 else []
+            p = sp.Popen([entry, "up", *extra], env=env)
             try:
                 for _ in range(200):
                     assert p.poll() is None
@@ -73,6 +75,17 @@ with tempfile.TemporaryDirectory(prefix="theta kit ") as tmp:
                     assert (data / f).stat().st_mode & 0o777 == 0o600
                 assert previous in (None, nodes[0]["id"])
                 previous = nodes[0]["id"]
+                if extra:
+                    assert (data / "api-token").stat().st_mode & 0o777 == 0o600
+                    url = "http://127.0.0.1:" + env["C2_API_PORT"] + "/v1/chat/completions"
+                    req = urllib.request.Request(url, json.dumps({
+                        "model":"stories260k","messages":[{"role":"user","content":"Once upon a time"}],
+                        "max_tokens":12,"temperature":0
+                    }).encode(), {"Content-Type":"application/json",
+                                   "Authorization":"Bearer " + (data/"api-token").read_text().strip()})
+                    with urllib.request.urlopen(req, timeout=40) as r:
+                        assert json.load(r)["choices"][0]["message"]["content"].startswith(", there was a little girl")
+                    print("PASS installed GPU API and separate key",flush=True)
                 if launch == 0:
                     cli("backup")
                     saved, = (data / "backups").glob("*.tar.gz")

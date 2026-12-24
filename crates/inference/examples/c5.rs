@@ -63,7 +63,7 @@ async fn main() -> Result<()> {
             print!("{}{}", a[2], result.text);
             return Ok(());
         }
-        "api" => return serve(&a).await,
+        mode if mode == "api" || mode.starts_with("api-") => return serve(&a).await,
         "rank" => {}
         _ => anyhow::bail!("unknown mode"),
     }
@@ -99,7 +99,14 @@ async fn serve(a: &[String]) -> Result<()> {
     use prost::Message;
     use std::io::{Read, Write};
     let mut buf = vec![];
-    std::io::stdin().take(2049).read_to_end(&mut buf)?;
+    if let Some(size) = a[0].strip_prefix("api-") {
+        let size = size.parse::<usize>()?;
+        ensure!((1..=2048).contains(&size), "invalid frame size");
+        buf.resize(size, 0);
+        std::io::stdin().read_exact(&mut buf)?;
+    } else {
+        std::io::stdin().take(2049).read_to_end(&mut buf)?;
+    }
     ensure!(buf.len() <= 2048, "oversize request");
     let req = Generate::decode(&buf[..])?;
     let ids: Vec<_> = req.input_ids.iter().map(|i| *i as usize).collect();

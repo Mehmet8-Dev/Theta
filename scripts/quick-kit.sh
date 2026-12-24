@@ -5,6 +5,7 @@ cd "$(dirname "$0")/.."
 output=${1:-Theta-Linux-x86_64.tar.gz}
 [[ $(uname -sm) == 'Linux x86_64' ]]
 cargo build --locked -p c2-server -p infer-cli -p worker-daemon
+cargo build --locked -p infer-model-manager --example c3 -p infer-inference --example c5
 npm --prefix apps/dashboard run build
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
@@ -14,6 +15,17 @@ for name in c2-server infer-cli worker-daemon; do
     strip --strip-debug -o "$root/bin/$name" "${CARGO_TARGET_DIR:-target}/debug/$name"
     chmod 755 "$root/bin/$name"
 done
+mkdir -p "$root"/{bin/examples,benchmarks/collectives,benchmarks/inference/{c5,c6}}
+for name in c3 c5; do
+    strip --strip-debug -o "$root/bin/examples/$name" "${CARGO_TARGET_DIR:-target}/debug/examples/$name"
+    chmod 755 "$root/bin/examples/$name"
+done
+cp benchmarks/collectives/run.py "$root/benchmarks/collectives/"
+cp benchmarks/inference/c5/run.py "$root/benchmarks/inference/c5/"
+cp benchmarks/inference/c6/{android,launch}.py "$root/benchmarks/inference/c6/"
+if [[ -n ${THETA_ANDROID_RANK:-} ]]; then
+    install -Dm755 "$THETA_ANDROID_RANK" "$root/bin/android/c5"
+fi
 cp theta theta_ops.py LICENSE "$root"
 git rev-parse HEAD > "$root/VERSION"
 cp docs/quick-start.md "$root/README.md"

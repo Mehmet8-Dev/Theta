@@ -1182,9 +1182,11 @@ name = "infer-collectives"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "infer-backend",
  "infer-coordinator",
  "infer-core",
  "infer-cpu",
+ "infer-device",
  "infer-protocol",
  "infer-tensor",
  "infer-transport",
@@ -1226,6 +1228,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "infer-device"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "infer-backend",
+ "infer-cpu",
+ "infer-cuda",
+ "infer-vulkan",
+]
+
+[[package]]
 name = "infer-discovery"
 version = "0.1.0"
 dependencies = [
@@ -1261,12 +1274,11 @@ dependencies = [
  "infer-collectives",
  "infer-core",
  "infer-cpu",
- "infer-cuda",
+ "infer-device",
  "infer-model-manager",
  "infer-protocol",
  "infer-tensor",
  "infer-transport",
- "infer-vulkan",
  "prost",
  "sha2",
  "tokio",
@@ -1388,6 +1400,7 @@ dependencies = [
  "infer-collectives",
  "infer-coordinator",
  "infer-core",
+ "infer-device",
  "infer-protocol",
  "infer-tensor",
  "infer-transport",

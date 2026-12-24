@@ -48,7 +48,7 @@ Uygulama kuruluysa kablosuz eşleştirme için `./theta add android` çalıştı
 
 ## Kapsam
 
-Bu paket worker yönetimini ve dağıtık hesaplama testlerini kurar. C6 yerel model API’si ayrı başlatılır. Bağlanan worker’lara GGUF işi otomatik atanmaz.
+Bu paket worker yönetimini ve dağıtık hesaplama testlerini kurar. C6 yerel model API’si için --model seçeneği gerekir. Bağlanan worker’lara GGUF işi otomatik atanmaz.
 
 ## Kalıcı Linux kurulumu
 
@@ -98,3 +98,40 @@ theta nodes
 ```
 
 Uygulama öncesi mevcut durum yedeklenir. Geri yükleme üyelikleri de eski tarihe döndürür. Yedekten sonra iptal ettiğin cihazların durumunu tekrar kontrol et.
+
+## GPU
+
+Worker açılışında `auto` önce CUDA 0, sonra Vulkan 0 ve son olarak GGML CPU dener. Açılış kontrolü altı küçük hesabı gerçek cihazda çalıştırır. Seçimi zorlamak için aşağıdaki komutlardan uygun olanı kullan. Açıkça seçilmiş GPU başarısız olursa işlem hata verir. `auto` desteklenmeyen veya hatalı cihazda CPU ile çalışabilir. Bu sıra bir hız ölçümü içermez.
+
+```sh
+./theta doctor --backend cuda:0
+./theta doctor --backend vulkan:0
+./theta up --backend cuda:0
+./theta add pc mehmet@192.168.1.21 --backend vulkan:0 --autostart
+```
+
+Sunucuyu başlatırken tek bir `up` komutu kullan. CPU için `--backend cpu`, başka bir GPU için `--backend vulkan:1` gibi bir dizin seç. Servisli kurulumda `./theta install --autostart --backend cuda:0` kullanılabilir. GPU başlatma sonucu `theta nodes` içindeki backends alanında görünür. Android'de Worker ekranında Oto, Vulkan veya CPU seç. Desteklenen fiziksel GPU ve sürücü gerekir. Yazılımsal Vulkan adaptörleri kullanılmaz.
+
+### Yerel model API’si
+
+Bu sürümde model yükleyici yalnız sabit Stories260K GGUF dosyasını kabul eder. Model pakete dahil değildir. OpenSSL komut satırı aracı gerekir. Depodaki benchmarks/inference/c1/check.sh betiği model dosyasını ve referans uygulamayı hazırlar.
+
+```sh
+./theta up --model /yol/model.gguf --backend cuda:0
+```
+
+Android seçilmediyse iki yerel hesaplama süreci başlar. Her ikisi de aynı GPU'yu seçebilir. Bu iki fiziksel cihaz anlamına gelmez. Yerel istemci API'si 127.0.0.1 üzerinde 18082 portunda çalışır. API anahtarı var/api-token dosyasındadır. Panel anahtarı ayrıdır. API anahtarını paylaşma. Bu anahtar yerel veritabanı yedeğine dahil değildir.
+
+### Android ile deneysel model paylaşımı
+
+Aşağıdaki örnekte IP adresini PC’nin LAN adresiyle, SERI_A değerini `adb devices` çıktısındaki yetkilendirilmiş ARM64 telefonla değiştir. Cihazlarda aynı güvenilir yerel ağ ve açık USB hata ayıklama gerekir. Komut kişisel verileri içerebilecek istem tokenlarını seçilen cihazlara gönderir. Yalnızca güvendiğin cihazları kullan.
+
+```sh
+./theta up 192.168.1.20 --model /yol/model.gguf --backend cuda:0 --android SERI_A --android-backend vulkan
+```
+
+En fazla üç telefon için `--android` seçeneğini tekrarla. Bu deney APK'dan bağımsızdır. ADB, her telefonun geçici dizinine ARM64 hesaplama programını, planı, o telefona ait ağırlık parçalarını ve deney kimliğini taşır. Süreç başlatma ve istek girdileri USB üzerinden gider. Süreçler arası tensorlar ve token onayları mTLS korumalı QUIC ile LAN üzerinden taşınır. PC’deki dinamik UDP portunun telefonlardan erişilebilir olması gerekir. USB'yi çalışma boyunca bağlı tut. Normal kapanışta dosyalar silinir. Kablo koparsa terminalde bildirilen geçici dizini kontrol et.
+
+APK ile katılan worker’lar matris, Reduce ve All-Reduce görevlerini alır. Panelden kayıtlı telefonların tamamı otomatik olarak model grubuna girmez. Android GPU’nun fiziksel kabulü bekliyor.
+
+Kaynak koddan ARM64 programını üretmek için NDK ve aarch64-linux-android hedefi kurulu ortamda `apps/mobile/build-arm64.sh` çalıştır. Linux paketini oluştururken `THETA_ANDROID_RANK` değerini Cargo hedef dizini altındaki aarch64-linux-android/release/examples/c5 dosyasına ayarla. APK için `THETA_APK` kullan. Android programı içermeyen kaynak güncellemelerinde bu deney kullanılamaz.

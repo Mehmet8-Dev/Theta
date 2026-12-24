@@ -21,7 +21,14 @@ impl Cache {
             len: 0,
         })
     }
-    pub(super) fn attend(&mut self, layer: usize, q: &[f32], k: &[f32], v: &[f32]) -> Vec<f32> {
+    pub(super) fn attend(
+        &mut self,
+        backend: &mut dyn Backend,
+        layer: usize,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+    ) -> Result<Vec<f32>> {
         let stride = self.capacity * WIDTH;
         let base = layer * 2 * stride;
         let (keys, values) = self.storage.data_mut()[base..base + 2 * stride].split_at_mut(stride);
@@ -29,7 +36,7 @@ impl Cache {
         let end = start + k.len();
         keys[start..end].copy_from_slice(k);
         values[start..end].copy_from_slice(v);
-        attention(q, &keys[..end], &values[..end], self.len)
+        attend(backend, q, &keys[..end], &values[..end], self.len, 8)
     }
     fn append(
         &mut self,

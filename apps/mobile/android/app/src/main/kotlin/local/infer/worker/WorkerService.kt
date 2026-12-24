@@ -15,14 +15,17 @@ class WorkerService : Service() {
         private var state = "paused"
         private var charging = true
         private var limit = 128
+        private var backend = "auto"
+        private var selected: String? = null
         var observer: ((String) -> Unit)? = null
         var active = false
             private set
 
         fun status(node: String?) = mapOf("node" to node, "running" to active,
-            "state" to state, "mib" to limit, "charging" to charging)
+            "backend" to backend, "selected" to selected, "state" to state, "mib" to limit, "charging" to charging)
 
-        fun launch(ctx: Context, chargingOnly: Boolean, mib: Int) {
+        fun launch(ctx: Context, chargingOnly: Boolean, mib: Int, preference: String) {
+            require(preference in setOf("cpu", "vulkan", "auto"))
             check(!active && mib in 32..512)
             val intent = Intent(ctx, WorkerService::class.java)
             val component = if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(intent)
@@ -30,6 +33,8 @@ class WorkerService : Service() {
             checkNotNull(component)
             charging = chargingOnly
             limit = mib
+            backend = preference
+            selected = null
             active = true
             state = "connecting"
         }
@@ -102,7 +107,7 @@ class WorkerService : Service() {
             if (charging && current.charging() != 1) {
                 end("power")
             } else {
-                val config = JSONObject(prefs.all).put("mib", limit)
+                val config = JSONObject(prefs.all).put("mib", limit).put("backend", backend)
                     .put("boot", UUID.randomUUID().toString().replace("-", ""))
                 check(current.start(config.toString()))
             }
@@ -113,6 +118,11 @@ class WorkerService : Service() {
     }
 
     private fun update(next: String) {
+        if (next.startsWith("backend=")) {
+            selected = next.substringAfter('=')
+            observer?.invoke(next)
+            return
+        }
         // Never keep the CPU awake just to wait for work.
         if (next == "prepared" || next == "running") {
             if (wake.isHeld) wake.release()

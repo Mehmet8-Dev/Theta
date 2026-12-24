@@ -1,13 +1,36 @@
 //! Deterministic F32 column gather and inner-axis SUM.
 use anyhow::{Context, Result, ensure};
+use infer_backend::{Backend, Kernel, Op, Projection};
 #[cfg(test)]
 use infer_coordinator::TENSOR_BUDGET;
 use infer_coordinator::{K, M, Mode, N, Program};
+use infer_device::Device;
 use infer_protocol::worker::v1::{GraphResult, Operator};
 use infer_tensor::{Layout, Pool, Tensor};
 use infer_transport::Channel;
 use sha2::{Digest, Sha256};
-use std::ops::Range;
+use std::{
+    ops::Range,
+    sync::{Arc, Mutex},
+};
+
+// Worker matrices arrive in K x N layout. Both GPU kernels consume packed N x K.
+fn multiply(device: &mut Device, pool: &Pool, x: &Tensor, w: &Tensor) -> Result<Vec<f32>> {
+    if !device.is_cpu() {
+        let (m, k) = x.layout().matrix()?;
+        let (wk, n) = w.layout().matrix()?;
+        ensure!(k == wk, "matrix shape mismatch");
+        let mut packed = Tensor::zeros(pool, Layout::contiguous(&[n, k])?)?;
+        for (i, &value) in w.data().iter().enumerate() {
+            packed.data_mut()[i % n * k + i / n] = value;
+        }
+        let _output = Tensor::zeros(pool, Layout::contiguous(&[m, n])?)?;
+        if let Some(y) = device.gpu(Projection::new(x.data(), packed.data(), k)?)? {
+            return Ok(y);
+        }
+    }
+    Ok(infer_cpu::matmul(pool, x, w)?.data().to_vec())
+}
 
 /// Only the local process harness can arm a checkpoint. The test kills the
 /// process after seeing the marker, so no timer has to race a small matrix.
@@ -27,7 +50,13 @@ fn values(mut seed: u32) -> impl Iterator<Item = f32> {
     })
 }
 
-fn local_product(pool: &Pool, x: &[f32], seed: u32, columns: Range<usize>) -> Result<Vec<f32>> {
+fn local_product(
+    device: &mut Device,
+    pool: &Pool,
+    x: &[f32],
+    seed: u32,
+    columns: Range<usize>,
+) -> Result<Vec<f32>> {
     let x = Tensor::from_slice(pool, Layout::contiguous(&[M, K])?, x)?;
     let mut w = Tensor::zeros(pool, Layout::contiguous(&[K, columns.len()])?)?;
     let weights = values(seed)
@@ -38,10 +67,16 @@ fn local_product(pool: &Pool, x: &[f32], seed: u32, columns: Range<usize>) -> Re
     for (v, (_, weight)) in w.data_mut().iter_mut().zip(weights) {
         *v = weight;
     }
-    Ok(infer_cpu::matmul(pool, &x, &w)?.data().to_vec())
+    multiply(device, pool, &x, &w)
 }
 
-fn partial(pool: &Pool, x: &[f32], seed: u32, inner: Range<usize>) -> Result<Vec<f32>> {
+fn partial(
+    device: &mut Device,
+    pool: &Pool,
+    x: &[f32],
+    seed: u32,
+    inner: Range<usize>,
+) -> Result<Vec<f32>> {
     let width = inner.len();
     let mut a = Tensor::zeros(pool, Layout::contiguous(&[M, width])?)?;
     for (dst, row) in a.data_mut().chunks_exact_mut(width).zip(x.chunks_exact(K)) {
@@ -57,9 +92,10 @@ fn partial(pool: &Pool, x: &[f32], seed: u32, inner: Range<usize>) -> Result<Vec
     }
     #[cfg(feature = "fault-injection")]
     checkpoint("matmul");
-    Ok(infer_cpu::matmul(pool, &a, &b)?.data().to_vec())
+    multiply(device, pool, &a, &b)
 }
 
+#[cfg(test)]
 fn reduce(
     count: usize,
     parts: impl IntoIterator<Item = (usize, Vec<f32>)>,
@@ -75,6 +111,15 @@ pub fn reduce_into(
     parts: impl IntoIterator<Item = (usize, Vec<f32>)>,
     y: &mut [f32],
 ) -> Result<()> {
+    reduce_with(None, count, parts, y)
+}
+
+pub fn reduce_with(
+    mut device: Option<&mut Device>,
+    count: usize,
+    parts: impl IntoIterator<Item = (usize, Vec<f32>)>,
+    y: &mut [f32],
+) -> Result<()> {
     ensure!(count > 0 && !y.is_empty(), "empty reduction");
     let mut slots = vec![None; count];
     for (rank, part) in parts {
@@ -85,7 +130,14 @@ pub fn reduce_into(
     }
     y.fill(0.);
     for slot in slots {
-        for (acc, value) in y.iter_mut().zip(slot.context("missing contribution")?) {
+        let part = slot.context("missing contribution")?;
+        if let Some(dev) = device.as_deref_mut() {
+            if let Some(sum) = dev.kernel(Kernel::new(Op::Add, y, &part)?)? {
+                y.copy_from_slice(&sum);
+                continue;
+            }
+        }
+        for (acc, value) in y.iter_mut().zip(part) {
             *acc += value;
             ensure!(acc.is_finite(), "non-finite sum");
         }
@@ -142,6 +194,7 @@ pub async fn execute(
     program: Program,
     plan_hash: [u8; 32],
     pool: Pool,
+    device: Arc<Mutex<Device>>,
 ) -> Result<GraphResult> {
     let link = channel.matrix_link().await?;
     let hub = program.rank == 0;
@@ -199,7 +252,10 @@ pub async fn execute(
                 // Both worker runtimes are multithreaded. Keep the native call
                 // inside this task so abort + join cannot detach its buffers.
                 shard = Some(tokio::task::block_in_place(|| {
-                    product(&pool, &x, seed, slice)
+                    let mut dev = device
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("device unavailable"))?;
+                    product(&mut dev, &pool, &x, seed, slice)
                 })?);
             }
             Operator::Gather => {
@@ -226,7 +282,13 @@ pub async fn execute(
                             checkpoint("reduce");
                         }
                     }
-                    let y = reduce(program.count, parts)?;
+                    let mut y = [0.; M * N];
+                    tokio::task::block_in_place(|| {
+                        let mut dev = device
+                            .lock()
+                            .map_err(|_| anyhow::anyhow!("device unavailable"))?;
+                        reduce_with(Some(&mut dev), program.count, parts, &mut y)
+                    })?;
                     report.max_abs_error = Some(verify(seed, &y)?);
                     report.output_sha256 = checksum(&y);
                     total = Some(y);
@@ -257,7 +319,9 @@ mod tests {
     fn reversed_shards_match_local_and_corruption_fails() {
         let pool = Pool::new(TENSOR_BUDGET);
         let x: Vec<_> = values(42).take(M * K).collect();
-        let shard = |cols: Range<usize>| local_product(&pool, &x, 42, cols).unwrap();
+        let shard = |cols: Range<usize>| {
+            local_product(&mut Device::new("cpu").unwrap(), &pool, &x, 42, cols).unwrap()
+        };
         let mut y = gather([(3..7, shard(3..7)), (0..3, shard(0..3))]).unwrap();
         assert!(verify(42, &y).is_ok());
         for (a, b) in y.iter().zip(shard(0..7)) {
@@ -294,11 +358,12 @@ mod tests {
         let pool = Pool::new(TENSOR_BUDGET);
         let x: Vec<_> = values(42).take(M * K).collect();
         for splits in [vec![0, 4, 8], vec![0, 3, 6, 8], vec![0, 2, 4, 6, 7, 8]] {
-            let parts = splits
-                .windows(2)
-                .enumerate()
-                .rev()
-                .map(|(i, w)| (i, partial(&pool, &x, 42, w[0]..w[1]).unwrap()));
+            let parts = splits.windows(2).enumerate().rev().map(|(i, w)| {
+                (
+                    i,
+                    partial(&mut Device::new("cpu").unwrap(), &pool, &x, 42, w[0]..w[1]).unwrap(),
+                )
+            });
             verify(42, &reduce(splits.len() - 1, parts).unwrap()).unwrap();
             assert_eq!(pool.usage().active_bytes, 0);
         }

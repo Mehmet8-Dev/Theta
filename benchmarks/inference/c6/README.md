@@ -41,10 +41,23 @@ Tek kullanıcı mesajı ham devam metni olarak işlenir. Birden fazla mesaj rol 
 
 Bu model kısa İngilizce hikâye tamamlama içindir. Araç çağrıları, kod modeli ve uzun bağlam yoktur. [Claude Code ağ geçidi](https://code.claude.com/docs/en/llm-gateway-protocol) için Messages metin alt kümesi hazırlandı. Claude Code ve agy ile uçtan uca uyumluluk henüz doğrulanmadı.
 
-Başlatıcı C3 ile ağırlıkları hazırlar ve bir günlük geçici test sertifikaları üretir. Her istek 2–4 yerel C5 CPU süreci açar. C2, çıktıyı doğrudan merkez süreçten alır. Kayıtlı worker-daemon ve Android worker’larına GGUF işi atama henüz açık. C2’nin üyelik kanalı bu deneydeki süreçlerden bağımsızdır.
+Başlatıcı C3 ile ağırlıkları hazırlar ve bir günlük geçici test sertifikaları üretir. Her istek 2–4 C5 süreci açar. CPU, CUDA ve Vulkan için tek seçim veya rank sırasına göre bir liste kullanılabilir. C2, çıktıyı doğrudan merkez süreçten alır. Kayıtlı worker-daemon ve Android worker’larına GGUF işi atama henüz açık. C2’nin üyelik kanalı bu deneydeki süreçlerden bağımsızdır.
 
 ```sh
 tests/integration/c2-restart.sh --api "$work/model.gguf"
 ```
 
 Test ayrı PostgreSQL ve etcd örnekleri açar. Web paneli kapalıyken üç süreçte iki yanıt biçimini, anahtar ayrımını, hata kodlarını, bağlantı kesilince kaynakların bırakılmasını, süreç kaybını ve yeniden denemeyi denetler.
+
+## GPU ve geçici Android grubu
+
+```sh
+python3 -B benchmarks/inference/c6/launch.py "$work/model.gguf" --ranks 3 --backend cuda:0,vulkan:0,cpu
+THETA_BACKEND=cuda:0,vulkan:0,cpu tests/integration/c2-restart.sh --api-android "$work/model.gguf"
+```
+
+İlk komut gerçek sürücüler gerektirir. İkinci komut iki ADB hedefini Linux üzerinde taklit eder, aynı model parçalarıyla gerçek hesaplama ve QUIC trafiği üretir. Telefon bağlamaz. AMP veya quantization kullanılmaz. Model F32 Stories260K ile sınırlıdır.
+
+[Android GPU deneyi](../../../docs/quick-start.md#gpu) için `--android SERI` ve `--hub PC_IP` kullan. Bu seçimde 0 numaralı süreç bilgisayardadır. Kalan her süreç için bir Android ARM64 hedefi gerekir. CLI her cihazın geçici dosyalarını ayrı tutar. USB bağlantısı koparsa cihaz tarafındaki süreç kendi süre sınırına kadar çalışabilir. Yerel model API’si yalnız loopback üzerinde kalır.
+
+GPU sürücüsü her çağrıdan sonra sonuçları ana belleğe döndürür. Kuyruk, sürücü ve bağlamın ek bellek maliyeti tensor havuzu sayacına dahil değildir. Otomatik seçim hız garantisi vermez. PTX dosyasını yeniden üretmek için libnvrtc.so.12 (12.4.127) ile `python3 backends/cuda/compile.py` çalıştır.

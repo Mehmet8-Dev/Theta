@@ -1,4 +1,4 @@
-"""Distributed CPU generation, with local C3 staging and fresh authenticated QUIC links."""
+"""Distributed generation, with local C3 staging and fresh authenticated QUIC links."""
 import argparse
 import hashlib
 import json

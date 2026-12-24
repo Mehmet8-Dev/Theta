@@ -46,8 +46,15 @@ fn bytes(key: &str, default: u64) -> Result<u64> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
+    if let [command, backend] = args.as_slice() {
+        if command == "--probe" {
+            let device = infer_worker::Device::new(backend)?;
+            println!("{}", device.name());
+            return Ok(());
+        }
+    }
     let [addr, path] = args.as_slice() else {
-        anyhow::bail!("worker-daemon IP:port WORKER.pem")
+        anyhow::bail!("worker-daemon IP:port WORKER.pem | --probe BACKEND")
     };
     let cred = Credentials::read(Path::new(path))?;
     let node = NodeId::try_from(hex::decode(cred.node_id()?)?.as_slice())?;
@@ -61,7 +68,10 @@ async fn main() -> Result<()> {
             .connect_timeout(Duration::from_secs(5))
             .tls_config(tls)?;
     let limit = bytes("WORKER_LIMIT_MIB", 256)?;
+    let device =
+        infer_worker::Device::logged(&env::var("THETA_BACKEND").unwrap_or_else(|_| "auto".into()))?;
     let worker = Worker {
+        device: std::sync::Arc::new(std::sync::Mutex::new(device)),
         platform: Desktop {
             pem,
             hub: env::var("WORKER_QUIC_ADDR")

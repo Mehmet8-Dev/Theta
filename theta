@@ -2,6 +2,7 @@
 """Theta Linux kit and source-tree launcher. Uses the existing C2 enrollment protocol."""
 import argparse
 from contextlib import contextmanager
+import http.client
 import ipaddress
 import json
 import os
@@ -85,7 +86,7 @@ def selected_ip(value):
 
 
 @contextmanager
-def child(cmd, **kwargs):
+def child(cmd, *, shutdown_timeout=3, **kwargs):
     proc = sp.Popen(cmd, **kwargs)
     try:
         yield proc
@@ -93,7 +94,7 @@ def child(cmd, **kwargs):
         if proc.poll() is None:
             proc.terminate()
             try:
-                proc.wait(3)
+                proc.wait(shutdown_timeout)
             except sp.TimeoutExpired:
                 proc.kill()
                 proc.wait()
@@ -141,20 +142,65 @@ def local_worker():
 
 def up(args):
     ip = selected_ip(args.ip)
+    check(not args.android or (args.model and not ip.startswith("127.")), "--android için --model ve LAN adresi gerekli.")
+    if args.model:
+        if args.android:
+            check(shutil.which("adb"), "ADB gerekli.")
+            check((BIN / "android/c5" if KIT else BIN.parent / "aarch64-linux-android/release/examples/c5").is_file(),
+                  "Android ARM64 c5 eksik. GPU paketini veya ARM64 derlemesini kullanın.")
+        check(args.model.is_file() and shutil.which("openssl"), "Model dosyası ve openssl gerekli.")
+        check(len(set(args.android)) == len(args.android) <= 3, "En fazla üç farklı Android cihazı seçin.")
     DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
     if not KIT:
         sp.run(["cargo", "build", "--locked", "-p", "c2-server", "-p", "infer-cli",
                 "-p", "worker-daemon"], cwd=ROOT, check=True)
+        if args.model:
+            sp.run(["cargo", "build", "--locked", "-p", "infer-model-manager", "--example", "c3",
+                    "-p", "infer-inference", "--example", "c5"], cwd=ROOT, check=True)
         if not (ROOT / "apps/dashboard/dist/index.html").is_file():
             for command in (["ci"], ["run", "build"]):
                 sp.run(["npm", "--prefix", "apps/dashboard", *command], cwd=ROOT, check=True)
+    backend = ops.backend(args.backend or os.getenv("THETA_BACKEND", "auto"))
+    if backend != "auto":
+        sp.run([WORKER, "--probe", backend], check=True, env=public_env(), timeout=30)
     env = server_env(True)
     if not os.getenv("DATABASE_URL"):
         sp.run([*COMPOSE, "up", "-d", "--wait", "--wait-timeout", "90"],
                env={**public_env(), "POSTGRES_PASSWORD": secret("postgres-password", False)}, check=True)
     env.update(C2_WEB_TOKEN=secret("operator", True), C2_GRPC_ADDR=ip + ":18444",
                C2_DASHBOARD=str(ROOT / "apps/dashboard/dist"))
-    with child([C2], env=env, cwd=ROOT) as server:
+    command = [C2]
+    if args.model:
+        env["C2_API_TOKEN"] = secret("api-token", True)
+        choices = [backend] + [args.android_backend] * len(args.android)
+        command = [sys.executable, "-B", ROOT / "benchmarks/inference/c6/launch.py",
+                   args.model.resolve(), "--backend", ",".join(choices)]
+        if args.android:
+            command.extend(["--hub", ip])
+            for serial in args.android:
+                command.extend(["--android", serial])
+
+    with child(command, env=env, cwd=ROOT, shutdown_timeout=20 if args.android else 4) as server:
+        if args.model:
+            port = int(env.get("C2_API_PORT", 18082))
+            deadline = time.monotonic() + (240 if args.android else 45)
+            # The control socket can be ready before rank initialization finishes.
+            while time.monotonic() < deadline:
+                check(server.poll() is None, "Model veya backend başlatılamadı.")
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                try:
+                    conn.request("GET", "/v1/models")
+                    response = conn.getresponse()
+                    if response.status == 401 and b"authentication_error" in response.read(1024):
+                        print(f"API http://127.0.0.1:{port} · Anahtar {DATA/'api-token'}", flush=True)
+                        break
+                except (OSError, http.client.HTTPException):
+                    pass
+                finally:
+                    conn.close()
+                time.sleep(.25)
+            else:
+                raise RuntimeError("Model API başlatma süresi doldu.")
         for _ in range(120):
             check(server.poll() is None, "C2 başlatılamadı.")
             if (DATA / "control.sock").is_socket() and sp.run(
@@ -167,7 +213,7 @@ def up(args):
         (DATA / "server-ip").write_text(ip + "\n")
         local_worker()
         with child([WORKER, ip + ":18444", DATA / "worker.pem"],
-                   env={**public_env(), "WORKER_QUIC_ADDR": ip + ":19444"}) as worker:
+                   env={**public_env(), "THETA_BACKEND": backend, "WORKER_QUIC_ADDR": ip + ":19444"}) as worker:
             print(f"Theta {ip} · Panel http://127.0.0.1:{env.get('C2_WEB_PORT', '18081')} · Anahtar {DATA/'operator'}",
                   flush=True)
             while server.poll() is None and worker.poll() is None:
@@ -178,10 +224,11 @@ def up(args):
 def pc(args, ip):
     check(re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.@-]*", args.host), "Geçersiz SSH hedefi.")
     ssh = ["ssh", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=8", args.host]
+    backend = ops.backend(getattr(args, "backend", None) or "auto")
     if args.command == "connect":
         if args.autostart:
-            return remote_service(ssh, ip)
-        run_remote(ssh, ip)
+            return remote_service(ssh, ip, backend)
+        run_remote(ssh, ip, backend)
     # Upload only worker tools. Never copy the controller directory or existing keys.
     setup = ('set -eu; umask 077; test "$(uname -sm)" = "Linux x86_64"; '
              'mkdir -p "$HOME/.local/share/theta"; cd "$HOME/.local/share/theta"; '
@@ -195,13 +242,13 @@ def pc(args, ip):
         sp.run([*ssh, setup], stdin=bundle, env=public_env(), timeout=180, check=True)
     pair(ip, [*ssh, REMOTE + "./infer-cli pair - worker.pem 2>&1"])
     if getattr(args, "autostart", False):
-        return remote_service(ssh, ip)
-    run_remote(ssh, ip)
+        return remote_service(ssh, ip, backend)
+    run_remote(ssh, ip, backend)
 
 
-def remote_service(ssh, ip):
+def remote_service(ssh, ip, backend="auto"):
     body = ops.unit("%h/.local/share/theta/worker-daemon",
-                    f"{ip}:18444 %h/.local/share/theta/worker.pem", "worker")
+                    f"{ip}:18444 %h/.local/share/theta/worker.pem", "worker", backend)
     setup = ('set -eu; cd "$HOME/.local/share/theta"; test -s worker.pem; umask 077; '
              'loginctl enable-linger "$(id -u)"; mkdir -p "$HOME/.config/systemd/user"; '
              'cat > "$HOME/.config/systemd/user/theta-worker.service"; '
@@ -209,10 +256,10 @@ def remote_service(ssh, ip):
     sp.run([*ssh, setup], input=body.encode(), env=public_env(), check=True)
 
 
-def run_remote(ssh, ip):
+def run_remote(ssh, ip, backend):
     print("Worker bu SSH oturumu boyunca çalışacak. Durdurmak için Ctrl+C.", flush=True)
     print(f"Tekrar başlatmak için ikinci PC'de: cd ~/.local/share/theta && ./worker-daemon {ip}:18444 worker.pem", flush=True)
-    os.execvpe("ssh", ["ssh", "-tt", *ssh[1:], REMOTE + f"exec ./worker-daemon {ip}:18444 worker.pem"], public_env())
+    os.execvpe("ssh", ["ssh", "-tt", *ssh[1:], REMOTE + f"exec env THETA_BACKEND={backend} ./worker-daemon {ip}:18444 worker.pem"], public_env())
 
 
 def usb_invite(ip, adb):
@@ -289,9 +336,15 @@ def main():
     parser = argparse.ArgumentParser(description="Theta · Yerel küme kurulumu ve katılım")
     commands = parser.add_subparsers(dest="command", required=True)
     ops.configure(commands)
-    commands.add_parser("up", help="C2 ve yerel worker başlat").add_argument("ip", nargs="?")
+    start = commands.add_parser("up", help="C2 ve yerel worker başlat")
+    start.add_argument("ip", nargs="?")
+    ops.backend_option(start)
+    start.add_argument("--model", type=Path, help="Stories260K GGUF ile yerel API aç")
+    start.add_argument("--android", action="append", default=[], metavar="SERI", help="ADB ile geçici model katılımcısı")
+    start.add_argument("--android-backend", choices=["vulkan", "auto", "cpu"], default="auto")
     add = commands.add_parser("add", help="Cihaz ekle").add_subparsers(dest="kind", required=True)
     desktop = add.add_parser("pc")
+    ops.backend_option(desktop)
     desktop.add_argument("--autostart", action="store_true")
     desktop.add_argument("host", help="kullanıcı@PC_IP (doğrulanmış SSH)")
     phone = add.add_parser("android")
@@ -301,6 +354,7 @@ def main():
     targets.add_argument("--all", action="store_true", help="Tüm yetkili USB cihazlarını sırayla ekle")
     targets.add_argument("--serial", action="append", help="ADB cihaz seri numarası, --usb içerir")
     connect = commands.add_parser("connect", help="Eşleşmiş PC worker’ı başlat")
+    ops.backend_option(connect)
     connect.add_argument("host")
     connect.add_argument("--autostart", action="store_true")
     commands.add_parser("nodes", help="Worker listesini göster")

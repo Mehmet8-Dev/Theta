@@ -21,30 +21,10 @@ fn project(backend: &mut dyn Backend, x: &[f32], weights: &[f32], k: usize) -> R
     Ok(y)
 }
 
-fn norm(x: &[f32], w: &[f32]) -> Vec<f32> {
-    let mut y = x.to_vec();
-    for row in y.chunks_exact_mut(64) {
-        let scale = (row.iter().map(|v| v * v).sum::<f32>() / 64. + 1e-5)
-            .sqrt()
-            .recip();
-        for (v, a) in row.iter_mut().zip(w) {
-            *v *= scale * a;
-        }
-    }
-    y
-}
+mod ops;
+use ops::{add, attend, norm, rope, swiglu};
 
-fn rope(x: &mut [f32], width: usize, offset: usize) {
-    for (pos, row) in x.chunks_exact_mut(width).enumerate() {
-        for (i, pair) in row.chunks_exact_mut(2).enumerate() {
-            let (s, c) = ((pos + offset) as f32 * 10000f32.powf(-((i % 4) as f32) / 4.)).sin_cos();
-            let (a, b) = (pair[0], pair[1]);
-            pair[0] = a * c - b * s;
-            pair[1] = a * s + b * c;
-        }
-    }
-}
-
+#[cfg(test)]
 fn attention(q: &[f32], k: &[f32], v: &[f32], offset: usize) -> Vec<f32> {
     grouped_attention(q, k, v, offset, 8)
 }
@@ -105,38 +85,29 @@ fn forward(
     for layer in 0..5 {
         generation::check_cancel(cancel)?;
         let w = |name: &str| model.weight(&format!("blk.{layer}.{name}"));
-        let a = norm(&x, w("attn_norm")?);
+        let a = norm(backend, &x, w("attn_norm")?)?;
         let mut q = project(backend, &a, w("attn_q")?, 64)?;
         let mut k = project(backend, &a, w("attn_k")?, 64)?;
         let v = project(backend, &a, w("attn_v")?, 64)?;
-        rope(&mut q, 64, offset);
-        rope(&mut k, 32, offset);
+        rope(backend, &mut q, 64, offset)?;
+        rope(backend, &mut k, 32, offset)?;
         let att = match cache.as_deref_mut() {
-            Some(c) => c.attend(layer, &q, &k, &v),
-            None => attention(&q, &k, &v, 0),
+            Some(c) => c.attend(backend, layer, &q, &k, &v)?,
+            None => attend(backend, &q, &k, &v, 0, 8)?,
         };
-        for (r, b) in x
-            .iter_mut()
-            .zip(project(backend, &att, w("attn_output")?, 64)?)
-        {
-            *r += b;
-        }
+        let part = project(backend, &att, w("attn_output")?, 64)?;
+        add(backend, &mut x, &part)?;
         observe(2 * layer, &x)?;
-        let a = norm(&x, w("ffn_norm")?);
+        let a = norm(backend, &x, w("ffn_norm")?)?;
         let mut gate = project(backend, &a, w("ffn_gate")?, 64)?;
-        for (g, u) in gate.iter_mut().zip(project(backend, &a, w("ffn_up")?, 64)?) {
-            *g = *g / (1. + (-*g).exp()) * u;
-        }
-        for (r, b) in x
-            .iter_mut()
-            .zip(project(backend, &gate, w("ffn_down")?, 172)?)
-        {
-            *r += b;
-        }
+        let up = project(backend, &a, w("ffn_up")?, 64)?;
+        swiglu(backend, &mut gate, &up)?;
+        let down = project(backend, &gate, w("ffn_down")?, 172)?;
+        add(backend, &mut x, &down)?;
         ensure!(x.iter().all(|v| v.is_finite()), "nonfinite layer {layer}");
         observe(2 * layer + 1, &x)?;
     }
-    let last = norm(&x[x.len() - 64..], model.weight("output_norm")?);
+    let last = norm(backend, &x[x.len() - 64..], model.weight("output_norm")?)?;
     project(backend, &last, model.weight("output")?, 64)
 }
 

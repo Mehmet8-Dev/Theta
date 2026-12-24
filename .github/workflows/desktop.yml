@@ -7,7 +7,7 @@ on:
       - 'infrastructure/desktop/**'
       - 'apps/worker-daemon/**'
       - 'apps/cli/**'
-      - 'backends/ggml/**'
+      - 'backends/**'
       - 'crates/**'
       - 'Cargo.lock'
 permissions:

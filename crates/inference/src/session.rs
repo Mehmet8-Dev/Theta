@@ -1,5 +1,6 @@
 use super::*;
-use anyhow::{Context, bail};
+#[cfg(test)]
+use anyhow::bail;
 
 pub struct Session {
     backend: Box<dyn Backend>,
@@ -7,52 +8,15 @@ pub struct Session {
     pub warnings: Vec<String>,
 }
 
-fn open(name: &str) -> Result<Box<dyn Backend>> {
-    let (kind, index) = name.split_once(':').unwrap_or((name, "0"));
-    let index = index.parse::<u16>()? as usize;
-    let mut backend = match kind {
-        "cpu" if index == 0 => return Ok(Box::new(Cpu::default())),
-        "cuda" => infer_cuda::open(index)?,
-        "vulkan" => infer_vulkan::open(index)?,
-        _ => bail!("unknown backend {name}"),
-    };
-    let probe = project(
-        backend.as_mut(),
-        &[1., 2., 3., 4.],
-        &[1., 0., 0., 1., 1., 1.],
-        2,
-    )?;
-    ensure!(
-        probe == [1., 2., 3., 3., 4., 7.],
-        "GPU projection self-test failed"
-    );
-    Ok(backend)
-}
-
 impl Session {
-    /// Explicit selections are strict. Only auto can retry on CPU.
     pub fn new(name: &str) -> Result<Self> {
-        let mut warnings = Vec::new();
-        let allow_fallback = name == "auto";
-        let candidates: &[&str] = if allow_fallback {
-            &["cuda", "vulkan", "cpu"]
-        } else {
-            &[name]
-        };
-        for &candidate in candidates {
-            match open(candidate).with_context(|| format!("opening {candidate}")) {
-                Ok(backend) => {
-                    return Ok(Self {
-                        backend,
-                        allow_fallback,
-                        warnings,
-                    });
-                }
-                Err(e) if allow_fallback => warnings.push(format!("{e:#}")),
-                Err(e) => return Err(e),
-            }
-        }
-        bail!("no available backend")
+        let device = infer_device::Device::new(name)?;
+        let (backend, allow_fallback, warnings) = device.into_parts();
+        Ok(Self {
+            backend,
+            allow_fallback,
+            warnings,
+        })
     }
     pub fn name(&self) -> &str {
         self.backend.name()

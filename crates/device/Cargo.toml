@@ -1,0 +1,17 @@
+[package]
+name = "infer-device"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+infer-backend = { path = "../backend" }
+anyhow = "1"
+infer-cuda = { path = "../../backends/cuda" }
+infer-vulkan = { path = "../../backends/vulkan" }
+infer-cpu = { path = "../../backends/cpu" }

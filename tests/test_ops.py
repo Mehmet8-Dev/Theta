@@ -13,6 +13,14 @@ ops = cli["ops"]
 
 
 class Operations(unittest.TestCase):
+    def test_backend_option_for_remote_process(self):
+        for name in ("cuda:0","auto","cpu","vulkan:1"):
+            self.assertEqual(ops.backend(name),name)
+            self.assertIn(f"Environment=THETA_BACKEND={name}\n", ops.unit("/bin/true","","test",name))
+        for name in ("cuda:-1","cpu;echo","auto\nExecStart=x","vulkan:65536"):
+            with self.assertRaises(ValueError):
+                ops.backend(name)
+
     def test_batch_usb(self):
         devices = """List of devices attached
 one device usb:1

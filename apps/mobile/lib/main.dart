@@ -189,6 +189,8 @@ class _WorkerPageState extends State<WorkerPage> {
   static const bridge = MethodChannel('local.infer.worker/v1');
   bool worker = false, charging = true, running = false, busy = false;
   int limit = 128;
+  String backend = 'auto';
+  String? selected;
   String? node;
   String state = 'paused';
   final invite = TextEditingController();
@@ -215,7 +217,12 @@ class _WorkerPageState extends State<WorkerPage> {
       }
       if (call.method == 'event' && mounted) {
         setState(() {
-          state = call.arguments as String;
+          final event = call.arguments as String;
+          if (event.startsWith('backend=')) {
+            selected = event.substring(8);
+            return;
+          }
+          state = event;
           if (['paused', 'power', 'error'].contains(state)) running = false;
         });
       }
@@ -229,6 +236,8 @@ class _WorkerPageState extends State<WorkerPage> {
         state = snapshot['state'] as String;
         charging = snapshot['charging'] as bool;
         limit = snapshot['mib'] as int;
+        backend = snapshot['backend'] as String? ?? 'auto';
+        selected = snapshot['selected'] as String?;
       });
       final usb = snapshot['usbInvite'] as String?;
       if (usb != null) confirmUsb(usb);
@@ -295,9 +304,11 @@ class _WorkerPageState extends State<WorkerPage> {
         state = 'paused';
       } else if (action == 'start') {
         running = true;
+        selected = null;
         state = 'connecting';
         await bridge.invokeMethod<bool>('start', {
           'mib': limit,
+          'backend': backend,
           'charging': charging,
         });
       } else {
@@ -468,6 +479,36 @@ class _WorkerPageState extends State<WorkerPage> {
                                   ? null
                                   : (v) => setState(() => charging = v),
                             ),
+                            Text(
+                              running && selected != null
+                                  ? 'Hesaplama · ${selected!.startsWith("vulkan")
+                                        ? "Vulkan GPU"
+                                        : selected == "cpu:ggml"
+                                        ? "CPU"
+                                        : "Kullanılamıyor"}'
+                                  : 'Hesaplama',
+                            ),
+                            const SizedBox(height: 8),
+                            SegmentedButton<String>(
+                              showSelectedIcon: false,
+                              segments: const [
+                                ButtonSegment(
+                                  value: 'auto',
+                                  label: Text('Oto'),
+                                ),
+                                ButtonSegment(
+                                  value: 'vulkan',
+                                  label: Text('Vulkan'),
+                                ),
+                                ButtonSegment(value: 'cpu', label: Text('CPU')),
+                              ],
+                              selected: {backend},
+                              onSelectionChanged: locked
+                                  ? null
+                                  : (values) =>
+                                        setState(() => backend = values.single),
+                            ),
+                            const SizedBox(height: 16),
                             Text('Aktarım belleği · $limit MiB'),
                             Slider(
                               value: limit.toDouble(),

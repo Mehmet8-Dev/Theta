@@ -162,7 +162,14 @@ async fn run(bridge: Arc<Bridge>, v: serde_json::Value) -> Result<()> {
         .with_client_cert_resolver(resolver.clone());
     config.alpn_protocols.push(b"h2".to_vec());
     let tls = TlsConnector::from(Arc::new(config));
+    let selection = v["backend"].as_str().unwrap_or("auto");
+    anyhow::ensure!(
+        matches!(selection, "auto" | "vulkan" | "cpu"),
+        "invalid Android backend"
+    );
+    let device = tokio::task::block_in_place(|| infer_worker::Device::new(selection))?;
     let worker = Worker {
+        device: Arc::new(Mutex::new(device)),
         platform: Android {
             bridge: bridge.clone(),
             resolver,

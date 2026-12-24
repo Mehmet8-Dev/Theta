@@ -9,13 +9,13 @@
 | Seçim | Kapsam |
 |---|---|
 | cpu | Tek iş parçacıklı GGML. |
-| cuda:0 | Linux x86-64 üzerinde NVIDIA sürücüsü, cudarc ve gömülü PTX. Derleme için nvcc gerekmez. |
+| cuda:0 | Linux ve Windows x86-64 üzerinde NVIDIA sürücüsü, cudarc ve gömülü PTX. Derleme için nvcc gerekmez. |
 | vulkan:0 | wgpu Vulkan ve WGSL. Ayrık ve entegre GPU’lar sıralanır. Yazılım adaptörleri dışlanır. |
 | auto | Önce CUDA 0, sonra Vulkan 0 denenir. İkisi de kullanılamazsa CPU seçilir. |
 
 Dizin sıfırdan başlar. Cihaz numarası verilmezse 0 kullanılır. Otomatik sıra performans tahmini yapmaz. GPU açılışında dikdörtgen bir çarpımın altı çıktısı denetlenir. Açık cihaz seçimi başarısız olursa hata döner. Otomatik modda GPU hesaplama hatası dönerse kısmi sonuç atılır ve tüm girdi CPU üzerinde bir kez yeniden hesaplanır. Uyarılar oturumda saklanır. Süreci sonlandıran sürücü arızaları bu mekanizmanın dışındadır.
 
-`infer-backend` X[m,k] ve W[n,k] için X × Wᵀ hesaplatır. C1 sınırları m ≤ 128, n ve k ≤ 512. Beş katmanın Q/K/V, attention çıkışı ve FFN gate/up/down çarpımları ile son sözlük projeksiyonu toplam 36 çağrıdır. GPU yolları kendi çekirdeklerini kullanır. Her çağrı girdileri cihaza aktarır ve sonucu ana belleğe geri alır. Vulkan oturum tamponlarını tekrar kullanır. RMSNorm, RoPE, attention skorları, aktivasyon ve residual işlemleri CPU üzerinde kalır. Bu çalışma yerel inference örneğini kapsar. Dağıtık worker ve Flutter uygulamasının backend seçimi değişmedi.
+`infer-backend` X[m,k] ve W[n,k] için X × Wᵀ hesaplatır. C1 sınırları m ≤ 128, n ve k ≤ 512. Beş katmanın Q/K/V, attention çıkışı ve FFN gate/up/down çarpımları ile son sözlük projeksiyonu toplam 36 çağrıdır. GPU yolları kendi çekirdeklerini kullanır. Her çağrı girdileri cihaza aktarır ve sonucu ana belleğe geri alır. Vulkan oturum tamponlarını tekrar kullanır. RMSNorm, RoPE dönüşümü, nedensel GQA, SwiGLU, residual ve toplama artık GPU üzerinde de çalışır. Konum katsayıları, KV depolama ve token örnekleme ana bellekte kalır. [Worker ve dağıtık model çalıştırma](../../../docs/quick-start.md#gpu) ortak cihaz seçimini kullanır.
 
 ## Linux
 
