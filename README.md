@@ -8,6 +8,8 @@ Bir PC ile üç Android telefon ve bir tableti aynı yerel ağda kullanan, GGML 
 
 ## Başlangıç
 
+[Hızlı kurulum](docs/quick-start.md) ile `./theta up` çalıştır. Yeni PC için `./theta add pc kullanıcı@IP`, Android için `./theta add android` veya `./theta add android --usb` kullan.
+
 [PostgreSQL, etcd ve C2 çalıştırma kılavuzu](infrastructure/docker/README.md) yerel kurulum ve yeniden başlatma adımlarını içerir. [A3 cihaz keşfi ve eşleştirme](docs/protocol/enrollment.md) PC üzerinde ayrı bir yönetim komutuyla çalışır.
 
 | Soru | Belge |

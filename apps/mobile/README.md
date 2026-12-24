@@ -22,3 +22,5 @@ Android 13 ve üzerinde bildirim izni istenir. İzin verilirse bildirimdeki Durd
 İşletim sistemi güç ve ağ kısıtlamaları bağlantıyı geciktirebilir. Kullanıcı zorla durdurduğunda veya işletim sistemi süreci sonlandırdığında otomatik yeniden başlatma yoktur. Yeniden katılmak için Başlat’a dokun. Play dağıtımında [specialUse beyanı](https://developer.android.com/develop/background-work/services/fgs/service-types#special-use) incelenmelidir.
 
 Fiziksel kabul bekliyor. Test cihazında ana ekran, ekran kilidi, son uygulamalardan kaldırma ve yeniden açma sırasında C2’de aynı worker oturumunun sürdüğünü kontrol et. Bildirimden durdurma, uygulamadan durdurma ve güç kesilmesi sonrasında bağlantının kapandığını ayrıca doğrula.
+
+[CLI ile Android kurulumu](../../docs/quick-start.md) terminal QR veya USB üzerinden de yapılabilir.

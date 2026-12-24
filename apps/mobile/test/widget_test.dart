@@ -109,4 +109,44 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.getCenter(label), before);
   });
+
+  for (final accept in [false, true]) {
+    testWidgets('USB pairing requires an explicit phone decision ($accept)', (
+      tester,
+    ) async {
+      const channel = MethodChannel('local.infer.worker/v1');
+      const invitation =
+          '{"v":1,"address":"192.168.1.20:18443","code":"PRIVATE"}';
+      final calls = <String>[];
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (
+        call,
+      ) async {
+        calls.add(call.method);
+        if (call.method == 'status') {
+          return {
+            'node': null,
+            'running': false,
+            'state': 'paused',
+            'charging': true,
+            'mib': 128,
+            'usbInvite': invitation,
+          };
+        }
+        expect(call.method, 'pair');
+        expect(call.arguments, invitation);
+        return 'test-node';
+      });
+      await tester.pumpWidget(
+        MaterialApp(theme: workerTheme(), home: const WorkerPage()),
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('192.168.1.20'), findsOneWidget);
+      expect(find.textContaining('PRIVATE'), findsNothing);
+      expect(calls, ['status']);
+      await tester.tap(find.text(accept ? 'Katıl' : 'Vazgeç'));
+      await tester.pumpAndSettle();
+      expect(calls, ['status', if (accept) 'pair']);
+      expect(find.text('Başlat'), accept ? findsOneWidget : findsNothing);
+    });
+  }
 }

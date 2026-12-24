@@ -102,6 +102,26 @@ class MainActivity : FlutterActivity() {
         }, 3500)
     }
 
+    // ADB writes to this app's private cache through run-as on debug devices.
+    // Never accept credentials from extras on the exported launcher activity.
+    private fun takeUsbInvite(): String? {
+        if (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE == 0) return null
+        val file = File(cacheDir, "theta.invite.json")
+        if (!file.isFile) return null
+        return try {
+            if (WorkerService.active || pairing || file.length() !in 1L..16384L ||
+                System.currentTimeMillis() - file.lastModified() !in 0L..120000L) null
+            else file.readText()
+        } finally {
+            file.delete()
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        takeUsbInvite()?.let { channel.invokeMethod("usbInvite", it) }
+    }
+
     override fun configureFlutterEngine(engine: FlutterEngine) {
         super.configureFlutterEngine(engine)
         channel = MethodChannel(engine.dartExecutor.binaryMessenger, "local.infer.worker/v1")
@@ -110,7 +130,8 @@ class MainActivity : FlutterActivity() {
             try {
                 when (call.method) {
                     "discover" -> discover(result)
-                    "status" -> result.success(WorkerService.status(prefs.getString("node", null)))
+                    "status" -> result.success(WorkerService.status(prefs.getString("node", null)) +
+                        ("usbInvite" to takeUsbInvite()))
                     "pair" -> {
                         check(!pairing && !WorkerService.active)
                         val doc = JSONObject(call.arguments as String)

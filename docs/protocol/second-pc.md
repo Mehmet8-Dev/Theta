@@ -37,3 +37,5 @@ Aşağıdaki IP’yi ilk PC’nin adresiyle değiştir. Sonraki bağlantılarda 
 Terminal açık kaldıkça worker çalışır. Ctrl+C ile durdurabilirsin. Panelde yeni kimliğin Hazır görünmesini bekle. İki PC ile ilk deneme için ağ testi seç, ilk PC’yi merkez yap ve QUIC adresine 192.168.1.20:19444 yaz. 8 KiB ve 5 tur ile planı hazırla ve başlat.
 
 Bu üyelik ağ testi, matris çarpımı, Reduce ve All-Reduce için kullanılabilir. C6 metin API’si henüz kayıtlı PC’lere GGUF işi göndermiyor.
+
+SSH erişimi varsa [CLI ile tek komutta kurulum](../quick-start.md) kullanabilirsin.

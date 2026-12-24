@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Build fresh binaries and publish only the allowlisted runtime files.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+output=${1:-Theta-Linux-x86_64.tar.gz}
+[[ $(uname -sm) == 'Linux x86_64' ]]
+cargo build --locked -p c2-server -p infer-cli -p worker-daemon
+npm --prefix apps/dashboard run build
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+root=$stage/theta
+mkdir -p "$root"/{bin,apps/dashboard,infrastructure/docker}
+for name in c2-server infer-cli worker-daemon; do
+    strip --strip-debug -o "$root/bin/$name" "${CARGO_TARGET_DIR:-target}/debug/$name"
+    chmod 755 "$root/bin/$name"
+done
+cp theta LICENSE "$root"
+cp docs/quick-start.md "$root/README.md"
+cp infrastructure/docker/compose.yaml "$root/infrastructure/docker/"
+cp -r apps/dashboard/dist "$root/apps/dashboard/"
+if [[ -n ${THETA_APK:-} ]]; then cp "$THETA_APK" "$root/Theta.apk"; fi
+tar -czf "$output" -C "$stage" theta

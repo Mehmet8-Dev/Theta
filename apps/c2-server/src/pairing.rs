@@ -30,7 +30,7 @@ impl Files {
 
 pub async fn run(url: &str, args: &[String]) -> Result<()> {
     let [operation, value] = args else {
-        bail!("c2-server pair IP:port | renew IP:port | revoke NODE_ID")
+        bail!("c2-server pair IP:port | pair-qr IP:port | renew IP:port | revoke NODE_ID")
     };
     let db = Store::open(url).await?;
     if operation == "revoke" {
@@ -38,7 +38,7 @@ pub async fn run(url: &str, args: &[String]) -> Result<()> {
         return Ok(());
     }
     ensure!(
-        matches!(operation.as_str(), "pair" | "renew"),
+        matches!(operation.as_str(), "pair" | "pair-qr" | "renew"),
         "invalid operation"
     );
     let renewal = operation == "renew";
@@ -67,14 +67,22 @@ pub async fn run(url: &str, args: &[String]) -> Result<()> {
     };
     let mut invite = Invitation::new()?;
     let text = invite.encode(&ca.cert, addr)?;
-    let svg = qrcode::QrCode::new(text.as_bytes())?
-        .render::<qrcode::render::svg::Color>()
-        .build();
+    let qr = qrcode::QrCode::new(text.as_bytes())?;
     let mut files = Files(vec![]);
-    let stem = random::<8>()?;
-    files.add(dir.join(format!("{stem}.invite.svg")), svg.as_bytes())?;
-    files.add(dir.join(format!("{stem}.invite.json")), text.as_bytes())?;
-    println!("Invitation {} (120s)", files.0[1].display());
+    if operation == "pair-qr" {
+        use qrcode::render::unicode::Dense1x2;
+        let pixels = qr.render::<Dense1x2>().build();
+        println!("Theta Worker · QR ile eşleştir · 120 saniye");
+        for row in pixels.lines() {
+            println!("\x1b[30;107m{row}\x1b[0m");
+        }
+    } else {
+        let svg = qr.render::<qrcode::render::svg::Color>().build();
+        let stem = random::<8>()?;
+        files.add(dir.join(format!("{stem}.invite.svg")), svg.as_bytes())?;
+        files.add(dir.join(format!("{stem}.invite.json")), text.as_bytes())?;
+        println!("Invitation {} (120s)", files.0[1].display());
+    }
     let deadline = Instant::now() + Duration::from_secs(120);
     for _ in 0..5 {
         let socket = loop {

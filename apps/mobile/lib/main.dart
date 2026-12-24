@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:ui' show ImageFilter;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -209,6 +210,9 @@ class _WorkerPageState extends State<WorkerPage> {
   void initState() {
     super.initState();
     bridge.setMethodCallHandler((call) async {
+      if (call.method == 'usbInvite' && mounted) {
+        await confirmUsb(call.arguments as String);
+      }
       if (call.method == 'event' && mounted) {
         setState(() {
           state = call.arguments as String;
@@ -226,7 +230,44 @@ class _WorkerPageState extends State<WorkerPage> {
         charging = snapshot['charging'] as bool;
         limit = snapshot['mib'] as int;
       });
+      final usb = snapshot['usbInvite'] as String?;
+      if (usb != null) confirmUsb(usb);
     });
+  }
+
+  Future<void> confirmUsb(String text) async {
+    if (busy || running) return;
+    final dynamic doc;
+    try {
+      doc = jsonDecode(text);
+    } on FormatException {
+      return;
+    }
+    if (doc is! Map || doc['v'] != 1 || doc['address'] is! String) return;
+    setState(() => busy = true);
+    final accepted = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('USB üzerinden eşleştir'),
+        content: Text(
+          "${doc['address']} adresindeki sunucuya katılmak istiyor musunuz?${node == null ? '' : ' Mevcut cihaz kimliği değişecek.'}",
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Vazgeç'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Katıl'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted) return;
+    setState(() => busy = false);
+    if (accepted != true || running) return;
+    await command('pair', usbInvite: text);
   }
 
   @override
@@ -236,7 +277,7 @@ class _WorkerPageState extends State<WorkerPage> {
     super.dispose();
   }
 
-  Future<void> command(String action) async {
+  Future<void> command(String action, {String? usbInvite}) async {
     setState(() {
       busy = true;
       if (action == 'pair') state = 'pair';
@@ -245,10 +286,12 @@ class _WorkerPageState extends State<WorkerPage> {
       if (action == 'pair') {
         final id = await bridge.invokeMethod<String>(
           'pair',
-          invite.text.trim(),
+          usbInvite ?? invite.text.trim(),
         );
+        if (!mounted) return;
         invite.clear();
         node = id;
+        if (usbInvite != null) worker = true;
         state = 'paused';
       } else if (action == 'start') {
         running = true;

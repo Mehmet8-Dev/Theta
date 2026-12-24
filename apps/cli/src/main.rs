@@ -65,12 +65,16 @@ fn main() -> Result<()> {
                 None
             };
             let manual = args.get(n).map(|s| s.parse()).transpose()?;
-            enroll(
-                &fs::read_to_string(&args[1])?,
-                manual,
-                Path::new(&args[2]),
-                previous.as_ref(),
-            )
+            let invite = if args[1] == "-" {
+                use std::io::Read;
+                let mut text = String::new();
+                std::io::stdin().take(16385).read_to_string(&mut text)?;
+                anyhow::ensure!(text.len() <= 16384, "invitation too large");
+                text
+            } else {
+                fs::read_to_string(&args[1])?
+            };
+            enroll(&invite, manual, Path::new(&args[2]), previous.as_ref())
         }
         _ => bail!(
             "infer-cli nodes | watch | [weighted-](reduce|allreduce) HUB_ID IP:port PEER_ID... | matmul HUB_ID IP:port PEER_ID | plan BYTES [HUB_NODE IP:PORT ROUNDS] | start ID | cancel ID | discover | pair INVITE OUT [IP:port] | renew INVITE OUT PREVIOUS [IP:port]"

@@ -39,6 +39,12 @@ await_probe() {
     echo "timeout on port $1/$2, expected $3" >&2
     return 1
 }
+if [[ ${1:-} == --quick ]]; then
+    export C2_PORT=$first C2_WEB_PORT=$second C2_DATA_DIR=$tmp
+    timeout 100 python3 -B tests/integration/quick.py
+    test "$(sql "SELECT count(*) FROM nodes")" = 3
+    exit
+fi
 if [[ ${1:-} == --api ]]; then
     cargo build --locked -p infer-model-manager --example c3 -p infer-inference --example c5
     export C2_PORT=$first C2_API_PORT=$second C2_DATA_DIR=$tmp

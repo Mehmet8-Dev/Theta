@@ -1,0 +1,285 @@
+#!/usr/bin/env python3
+"""Theta Linux kit and source-tree launcher. Uses the existing C2 enrollment protocol."""
+import argparse
+from contextlib import contextmanager
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import selectors
+import shutil
+import signal
+import subprocess as sp
+import sys
+import tarfile
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parent
+DATA = Path(os.environ.get("C2_DATA_DIR", ROOT / "var")).resolve()
+KIT = (ROOT / "bin/c2-server").is_file()
+BIN = ROOT / "bin" if KIT else Path(os.getenv("CARGO_TARGET_DIR", ROOT / "target")).resolve() / "debug"
+C2 = BIN / "c2-server"
+CLI = BIN / "infer-cli"
+WORKER = BIN / "worker-daemon"
+APK = ROOT / ("Theta.apk" if KIT else "apps/mobile/build/app/outputs/flutter-apk/app-debug.apk")
+COMPOSE = ["docker", "compose", "-f", ROOT / "infrastructure/docker/compose.yaml"]
+REMOTE = 'cd "$HOME/.local/share/theta" && '
+PRIVATE = {"DATABASE_URL", "POSTGRES_PASSWORD", "C2_WEB_TOKEN", "C2_API_TOKEN", "C2_API_ENGINE"}
+
+
+def public_env():
+    return {k: v for k, v in os.environ.items() if k not in PRIVATE}
+
+
+def check(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def secret(name, create):
+    path = DATA / name
+    if create and not path.exists():
+        with path.open("x") as f:
+            f.write(secrets.token_hex(32) + "\n")
+    check(not path.is_symlink() and path.stat().st_mode & 0o077 == 0,
+          f"{path} yalnızca sahibi tarafından okunabilmeli (chmod 600).")
+    return path.read_text().strip()
+
+
+def server_env(create=False):
+    env = public_env()
+    env["C2_DATA_DIR"] = str(DATA)
+    if os.getenv("DATABASE_URL"):
+        env["DATABASE_URL"] = os.environ["DATABASE_URL"]
+    else:
+        password = secret("postgres-password", create)
+        env["DATABASE_URL"] = f"postgres://infer:{password}@127.0.0.1:{env.get('PG_PORT', '15432')}/infer"
+    return env
+
+
+def address(value):
+    ip = ipaddress.IPv4Address(value)
+    check(not (ip.is_unspecified or ip.is_multicast or ip.is_reserved), "Geçerli bir LAN IP adresi girin.")
+    return str(ip)
+
+
+def selected_ip(value):
+    if value:
+        return address(value)
+    path = DATA / "server-ip"
+    if path.exists():
+        return address(path.read_text().strip())
+    check(shutil.which("ip"), "Sunucunun LAN IP adresini belirtin.")
+    links = json.loads(sp.check_output(["ip", "-j", "-4", "addr", "show", "up", "scope", "global"]))
+    ips = [a["local"] for link in links if not link["ifname"].startswith(("docker", "br-", "veth"))
+           for a in link["addr_info"] if a["family"] == "inet"]
+    check(len(ips) == 1, "LAN adresi belirsiz. Örnek kullanım: ./theta up 192.168.1.20")
+    return address(ips[0])
+
+
+@contextmanager
+def child(cmd, **kwargs):
+    proc = sp.Popen(cmd, **kwargs)
+    try:
+        yield proc
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(3)
+            except sp.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+
+def line(pipe, deadline):
+    with selectors.DefaultSelector() as sel:
+        sel.register(pipe, selectors.EVENT_READ)
+        check(sel.select(max(0, deadline-time.monotonic())), "Davet zaman aşımına uğradı.")
+    data = pipe.readline(4096)
+    check(data.endswith(b"\n"), "Eşleştirme kanalı kapandı.")
+    return data.decode().strip()
+
+
+def pair(ip, client):
+    # Only a locally spawned worker or an authenticated SSH peer may supply this proof.
+    deadline = time.monotonic() + 120
+    with child([C2, "pair", f"{ip}:18443"], stdin=sp.PIPE, stdout=sp.PIPE,
+               bufsize=0, env=server_env()) as issuer:
+        match = re.fullmatch(r"Invitation (.+) \(120s\)", line(issuer.stdout, deadline))
+        check(match, "C2 davet oluşturamadı.")
+        invite = Path(match[1])
+        try:
+            with child(client, stdin=sp.PIPE, stderr=sp.STDOUT if client[0] == CLI else None,
+                       stdout=sp.PIPE, bufsize=0, env=public_env()) as peer:
+                peer.stdin.write(invite.read_bytes())
+                peer.stdin.close()
+                proof = line(peer.stdout, deadline)
+                check(re.fullmatch("CSR SHA256 [a-f0-9]{64}", proof), "Worker parmak izi alınamadı.")
+                check(line(issuer.stdout, deadline) == proof, "CSR parmak izleri farklı. Davet reddedildi.")
+                issuer.stdin.write((proof.split()[-1][:12] + "\n").encode())
+                check(issuer.wait(timeout=10) == 0 and peer.wait(timeout=10) == 0,
+                      "Sertifika oluşturulamadı.")
+                print("Eşleştirme tamamlandı.", flush=True)
+        finally:
+            invite.unlink(missing_ok=True)
+            invite.with_suffix(".svg").unlink(missing_ok=True)
+
+
+def local_worker():
+    pem = DATA / "worker.pem"
+    if not pem.exists():
+        pair("127.0.0.1", [CLI, "pair", "-", pem])
+
+
+def up(args):
+    ip = selected_ip(args.ip)
+    DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not KIT:
+        sp.run(["cargo", "build", "--locked", "-p", "c2-server", "-p", "infer-cli",
+                "-p", "worker-daemon"], cwd=ROOT, check=True)
+        if not (ROOT / "apps/dashboard/dist/index.html").is_file():
+            for command in (["ci"], ["run", "build"]):
+                sp.run(["npm", "--prefix", "apps/dashboard", *command], cwd=ROOT, check=True)
+    env = server_env(True)
+    if not os.getenv("DATABASE_URL"):
+        sp.run([*COMPOSE, "up", "-d", "--wait", "--wait-timeout", "90"],
+               env={**public_env(), "POSTGRES_PASSWORD": secret("postgres-password", False)}, check=True)
+    env.update(C2_WEB_TOKEN=secret("operator", True), C2_GRPC_ADDR=ip + ":18444",
+               C2_DASHBOARD=str(ROOT / "apps/dashboard/dist"))
+    with child([C2], env=env, cwd=ROOT) as server:
+        for _ in range(120):
+            check(server.poll() is None, "C2 başlatılamadı.")
+            if (DATA / "control.sock").is_socket() and sp.run(
+                    [CLI, "nodes"], env={**public_env(), "C2_DATA_DIR": str(DATA)},
+                    stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=3).returncode == 0:
+                break
+            time.sleep(.25)
+        else:
+            raise RuntimeError("C2 hazır değil. PostgreSQL, etcd ve LAN adresini kontrol edin.")
+        (DATA / "server-ip").write_text(ip + "\n")
+        local_worker()
+        with child([WORKER, ip + ":18444", DATA / "worker.pem"],
+                   env={**public_env(), "WORKER_QUIC_ADDR": ip + ":19444"}) as worker:
+            print(f"Theta {ip} · Panel http://127.0.0.1:{env.get('C2_WEB_PORT', '18081')} · Anahtar {DATA/'operator'}",
+                  flush=True)
+            while server.poll() is None and worker.poll() is None:
+                time.sleep(.5)
+            raise RuntimeError("C2 veya yerel worker durdu.")
+
+
+def pc(args, ip):
+    check(re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.@-]*", args.host), "Geçersiz SSH hedefi.")
+    ssh = ["ssh", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=8", args.host]
+    if args.command == "connect":
+        run_remote(ssh, ip)
+    # Upload only worker tools. Never copy the controller directory or existing keys.
+    setup = ('set -eu; umask 077; test "$(uname -sm)" = "Linux x86_64"; '
+             'mkdir -p "$HOME/.local/share/theta"; cd "$HOME/.local/share/theta"; '
+             'test ! -e worker.pem || { echo "worker.pem mevcut" >&2; exit 1; }; '
+             'tar -xzf -; test -x ./infer-cli && test -x ./worker-daemon')
+    with tempfile.TemporaryFile() as bundle:
+        with tarfile.open(fileobj=bundle, mode="w:gz", compresslevel=1) as archive:
+            for file in (CLI, WORKER, ROOT / "LICENSE"):
+                archive.add(file, arcname=file.name, recursive=False)
+        bundle.seek(0)
+        sp.run([*ssh, setup], stdin=bundle, env=public_env(), timeout=180, check=True)
+    pair(ip, [*ssh, REMOTE + "./infer-cli pair - worker.pem 2>&1"])
+    run_remote(ssh, ip)
+
+
+def run_remote(ssh, ip):
+    print("Worker bu SSH oturumu boyunca çalışacak. Durdurmak için Ctrl+C.", flush=True)
+    print(f"Tekrar başlatmak için ikinci PC'de: cd ~/.local/share/theta && ./worker-daemon {ip}:18444 worker.pem", flush=True)
+    os.execvpe("ssh", ["ssh", "-tt", *ssh[1:], REMOTE + f"exec ./worker-daemon {ip}:18444 worker.pem"], public_env())
+
+
+def usb_invite(ip, adb):
+    # run-as is limited to the selected, debuggable app. No public storage, URLs or clipboard.
+    shell = [*adb, "shell", "-T"]
+    env = public_env()
+    private = "run-as local.infer.worker "
+    with child([C2, "pair", f"{ip}:18443"], stdin=sp.PIPE, stdout=sp.PIPE, bufsize=0,
+               env=server_env()) as issuer:
+        deadline = time.monotonic() + 120
+        match = re.fullmatch(r"Invitation (.+) \(120s\)", line(issuer.stdout, deadline))
+        check(match, "Davet alınamadı.")
+        invite = Path(match[1])
+        try:
+            sp.run([*shell, private + "sh -c 'umask 077; mkdir -p cache && cat > cache/theta.invite.json'"],
+                   input=invite.read_bytes(), env=env, check=True, timeout=10)
+            sp.run([*shell, "am start -n local.infer.worker/.MainActivity"], env=env, check=True, timeout=12)
+            print("Telefonda Katıl'a dokunun. Mevcut worker çalışıyorsa önce durdurun.", flush=True)
+            proof = line(issuer.stdout, deadline)
+            check(re.fullmatch("CSR SHA256 [a-f0-9]{64}", proof), "CSR alınamadı.")
+            print(proof, flush=True)
+            print("Telefondaki değerle karşılaştırın ve eşleşiyorsa ilk 12 haneyi girin:", flush=True)
+            answer = line(sys.stdin.buffer, deadline)
+            check(answer == proof.split()[-1][:12], "Eşleştirme reddedildi.")
+            issuer.stdin.write((answer + "\n").encode())
+            check(issuer.wait(timeout=10) == 0, "Sertifika verilemedi.")
+            print("Sertifika gönderildi. Telefonda Başlat'a dokunun.")
+        finally:
+            invite.unlink(missing_ok=True)
+            invite.with_suffix(".svg").unlink(missing_ok=True)
+            try:
+                sp.run([*shell, private + "rm -f cache/theta.invite.json"], env=env, timeout=5)
+            except (OSError, sp.TimeoutExpired):
+                print("USB temizliği doğrulanamadı. Davet 120 saniyede geçersiz olur.", file=sys.stderr)
+
+
+def android(args, ip):
+    check(sys.stdout.isatty() and sys.stdin.isatty(), "Eşleştirme için etkileşimli terminal açın.")
+    if args.usb or args.serial or args.update:
+        adb = ["adb"] + (["-s", args.serial] if args.serial else ["-d"])
+        sp.run([*adb, "get-state"], env=public_env(), check=True, timeout=10)
+        installed = sp.run([*adb, "shell", "pm", "path", "local.infer.worker"],
+                           env=public_env(), stdout=sp.PIPE, timeout=10)
+        if args.update or not installed.stdout.startswith(b"package:"):
+            check(APK.is_file(), "Önce apps/mobile/build-arm64.sh ile APK hazırlayın.")
+            sp.run([*adb, "install", "-r", APK], env=public_env(), check=True, timeout=180)
+        return usb_invite(ip, adb)
+    print("Telefonda QR ile eşleştir'i seçin. CSR değerlerini karşılaştırıp ilk 12 haneyi girin.", flush=True)
+    os.execve(C2, [C2, "pair-qr", ip + ":18443"], server_env())
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description="Theta · Yerel küme kurulumu ve katılım")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("up", help="C2 ve yerel worker başlat").add_argument("ip", nargs="?")
+    add = commands.add_parser("add", help="Cihaz ekle").add_subparsers(dest="kind", required=True)
+    add.add_parser("pc").add_argument("host", help="kullanıcı@PC_IP (doğrulanmış SSH)")
+    phone = add.add_parser("android")
+    phone.add_argument("--usb", action="store_true", help="USB ile APK kur ve aç")
+    phone.add_argument("--update", action="store_true", help="USB ile mevcut APK’yı güncelle ve eşleştir")
+    phone.add_argument("--serial", help="ADB cihaz seri numarası, --usb içerir")
+    commands.add_parser("connect", help="Eşleşmiş PC worker’ı başlat").add_argument("host")
+    commands.add_parser("nodes", help="Worker listesini göster")
+    commands.add_parser("deps-stop", help="Yerel Docker servislerini verileri silmeden durdur")
+    args = parser.parse_args()
+    if args.command == "up":
+        up(args)
+    elif args.command == "deps-stop":
+        check(not os.getenv("DATABASE_URL"), "Harici veritabanı yönetilmiyor.")
+        sp.run([*COMPOSE, "stop"], env={**public_env(), "POSTGRES_PASSWORD": secret("postgres-password", False)}, check=True)
+    elif args.command == "nodes":
+        os.execve(CLI, [CLI, "nodes"], {**public_env(), "C2_DATA_DIR": str(DATA)})
+    else:
+        check((DATA / "control.sock").is_socket() and (DATA / "server-ip").exists(), "Önce ./theta up ile C2 başlatın.")
+        ip = selected_ip(None)
+        check(not ip.startswith("127."), "C2 için erişilebilir bir LAN IP adresi kullanın.")
+        (pc if args.command == "connect" or args.kind == "pc" else android)(args, ip)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (OSError, ValueError, RuntimeError, sp.SubprocessError) as exc:
+        sys.exit(f"Theta: {exc}")
