@@ -391,6 +391,85 @@ mod tests {
 
     #[test]
     #[ignore = "requires a physical Vulkan adapter with mappable primary buffers"]
+    fn tensor_chain_merges_rounded_peer_once_and_releases_slots() -> Result<()> {
+        use infer_backend::{DecoderLayer, TensorInput, TensorResult, TensorStep};
+        let mut dev = crate::open(0)?;
+        dev.set_kv_context(16);
+        let output = dev.pin_quant(&identity(128, 128), 128, 8, false)?;
+        let layer = DecoderLayer {
+            qkv: vec![dev.pin_quant(&identity(128, 384), 128, 8, false)?],
+            output,
+            gate: dev.pin_quant(&identity(128, 256), 128, 8, true)?,
+            down: output,
+            norms: [&[1.; 128], &[1.; 128]],
+        };
+        assert!(dev.configure_reduction(128)?);
+        assert_eq!(
+            dev.configure_decoder(&[layer], 2, 2, 10000., 1e-5, None)?,
+            4
+        );
+        let x: Vec<_> = (0..128).map(|i| (i as f32 - 64.) / 32.).collect();
+        let normalize = |v: &[f32]| (v.iter().map(|a| a * a).sum::<f32>() / 128. + 1e-5).sqrt();
+        let rms = normalize(&x);
+        let residual: Vec<_> = x.iter().map(|v| v + v / rms).collect();
+        let rms = normalize(&residual);
+        for (mode, expected_tag, tol) in [
+            ("fp32", 2, 1e-4),
+            ("fp16", 5, 0.003),
+            ("bf16", 6, 0.02),
+            ("int8", 7, 0.025),
+            ("auto", 0, 0.025),
+        ] {
+            assert!(dev.configure_tensor_chain(mode)?);
+            let mut cache = None;
+            let first = dev.tensor_step(TensorStep {
+                layer: 0,
+                pos: 0,
+                capacity: 4,
+                cache: &mut cache,
+                input: TensorInput::Start(x.clone()),
+            })?;
+            let TensorResult::Contribution { state, tag, data } = pollster::block_on(first)? else {
+                panic!("expected FFN")
+            };
+            assert!(expected_tag == 0 || tag == expected_tag);
+            let mut peer = dev.reduction_input()?;
+            {
+                let mut view = peer.write();
+                let dst: &mut [u8] = bytemuck::cast_slice_mut(view.as_mut().as_mut());
+                dst[..data.len()].copy_from_slice(&data);
+                if tag == 7 {
+                    dst[4..132].fill(0xff);
+                }
+            }
+            let last = dev.tensor_step(TensorStep {
+                layer: 1,
+                pos: 0,
+                capacity: 4,
+                cache: &mut cache,
+                input: TensorInput::Continue { state, peer, tag },
+            })?;
+            let TensorResult::Complete(y) = pollster::block_on(last)? else {
+                panic!("expected merged residual")
+            };
+            for (v, a) in residual.iter().zip(y) {
+                let z = v / rms;
+                let local = z * z / (1. + (-z).exp());
+                let remote = if tag == 7 {
+                    -f32::from_le_bytes(data[..4].try_into()?)
+                } else {
+                    local
+                };
+                let expected = v + local + remote;
+                assert!((a - expected).abs() < tol, "{mode}: {a} vs {expected}");
+            }
+        }
+        assert_eq!(dev.page_stats().live, 0);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a physical Vulkan adapter with mappable primary buffers"]
     fn direct_reduction_pins_rows_and_adds_the_residual_once() -> Result<()> {
         use infer_backend::DecoderResult;
         let mut dev = crate::open(0)?;
