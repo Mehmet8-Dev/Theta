@@ -101,6 +101,8 @@ class Native(unittest.TestCase):
                 batch = [("aa", 1), ("a", 3), ("aaa", 2)]
                 four = g.generate("a", 2, batch)
                 prefill = g.generate("aaaaa", 2)
+                self.assertGreater(four["profile"][0]["gpu_attention_batches"], 0)
+                self.assertEqual(prefill["profile"][0]["gpu_attention_batches"], 0)
                 args.window = 1
                 for row, reference in (
                     (four, g.generate("a", 2, batch)),
@@ -109,16 +111,24 @@ class Native(unittest.TestCase):
                     profile = row["profile"][0]
                     self.assertEqual(profile["peak_lanes"], 4)
                     self.assertGreater(profile["deferred"], 0)
+                    self.assertGreater(profile["gpu_ffn_batches"], 0)
+                    self.assertGreaterEqual(profile["gpu_ffn_rows"], 2 * profile["gpu_ffn_batches"])
+                    self.assertEqual(profile["kv_gpu_pages"]["live"], 0)
+                    self.assertEqual(profile["kv_gpu_pages"]["allocations"], profile["layers"])
+                    self.assertEqual(reference["profile"][0]["gpu_ffn_batches"], 0)
                     self.assertEqual(row["tokens"], reference["tokens"])
                     self.assertEqual(row["batch"], reference["batch"])
 
         args.ranks = 2
         args.tensor = True
+        args.window = 4
         args.vocab_shards = "pc"
         args.reduce_block = 512
         with patch("theta_model.runtime.stage_probe", return_value=dict(backend="vulkan:0", ns=1)):
             with Group(Path(__file__).resolve().parents[1], binary, None, Model(dest), args) as g:
                 split = g.generate("a", 2, batch)
+                self.assertTrue(all(r["gpu_ffn_batches"] for r in split["profile"]))
+                self.assertTrue(all(r["gpu_attention_batches"] for r in split["profile"]))
                 self.assertEqual(split["tokens"], four["tokens"])
                 self.assertEqual(split["batch"], four["batch"])
 
@@ -131,7 +141,7 @@ class Native(unittest.TestCase):
         dest = self.path.with_name("shards.gguf")
         quantize(Model(self.path), dest, "Q8_0", binary)
         args = argparse.Namespace(
-            ranks=2, tensor=True, android=[], hub="127.0.0.1", context=16,
+            ranks=2, tensor=True, android=[], hub="127.0.0.1", context=16, thermal="auto",
             backends="cpu", profile=None, memory="64", hybrid=False, window=2, apk=False,
         )
         for mode in (None, "rank0", "pc"):
@@ -154,11 +164,25 @@ class Native(unittest.TestCase):
                         complete=lambda seq, result: delivered.append((seq, result["tokens"])),
                     )
                     self.assertFalse(waiting)
+                    for r in row["profile"]:
+                        self.assertEqual(r["kv_host_pages"]["live"], 0)
+                        self.assertGreater(r["kv_host_pages"]["reused"], 0)
+                        self.assertEqual(r["kv_host_pages"]["allocations"], r["layers"])
                     self.assertEqual(delivered, [(1, [4]), (2, [4]), (0, [4] * 8)])
                     self.assertEqual(row["tokens"], [4] * 8)
                     self.assertEqual(g.generate("a", 2, [("a", 2)])["tokens"], [4, 4])
+                    # Simulate a prior hot rank without heating either device.
+                    g.thermal.limited = [1]
+                    args.prefill_chunk = 2
+                    capped = g.generate("a", 2, [("a", 2)])
+                    self.assertEqual(capped["thermal"]["effective"], 1)
+                    self.assertTrue(capped["thermal"]["changed"])
+                    self.assertTrue(all(r["effective_window"] == 1 for r in capped["profile"]))
+                    self.assertEqual(capped["tokens"], [4, 4])
+                    self.assertEqual(capped["batch"][0]["tokens"], [4, 4])
                     args.prefill_chunk = 1
                     mixed = g.generate("aaa", 1, [("a", 1), ("a", 1)])
+                    self.assertEqual(mixed["thermal"]["effective"], 2)
                     self.assertEqual(mixed["tokens"], [4])
                     self.assertEqual([j["tokens"] for j in mixed["batch"]], [[4], [4]])
                     args.prefill_chunk = None
