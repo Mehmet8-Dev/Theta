@@ -391,6 +391,171 @@ mod tests {
 
     #[test]
     #[ignore = "requires a physical Vulkan adapter"]
+    fn mapped_ring_pins_inflight_and_unconsumed_results() -> Result<()> {
+        use infer_backend::{DecoderLayer, DecoderResult, DecoderRow};
+        let mut dev = crate::open(0)?;
+        dev.set_kv_context(16);
+        let output = dev.pin_quant(&identity(128, 128), 128, 8, false)?;
+        let layer = DecoderLayer {
+            qkv: dev.pin_quant(&identity(128, 384), 128, 8, false)?,
+            output,
+            gate: dev.pin_quant(&identity(128, 256), 128, 8, true)?,
+            down: output,
+            norms: [&[1.; 128]; 2],
+        };
+        dev.configure_decoder(&[layer], 2, 2, 10000., 1e-5, None)?;
+        let mut pending = Vec::new();
+        for lane in 0..4 {
+            let mut slot = dev.decoder_input(1)?.context("missing shared storage")?;
+            assert_eq!(slot.index(), lane);
+            {
+                let mut view = slot.write();
+                let row = view.as_mut().as_mut();
+                row.fill(0.);
+                row[lane] = 1.;
+            }
+            let mut cache = None;
+            let row = DecoderRow {
+                input: vec![],
+                pos: 0,
+                capacity: 4,
+                caches: vec![&mut cache],
+            };
+            pending.push(dev.submit_mapped(vec![row], false, slot)?);
+        }
+        assert!(dev.decoder_input(1).is_err());
+        // Abandon one result. Later completions on the same poll worker fence its release.
+        drop(pending.remove(1));
+        let mut held = Vec::new();
+        for (future, lane) in pending.into_iter().zip([0, 2, 3]) {
+            let DecoderResult::Mapped(slot) = pollster::block_on(future)? else {
+                panic!("missing mapping")
+            };
+            {
+                let view = slot.read();
+                let row = view.as_ref().as_ref();
+                assert!(row[lane] > 1. && row.iter().filter(|&&v| v != 0.).count() == 1);
+            }
+            held.push(slot);
+        }
+        let next = dev.decoder_input(1)?.unwrap();
+        assert_eq!(next.index(), 1);
+        assert!(dev.decoder_input(1).is_err());
+        // A split payload may outlive both the original batch and send future.
+        let bytes = held.remove(0).into_bytes();
+        let fragment = bytes.slice(0..4);
+        assert_eq!(fragment.as_ptr(), bytes.as_ptr());
+        drop(bytes);
+        let waiting = dev.decoder_wait().context("ring should still be full")?;
+        assert!(dev.decoder_input(1).is_err());
+        assert!(f32::from_le_bytes(fragment[..].try_into()?) > 1.);
+        drop(fragment);
+        pollster::block_on(waiting);
+        assert_eq!(dev.decoder_input(1)?.unwrap().index(), 0);
+        drop(next);
+        drop(held);
+        assert_eq!(dev.page_stats().live, 0);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a physical Vulkan adapter"]
+    fn resident_chain_matches_two_cpu_blocks_and_reuses_rows() -> Result<()> {
+        use infer_backend::{DecoderLayer, DecoderRow};
+        let mut dev = crate::open(0)?;
+        dev.set_kv_context(16);
+        let scales: [Vec<f32>; 4] = std::array::from_fn(|i| {
+            (0..128)
+                .map(|j| 0.25 + ((j + 3 * i) % 13) as f32 / 16.)
+                .collect()
+        });
+        let mut layers = Vec::new();
+        for pair in scales.chunks_exact(2) {
+            let output = dev.pin_quant(&identity(128, 128), 128, 8, false)?;
+            layers.push(DecoderLayer {
+                qkv: dev.pin_quant(&identity(128, 384), 128, 8, false)?,
+                output,
+                gate: dev.pin_quant(&identity(128, 256), 128, 8, true)?,
+                down: output,
+                norms: [&pair[0], &pair[1]],
+            });
+        }
+        let eps = 1e-5;
+        assert_eq!(dev.configure_decoder(&layers, 2, 2, 10000., eps, None)?, 4);
+        let mut caches: [[Option<DeviceCache>; 2]; 4] = Default::default();
+        let rows: Vec<_> = caches
+            .iter_mut()
+            .enumerate()
+            .map(|(i, c)| DecoderRow {
+                input: (0..128)
+                    .map(|j| (i as f32) * ((j + 3 * i) as f32).sin())
+                    .collect(),
+                caches: c.iter_mut().collect(),
+                pos: 0,
+                capacity: 4,
+            })
+            .collect();
+        let addresses: Vec<_> = rows.iter().map(|r| r.input.as_ptr()).collect();
+        let mut reference: Vec<_> = rows.iter().map(|r| r.input.clone()).collect();
+        // At position zero each head attends only to its own V. Identity
+        // weights make the two residual additions independently checkable.
+        for x in &mut reference {
+            for (step, scale) in scales.iter().enumerate() {
+                let rms = (x.iter().map(|v| v * v).sum::<f32>() / 128. + eps).sqrt();
+                for (v, w) in x.iter_mut().zip(scale) {
+                    let z = *v * w / rms;
+                    *v += if step % 2 == 0 {
+                        z
+                    } else {
+                        z * z / (1. + (-z).exp())
+                    };
+                }
+            }
+        }
+        let pending = dev.submit_decoder(rows, false)?;
+        drop(caches);
+        let infer_backend::DecoderResult::Activations(outputs) = pollster::block_on(pending)?
+        else {
+            panic!("unexpected tokens")
+        };
+        assert_eq!(outputs.len(), 4);
+        for ((actual, expected), ptr) in outputs.iter().zip(reference).zip(addresses) {
+            assert_eq!(actual.as_ptr(), ptr);
+            for (a, b) in actual.iter().zip(expected) {
+                assert!((a - b).abs() < 2e-5 * (1. + b.abs()), "GPU {a}, CPU {b}");
+            }
+        }
+        let head = dev.pin_quant(&identity(128, 128), 128, 8, false)?;
+        dev.configure_decoder(&layers, 2, 2, 10000., eps, Some((head, &[1.; 128])))?;
+        let mut caches: [[Option<DeviceCache>; 2]; 4] = Default::default();
+        let expected = [7, 64, 80, 127];
+        let rows = caches
+            .iter_mut()
+            .zip(expected)
+            .map(|(c, hot)| {
+                let mut input = vec![0.; 128];
+                input[hot] = 1.;
+                DecoderRow {
+                    input,
+                    pos: 0,
+                    capacity: 4,
+                    caches: c.iter_mut().collect(),
+                }
+            })
+            .collect();
+        let infer_backend::DecoderResult::Tokens(tokens) =
+            pollster::block_on(dev.submit_decoder(rows, true)?)?
+        else {
+            panic!("expected GPU token selection")
+        };
+        assert_eq!(tokens, expected.map(|v| v as u32));
+        drop(caches);
+        assert_eq!(dev.page_stats().live, 0);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a physical Vulkan adapter"]
     fn grouped_attention_overwrites_rejected_drafts_and_keeps_lowest_tie() -> Result<()> {
         let mut dev = crate::open(0)?;
         let output = dev.pin_quant(&identity(128, 128), 128, 8, false)?;
