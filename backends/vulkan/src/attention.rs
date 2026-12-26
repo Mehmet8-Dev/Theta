@@ -391,6 +391,92 @@ mod tests {
 
     #[test]
     #[ignore = "requires a physical Vulkan adapter"]
+    fn mixed_q4_k_q6_k_chain_matches_fused_gqa_across_positions() -> Result<()> {
+        use infer_backend::{DecoderLayer, DecoderResult, DecoderRow};
+        let mut dev = crate::open(0)?;
+        dev.set_kv_context(16);
+        // Exact unit diagonals, one GGML superblock per row.
+        let mut q = vec![0u8; 256 * 144];
+        for (i, block) in q.chunks_exact_mut(144).enumerate() {
+            block[1] = 60;
+            block[4..8].fill(1);
+            block[12..16].fill(1);
+            block[16 + (i / 64) * 32 + i % 32] = 1 << ((i / 32 % 2) * 4);
+        }
+        let mut v = vec![0u8; 64 * 210];
+        for (i, block) in v.chunks_exact_mut(210).enumerate() {
+            block[128..192].fill(0xaa);
+            block[192..208].fill(1);
+            block[209] = 60;
+            block[i] = 1;
+        }
+        let split = vec![
+            dev.pin_quant(&q, 256, 12, false)?,
+            dev.pin_quant(&q[..64 * 144], 256, 12, false)?,
+            dev.pin_quant(&v, 256, 14, false)?,
+        ];
+        let mut fused = identity(256, 256);
+        fused.extend(identity(256, 64));
+        fused.extend(identity(256, 64));
+        let fused = vec![dev.pin_quant(&fused, 256, 8, false)?];
+        let output = dev.pin_quant(&identity(256, 256), 256, 8, false)?;
+        let gate = dev.pin_quant(&identity(256, 512), 256, 8, true)?;
+        assert_eq!(dev.attention_limit(&split[..2], output, 64, 64), 1);
+        assert_eq!(dev.attention_limit(&split, output, 128, 64), 1);
+        let mut run = |qkv, count: usize| -> Result<Vec<Vec<f32>>> {
+            let layer = DecoderLayer {
+                qkv,
+                output,
+                gate,
+                down: output,
+                norms: [&[1.; 256]; 2],
+            };
+            assert_eq!(
+                dev.configure_decoder(&[layer], 4, 1, 10000., 1e-5, None)?,
+                4
+            );
+            let mut caches: [Option<DeviceCache>; 4] = Default::default();
+            let mut values = Vec::new();
+            for pos in 0..3 {
+                let rows = caches
+                    .iter_mut()
+                    .take(count)
+                    .enumerate()
+                    .map(|(lane, cache)| DecoderRow {
+                        input: (0..256)
+                            .map(|i| ((i * 7 + lane * 13 + pos * 19) as f32).sin())
+                            .collect(),
+                        caches: vec![cache],
+                        pos,
+                        capacity: 4,
+                    })
+                    .collect();
+                let DecoderResult::Activations(batch) =
+                    pollster::block_on(dev.submit_decoder(rows, false)?)?
+                else {
+                    panic!("unexpected token")
+                };
+                values.extend(batch);
+            }
+            Ok(values)
+        };
+        for count in [1, 4] {
+            let expected = run(fused.clone(), count)?;
+            let actual = run(split.clone(), count)?;
+            assert_eq!(actual.len(), 3 * count);
+            for (a, b) in actual.iter().flatten().zip(expected.iter().flatten()) {
+                assert!(
+                    (a - b).abs() < 2e-5 * (1. + b.abs()),
+                    "mixed {a}, fused {b}"
+                );
+            }
+        }
+        assert_eq!(dev.page_stats().live, 0);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a physical Vulkan adapter"]
     fn mapped_ring_pins_inflight_and_unconsumed_results() -> Result<()> {
         use infer_backend::{DecoderLayer, DecoderResult, DecoderRow};
         let mut dev = crate::open(0)?;
