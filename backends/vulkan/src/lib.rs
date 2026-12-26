@@ -1,4 +1,6 @@
 //! Hardware-only Vulkan compute, with explicit host readback.
+#[cfg(target_os = "android")]
+mod android;
 mod attention;
 mod pages;
 mod pool;
@@ -58,14 +60,17 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         })
         .nth(index)
         .context("no matching Vulkan GPU")?;
-    let (device, queue) = pollster::block_on(adapter.request_device(
-        &wgpu::DeviceDescriptor {
-            required_features: adapter.features() & wgpu::Features::TIMESTAMP_QUERY,
-            required_limits: wgpu::Limits::downlevel_defaults().using_alignment(adapter.limits()),
-            ..Default::default()
-        },
-        None,
-    ))?;
+    let desc = wgpu::DeviceDescriptor {
+        required_features: adapter.features()
+            & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::MAPPABLE_PRIMARY_BUFFERS),
+        required_limits: wgpu::Limits::downlevel_defaults().using_alignment(adapter.limits()),
+        ..Default::default()
+    };
+    let standard = || pollster::block_on(adapter.request_device(&desc, None));
+    #[cfg(target_os = "android")]
+    let (device, queue) = android::open(&adapter, &desc).or_else(|_| standard())?;
+    #[cfg(not(target_os = "android"))]
+    let (device, queue) = standard()?;
     device.push_error_scope(wgpu::ErrorFilter::Validation);
     let module = device.create_shader_module(wgpu::include_wgsl!("project.wgsl"));
     let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {

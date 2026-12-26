@@ -16,3 +16,8 @@ bytemuck = "1"
 pollster = "0.4"
 wgpu = { version = "24", default-features = false, features = ["wgsl", "vulkan-portability"] }
 tokio = { version = "1", features = ["sync"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+ash = "0.38"
+libloading = "0.8"
+ndk-sys = "0.5"

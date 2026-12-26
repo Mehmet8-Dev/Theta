@@ -1385,8 +1385,11 @@ name = "infer-vulkan"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ash",
  "bytemuck",
  "infer-backend",
+ "libloading",
+ "ndk-sys",
  "pollster",
  "tokio",
  "wgpu",
