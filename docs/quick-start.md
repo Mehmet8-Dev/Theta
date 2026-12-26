@@ -167,6 +167,8 @@ Linux PC ve tek Android için USB internet paylaşımı zaten açıksa güncel s
 
 - `--tensor-sync auto` varsayılandır. Yüzde belirtilmemişse ve iki bellek bütçesi yeterliyse her iki rank tüm attention hesabını yapar ve tüm KV geçmişini tutar. Yalnız FFN katkıları paylaşılır. Aksi halde attention da bölünür.
 - `--tensor-sync ffn` yerel attention gerektirir. TinyLlama için konum başına 22 toplama yapılır. `--tensor-percent` bu kipte yalnız FFN payını belirler. `--tensor-sync full` klasik 44 toplamayı korur. Farklı GPU'larda yerel attention sonuçları yuvarlama nedeniyle ayrışabilir. Seçilen planı `profile[].replicated_attention` gösterir.
+- `--tensor-sync layers` katmanları iki ardışık gruba ayırır. Tek dizinin gecikmesini azaltmak için tahmini toplam işlem süresini en aza indiren, her iki cihaza da sığan bir kesim seçer. Çıktıda `layers` sınırları gösterir. Örneğin `[0, 21, 22]` ilk 21 katmanı PC'ye ve son katmanı telefona verir. Katman içi toplama yoktur.
+- `--tensor-sync adaptive` yerel attention ve FFN paylaşımını katman gruplarıyla karşılaştırır. İki seçenek de `--tensor` gerektirir ve elle belirtilen pay, sözlük bölme veya parçalı toplama seçenekleriyle birlikte kullanılamaz. Katman grubu seçildiğinde worker'lar pipeline kipine geçer. Plan oturum açılırken seçilir.
 - `--activation fp32` varsayılandır. Tensor ve pipeline için `auto` blok başına %0,5 göreli L2 hata sınırıyla INT8, FP16, BF16 veya FP32 seçer. `int8`, `fp16` ve `bf16` tek bir sıkıştırma biçimini dener. Temsil edilemeyen blok FP32 kalır. Sıkıştırma ek kopya ve hesaplama gerektirir, token seçimini değiştirebilir. `profile[].activation_tx.bytes` gönderilen yükü, `fp32_bytes` aynı verinin FP32 boyutunu verir. Ağ başlıkları hariçtir.
 
 ### İki Android cihazla tensor paralelliği
@@ -180,7 +182,7 @@ Linux PC ve tek Android için USB internet paylaşımı zaten açıksa güncel s
   --prompt "Once upon a time"
 ```
 
-Bu komut geçici ADB süreçleri kullanır. `--hub` ilk Android cihazın yerel IPv4 adresidir. PC planı ve model dilimlerini hazırlar, token kimliklerini metne dönüştürür. İlk cihaz çıktı projeksiyonunu ve token seçimini yapar. Girdi tablosu ve katman normalizasyonları iki cihazda da tutulur. Varsayılan FFN paylaşımı %50/%50’dir. Toplama sayısı attention dağılımına bağlıdır. Çıkış projeksiyonu ve FFN down dilimlerinin kuantizasyon bloklarına hizalanması gerekir.
+Bu komut geçici ADB süreçleri kullanır. `--hub` ilk Android cihazın yerel IPv4 adresidir. PC planı ve model dilimlerini hazırlar, token kimliklerini metne dönüştürür. İlk cihaz çıktı projeksiyonunu ve token seçimini yapar. Girdi tablosu ve katman normalizasyonları iki cihazda da tutulur. Yerel attention ile FFN paylaşımı cihaz profillerine göre seçilir. Eşit pay için uygun modellerde `--tensor-sync ffn --tensor-percent 50` kullan. Toplama sayısı attention dağılımına bağlıdır. Çıkış projeksiyonu ve FFN down dilimlerinin kuantizasyon bloklarına hizalanması gerekir.
 
 `--tensor` iki bağımsız süreç gerektirir. `--hybrid` ve `--apk` ile birlikte kullanılamaz. `--memory` sınırını her cihazın kullanılabilir belleğine göre seç. `--tokens` üst sınırdır, EOS daha erken durdurabilir. `all_reduce` her süreçte aynı mantıksal işlemleri sayar. İki sayacı birbirine ekleme.
 
@@ -210,7 +212,7 @@ Rank profilindeki `gpu_attention_batches` ve `gpu_ffn_batches` toplu gönderimle
 
 ### Vulkan ile doğrudan GPU toplaması
 
-`--tensor` ile iki rank kullanıldığında desteklenen Vulkan projeksiyonları GPU'da toplanır. Eşlenebilir tamponlar ve yeterli bellek varsa ayrıca seçenek vermek gerekmez. Uzak katkı doğrulandıktan sonra GPU iki katkıyı toplar ve residual değerini bir kez ekler. Sonraki normalizasyon için sonuç hosta döner.
+`--tensor` ile iki rank kullanıldığında desteklenen Vulkan projeksiyonları GPU'da toplanır. Eşlenebilir tamponlar ve yeterli bellek varsa ayrıca seçenek vermek gerekmez. Uzak katkı doğrulandıktan sonra GPU iki katkıyı toplar ve residual değerini bir kez ekler. Tek satırlı yerel attention yolunda residual bir sonraki normalizasyona kadar GPU'da kalır. `tensor_chain` donanım ve model uygunluğunu, `profile[].tensor_resident_layers` gerçekleşen katman sayısını gösterir. Birden fazla satır birlikte işlendiğinde veya uyumsuz bir modelde eski projeksiyon yolu kullanılır. `cpu_jobs` yalnız DAG'ın CPU kuyruğundaki görevleri sayar. Sıfır olması ağ ve kontrol işlerinin CPU kullanmadığı anlamına gelmez.
 
 `profile[].gpu_reductions` GPU'da tamamlanan toplama sayısıdır. `gpu_ahb_reductions` Android donanım tamponu kullananları sayar. Her projeksiyon uygun olduğunda `gpu_reductions` ve `all_reduce` eşit olur. `--reduce-block` veya `--trace-position` seçildiğinde CPU toplaması korunur.
 
@@ -232,7 +234,7 @@ Uygun paketlenmiş Vulkan katmanlarında Theta, her bağımsız satırı bir kez
 
 DAG zamanlayıcısı bu zinciri tek bir GPU işi olarak gönderir. Q ve K matrisleri Q4_K, V matrisi Q6_K olduğunda üç matrisin her biri tek yuvaya sığıyorsa özgün biçimleri korunur. Birleşik ve ayrı QKV kullanan katmanlar aynı pencerede çalışabilir. `profile[].dag_resident_nodes` bu yolda tamamlanan pencere sayısını verir. İki ranklı pipeline içinde rank 0 bir satırın dönüşünü beklerken sonraki satırı gönderebilir.
 
-Bu yol otomatik seçilir. Bir dizinin birden fazla konumunu içeren pencereler, tensor ve hibrit kipler, konum izi alınan istekler ve desteklenmeyen katmanlar önceki yolu kullanır. `profile[].gpu_resident_layers` bu yoldaki satır ve katman çiftlerini, `gpu_resident_readbacks` yerel katman zincirinin sonundaki geri okumaları, `gpu_resident_tokens` aynı zincirde seçilen tokenları sayar. Diğer yollardaki GPU işlemleri bu üç sayaca dahil değildir.
+Bu yol otomatik seçilir. Bu yerel zincir aynı dizinin ardışık konumlarında, hibrit kipte ve konum izinde kullanılmaz. Tensor kipinde tek satır için yukarıdaki ayrı toplama yolu çalışabilir. `profile[].gpu_resident_layers` bu yoldaki satır ve katman çiftlerini, `gpu_resident_readbacks` yerel katman zincirinin sonundaki geri okumaları, `gpu_resident_tokens` aynı zincirde seçilen tokenları sayar. Diğer yollardaki GPU işlemleri bu üç sayaca dahil değildir.
 
 ### Paylaşımlı Vulkan tamponları
 
