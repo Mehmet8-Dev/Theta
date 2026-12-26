@@ -1,4 +1,4 @@
-//! Synchronous F32 projections. Device resources never escape an implementation.
+//! F32 projections. Device resources never escape an implementation.
 use anyhow::{Result, ensure};
 
 /// X[m,k] times W[n,k] transposed. Private dimensions protect device indexing.
@@ -34,7 +34,87 @@ impl<'a> Projection<'a> {
     }
 }
 
+/// Host-side submission and staging counters for one synchronous projection.
+#[derive(Clone, Copy, Default)]
+pub struct DispatchStats {
+    pub writes: u64,
+    pub readback: u64,
+    pub submits: u64,
+    pub submit_ns: u64,
+    pub wait_ns: u64,
+    pub kernel_ns: Option<u64>,
+}
+
+/// Resident Q/K/V projections, either one packed slot or three mixed formats.
+/// The caller holds one opaque cache per sequence and layer.
+pub struct Attention<'a> {
+    pub slots: &'a [usize],
+    pub output: usize,
+    pub input: &'a [f32],
+    pub heads: usize,
+    pub kv: usize,
+    pub dim: usize,
+    pub pos: usize,
+    pub capacity: usize,
+    pub base: f32,
+}
+
+pub type DeviceCache = Box<dyn std::any::Any + Send>;
+
+pub enum Pending {
+    Ready(Vec<f32>),
+    Async(std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<f32>>> + Send>>),
+}
+impl Pending {
+    pub fn immediate(self) -> Result<Vec<f32>> {
+        match self {
+            Self::Ready(v) => Ok(v),
+            Self::Async(_) => anyhow::bail!("unexpected deferred projection"),
+        }
+    }
+    pub async fn complete(self) -> Result<Vec<f32>> {
+        match self {
+            Self::Ready(v) => Ok(v),
+            Self::Async(f) => f.await,
+        }
+    }
+}
+
 pub trait Backend: Send {
+    fn trim_idle(&mut self) {}
+    fn set_kv_budget(&mut self, _bytes: usize) {}
+    fn submit_attention(
+        &mut self,
+        op: Attention<'_>,
+        cache: &mut Option<DeviceCache>,
+    ) -> Result<Option<Pending>> {
+        Ok(self.attention(op, cache)?.map(Pending::Ready))
+    }
+    fn submit_gated_down(&mut self, gate: usize, down: usize, x: &[f32]) -> Result<Pending> {
+        self.gated_down(gate, down, x).map(Pending::Ready)
+    }
+    /// None is allowed only before the first KV write. A live sequence
+    /// must never silently resume using an empty host cache.
+    fn attention(
+        &mut self,
+        _op: Attention<'_>,
+        _cache: &mut Option<DeviceCache>,
+    ) -> Result<Option<Vec<f32>>> {
+        Ok(None)
+    }
+    /// Return the winning local row and its finite FP32 logit.
+    fn greedy_score(&mut self, _slot: usize, _x: &[f32]) -> Result<Option<(usize, f32)>> {
+        Ok(None)
+    }
+    /// Greedy vocabulary projection. Equal scores choose the smaller global ID.
+    fn greedy(&mut self, _slot: usize, _x: &[f32]) -> Result<Option<usize>> {
+        Ok(None)
+    }
+    fn trace_dispatch(&mut self, _enabled: bool) {}
+    fn take_dispatch(&mut self) -> Option<DispatchStats> {
+        None
+    }
+
     /// Upload immutable row-major weights once. The handle belongs to this device.
     fn pin_rows(&mut self, _w: &[f32], _k: usize) -> Result<usize> {
         anyhow::bail!("resident weights unavailable")
