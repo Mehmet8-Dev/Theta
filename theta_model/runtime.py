@@ -429,6 +429,20 @@ class Group:
             chunk, speculate = None, False
         elif chunk is not None:
             chunk = min(chunk, window)
+        # Every rank must agree on the data/ACK boundary. Older stages and
+        # non-resident peers keep the original one-window wire order.
+        depth = 1
+        if (
+            self.n > 1 and window > 1 and not speculate
+            and window == self.args.window and not self.tensor and not self.args.hybrid
+            and self.scoped and all(
+                stage.get("paired") and stage.get("pipeline_rows", 0) >= window
+                and (self.n == 2 or stage.get("direct"))
+                for stage in self.ready
+            )
+        ):
+            depth = getattr(self.args, "pipeline_depth", 4)
+            check(type(depth) is int and 1 <= depth <= 4, "Invalid pipeline depth")
         self.epoch += 1
         frame = dict(
             epoch=self.epoch,
@@ -436,6 +450,7 @@ class Group:
             input=ids,
             count=count,
             window=window,
+            pipeline_depth=depth,
             scoped=self.scoped,
             prefill_chunk=chunk,
             paired=all(stage.get("paired", False) for stage in self.ready),

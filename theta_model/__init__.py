@@ -65,6 +65,10 @@ def configure(commands):
                 help="Adapt at request boundaries, report only, or disable thermal sampling",
             )
             p.add_argument("--window", type=int, choices=(1, 2, 4), default=2)
+            p.add_argument(
+                "--pipeline-depth", type=int, choices=(1, 2, 3, 4), default=4,
+                help="Maximum independent Vulkan pipeline windows in flight (1 disables overlap)",
+            )
             if op == "run":
                 p.add_argument(
                     "--also",

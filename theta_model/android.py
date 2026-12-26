@@ -47,7 +47,9 @@ def model_allocation(plan, rank, gpu, budget):
     if gpu:
         # Up to 32 admitted sequences, one table per layer and four dispatch rows.
         page_metadata += (32 * layers + 4) * (32 + 2048 * 4)
-    workspace = (16 << 20) + max(peak, 4 * activation + readback + page_metadata)
+    # Up to four windows of four reusable host rows on a Vulkan pipeline.
+    pipeline_rows = 12 * dim * 4 if gpu and len(plan["cuts"]) > 2 else 0
+    workspace = (16 << 20) + max(peak, 4 * activation + readback + page_metadata + pipeline_rows)
     direction = (2 << 20) + dim * 4 * 2
     allocation = {
         "weights": weights,
