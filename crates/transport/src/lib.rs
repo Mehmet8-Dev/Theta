@@ -122,6 +122,15 @@ fn server_config(
 impl Channel {
     /// The PEM bundle contains the worker key, leaf and cluster root, in that order.
     pub fn prepare(plan: TransferPlan, route: Route, pem: &[u8], pool: &Pool) -> Result<Self> {
+        Self::prepare_bound(plan, route, pem, pool, None)
+    }
+    pub fn prepare_bound(
+        plan: TransferPlan,
+        route: Route,
+        pem: &[u8],
+        pool: &Pool,
+        client: Option<std::net::Ipv4Addr>,
+    ) -> Result<Self> {
         let certs = CertificateDer::pem_slice_iter(pem).collect::<Result<Vec<_>, _>>()?;
         Self::open(
             plan,
@@ -130,6 +139,7 @@ impl Channel {
             Some(PrivateKeyDer::from_pem_slice(pem)?),
             None,
             pool,
+            client,
         )
     }
     pub fn mobile(
@@ -140,7 +150,7 @@ impl Channel {
         pool: &Pool,
     ) -> Result<Self> {
         ensure!(plan.rank != 0, "mobile worker cannot act as hub");
-        Self::open(plan, route, certs, None, Some(resolver), pool)
+        Self::open(plan, route, certs, None, Some(resolver), pool, None)
     }
     fn open(
         plan: TransferPlan,
@@ -149,6 +159,7 @@ impl Channel {
         key: Option<PrivateKeyDer<'static>>,
         resolver: Option<Arc<dyn rustls::client::ResolvesClientCert>>,
         pool: &Pool,
+        client: Option<std::net::Ipv4Addr>,
     ) -> Result<Self> {
         let bytes = required(&plan)?;
         ensure!(
@@ -191,14 +202,12 @@ impl Channel {
             tls.alpn_protocols = vec![ALPN.to_vec()];
             let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
             config.transport_config(limits());
-            let mut ep = Endpoint::client(
-                if route.hub.is_ipv4() {
-                    "0.0.0.0:0"
-                } else {
-                    "[::]:0"
-                }
-                .parse()?,
-            )?;
+            let bind = match client {
+                Some(ip) => SocketAddr::new(ip.into(), 0),
+                None if route.hub.is_ipv4() => "0.0.0.0:0".parse()?,
+                None => "[::]:0".parse()?,
+            };
+            let mut ep = Endpoint::client(bind)?;
             ep.set_default_client_config(config);
             ep
         };

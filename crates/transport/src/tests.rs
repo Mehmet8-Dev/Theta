@@ -3,6 +3,15 @@ use infer_core::{Epoch, NodeId, RunId};
 use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair};
 
 pub(super) fn cluster(n: usize, size: u64, rounds: u32) -> (Vec<Channel>, Pool) {
+    cluster_bound(n, size, rounds, None)
+}
+
+fn cluster_bound(
+    n: usize,
+    size: u64,
+    rounds: u32,
+    client: Option<std::net::Ipv4Addr>,
+) -> (Vec<Channel>, Pool) {
     let mut ca = CertificateParams::default();
     ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let root = KeyPair::generate().unwrap();
@@ -42,7 +51,7 @@ pub(super) fn cluster(n: usize, size: u64, rounds: u32) -> (Vec<Channel>, Pool) 
             payload_bytes: size,
             timeout_ms: 30000,
         };
-        let channel = Channel::prepare(
+        let channel = Channel::prepare_bound(
             p,
             Route {
                 hub,
@@ -51,6 +60,7 @@ pub(super) fn cluster(n: usize, size: u64, rounds: u32) -> (Vec<Channel>, Pool) 
             },
             pem.as_bytes(),
             &pool,
+            client,
         )
         .unwrap();
         if i == 0 {
@@ -110,4 +120,23 @@ async fn matrix_frame_binds_step_shape_and_finite_values() {
         hub.send(1, [4, 8], &[0.; 32]).await.unwrap();
         assert!(peer.receive_from(0, step, shape).await.is_err());
     }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn explicit_client_address_reaches_hub() {
+    let client = std::net::Ipv4Addr::new(127, 0, 0, 2);
+    let (mut channels, _) = cluster_bound(2, 8192, 1, Some(client));
+    let (hub, leaf) = tokio::try_join!(
+        channels.remove(0).matrix_link(),
+        channels.remove(0).matrix_link()
+    )
+    .unwrap();
+    hub.check_peer(1, client.into()).unwrap();
+    leaf.check_peer(0, std::net::Ipv4Addr::LOCALHOST.into())
+        .unwrap();
+    assert!(
+        hub.check_peer(1, std::net::Ipv4Addr::LOCALHOST.into())
+            .is_err()
+    );
 }
