@@ -241,11 +241,17 @@ fn qkv_slots(weights: &BTreeMap<String, Matrix>, layer: usize) -> Option<Vec<usi
     }
 }
 
+pub(super) enum Activation {
+    Wait(futures_util::future::BoxFuture<'static, ()>),
+    Ready(Option<Box<dyn infer_backend::DecoderInput>>),
+}
+
 pub struct Stage {
     pub host_pool: super::pages::Pool,
     pub resident_limit: usize,
     pub batch_limits: Arc<Vec<(usize, usize)>>,
     pub graphs: Arc<[Graph; 4]>,
+    pub resident_graphs: Arc<[Vec<Graph>; 4]>,
     pub workers: Option<Workers>,
     pub gpu: bool,
     pub plan: Arc<Plan>,
@@ -424,6 +430,19 @@ impl Stage {
             resident_limit,
             batch_limits,
             graphs,
+            resident_graphs: Arc::new(std::array::from_fn(|i| {
+                let depth = i + 1;
+                let max = if depth == 1 || plan.weights.len() > 1 {
+                    resident_limit * depth
+                } else {
+                    0
+                };
+                (1..=max)
+                    .map(|width| {
+                        Graph::resident(rank, plan.weights.len(), plan.direct, width, depth)
+                    })
+                    .collect()
+            })),
             workers: None,
             gpu,
             plan: Arc::new(plan),
@@ -441,6 +460,7 @@ impl Stage {
             resident_limit: self.resident_limit,
             batch_limits: self.batch_limits.clone(),
             graphs: self.graphs.clone(),
+            resident_graphs: self.resident_graphs.clone(),
             workers: None,
             gpu: self.gpu,
             plan: self.plan.clone(),
@@ -452,22 +472,14 @@ impl Stage {
             uploads: 0,
         }
     }
-    pub(super) async fn activation_input(
-        &self,
-        rows: usize,
-    ) -> Result<Option<Box<dyn infer_backend::DecoderInput>>> {
-        // One stage owns admission. Never hold the backend mutex while
-        // waiting for an ACK, a stream reset or a cancelled GPU job.
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            loop {
-                let wait = self.device.lock().unwrap().decoder_wait();
-                let Some(wait) = wait else { break };
-                wait.await;
-            }
-        })
-        .await
-        .context("activation slots still owned by transport")?;
-        self.device.lock().unwrap().decoder_input(rows)
+    // Check and reserve on the worker under one lock. The executor receives
+    // a notification future without a guard when Quinn still pins every slot.
+    pub(super) fn activation_input(&self, rows: usize) -> Result<Activation> {
+        let mut device = self.device.lock().unwrap();
+        if let Some(wait) = device.decoder_wait() {
+            return Ok(Activation::Wait(wait));
+        }
+        Ok(Activation::Ready(device.decoder_input(rows)?))
     }
     pub(super) fn embed_into(&self, token: usize, row: &mut [f32]) -> Result<()> {
         self.matrix("token_embd")?.read_row(token, row)?;
@@ -476,39 +488,27 @@ impl Stage {
     }
     pub(super) fn submit_resident(
         &self,
-        micro: &mut [super::Work],
-        jobs: &mut [super::Sequence],
+        batch: &mut [super::dag::ResidentRow],
+        predict: bool,
         input: Option<Box<dyn infer_backend::DecoderInput>>,
     ) -> Result<infer_backend::DecoderOutput> {
         let range = self.plan.cuts[self.rank]..self.plan.cuts[self.rank + 1];
-        // Borrow disjoint sequence caches in storage order, restore wire order before dispatch.
-        let mut rows = Vec::with_capacity(micro.len());
-        for (seq, job) in jobs.iter_mut().enumerate() {
-            let Some((lane, work)) = micro.iter_mut().enumerate().find(|(_, w)| w.seq == seq)
-            else {
-                continue;
-            };
-            let local = &mut job.caches[range.clone()];
+        let mut rows = Vec::with_capacity(batch.len());
+        for row in batch {
+            let local = &mut row.caches[range.clone()];
             ensure!(
                 local
                     .iter()
-                    .all(|c| c.cursor == work.pos && c.cursor < c.capacity),
+                    .all(|c| c.cursor == row.pos && c.cursor < c.capacity),
                 "stale resident KV"
             );
-            rows.push((
-                lane,
-                infer_backend::DecoderRow {
-                    input: std::mem::take(&mut work.activation),
-                    pos: work.pos,
-                    capacity: job.reserved,
-                    caches: local.iter_mut().map(|c| &mut c.device).collect(),
-                },
-            ));
+            rows.push(infer_backend::DecoderRow {
+                input: std::mem::take(&mut row.x),
+                pos: row.pos,
+                capacity: row.capacity,
+                caches: local.iter_mut().map(|c| &mut c.device).collect(),
+            });
         }
-        ensure!(rows.len() == micro.len(), "aliased decoder rows");
-        rows.sort_unstable_by_key(|(lane, _)| *lane);
-        let rows = rows.into_iter().map(|(_, row)| row).collect();
-        let predict = micro.iter().all(|w| w.predict);
         let mut device = self.device.lock().unwrap();
         match input {
             Some(slot) => device.submit_mapped(rows, predict, slot),
