@@ -60,6 +60,10 @@ def configure(commands):
             if op == "run":
                 p.add_argument(
                     "--also",
+            p.add_argument(
+                "--thermal", choices=("auto", "observe", "off"), default="off",
+                help="Adapt at request boundaries, report only, or disable thermal sampling",
+            )
                     action="append",
                     default=[],
                     metavar="PROMPT",

@@ -42,7 +42,12 @@ def model_allocation(plan, rank, gpu, budget):
     activation = 4 * (8 * dim + 4 * spec["ffn"] + spec["context"])
     # Keep runtime and QUIC overhead separate from KV and resident weights.
     readback = 4 * 65536 * 4 if gpu else 0
-    workspace = (16 << 20) + max(peak, 4 * activation + readback)
+    # Page ownership, generations and free lists are separate from KV payload.
+    page_metadata = spec["context"] * layers * 64
+    if gpu:
+        # Up to 32 admitted sequences, one table per layer and four dispatch rows.
+        page_metadata += (32 * layers + 4) * (32 + 2048 * 4)
+    workspace = (16 << 20) + max(peak, 4 * activation + readback + page_metadata)
     direction = (2 << 20) + dim * 4 * 2
     allocation = {
         "weights": weights,
@@ -92,11 +97,12 @@ class Application:
             self.discard()
             raise
 
-    def launch(self, index, digest, backend, allocation):
+    def launch(self, index, digest, backend, allocation, thermal=False):
         try:
             ticket = json.dumps(
                 dict(
                     version=2,
+                    thermal=thermal,
                     rank=index,
                     digest=digest,
                     backend=backend,

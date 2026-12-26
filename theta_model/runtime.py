@@ -93,12 +93,74 @@ def wireless_rtt(serial, hub):
     return round(statistics.median(values) * 1e6)
 
 
+class ThermalPolicy:
+    """Use a single immutable window for every rank in one request."""
+
+    def __init__(self, mode):
+        check(mode in ("off", "observe", "auto"), "Unknown thermal policy")
+        self.mode = mode
+        self.supported = False
+        self.limited = []
+        self.previous = None
+
+    def select(self, requested, hybrid):
+        start = time.monotonic_ns()
+        window = 1 if hybrid else requested
+        if self.mode == "auto" and self.supported and self.limited:
+            window = max(1, window // 2)
+        changed = self.previous is not None and self.previous != window
+        self.previous = window
+        return window, dict(
+            mode=self.mode,
+            supported=self.supported,
+            requested=requested,
+            effective=window,
+            limited_ranks=self.limited.copy(),
+            changed=changed,
+            decision_ns=time.monotonic_ns() - start,
+        )
+
+    @staticmethod
+    def decode_quarters(stage_times):
+        # The coordinator clock excludes UI delivery jitter and initial prefill.
+        if len(stage_times) < 5 or None in stage_times:
+            return None
+        n = (len(stage_times) - 1) // 4
+        first = stage_times[n] - stage_times[0]
+        last = stage_times[-1] - stage_times[-1 - n]
+        if min(first, last) <= 0:
+            return None
+        return dict(
+            intervals=n,
+            first_tps=n * 1e9 / first,
+            last_tps=n * 1e9 / last,
+            retained_pct=100 * first / last,
+        )
+
+    def update(self, profiles, decision):
+        if self.mode == "off" or not self.supported:
+            return
+        limited = []
+        for i, profile in enumerate(profiles):
+            sample = profile.get("thermal")
+            check(
+                profile.get("effective_window") == decision["effective"]
+                and isinstance(sample, dict) and type(sample.get("limited")) is bool,
+                "Inconsistent thermal plan or missing rank report",
+            )
+            if sample["limited"]:
+                limited.append(i)
+        self.limited = limited
+        decision["next_limited_ranks"] = limited.copy()
+
+
 class Group:
     def __init__(self, repo, binary, arm, model, args):
         self.repo, self.binary, self.arm, self.model, self.args = repo, binary, arm, model, args
         self.tokens = Tokenizer(model.meta)
         self.spec = model.spec(args.context)
         self.epoch = 0
+        self.thermal = ThermalPolicy(getattr(args, "thermal", "off"))
         self.hub = str(ipaddress.IPv4Address(args.hub))
         check(all(s.strip() for s in args.android), "Empty Android serial")
         self.mobile_only = getattr(args, "android_only", False)
@@ -229,6 +291,7 @@ class Group:
             self.plan["hub"] = f"{self.hub}:{secrets.randbelow(15000) + 49000}"
         else:
             with socket.socket(type=socket.SOCK_DGRAM) as s:
+        self.plan["thermal"] = self.thermal.mode != "off"
                 s.bind((self.hub, 0))
                 self.plan["hub"] = f"{self.hub}:{s.getsockname()[1]}"
         self.plan["direct"] = self.n >= 3 and not getattr(args, "relay", False)
@@ -260,7 +323,9 @@ class Group:
         for i in reversed(range(self.n)):
             serial, d = devices[i], dirs[i]
             if i in apps:
-                apps[i].launch(i, digest, names[i], self.profiles[i]["allocation"])
+                apps[i].launch(
+                    i, digest, names[i], self.profiles[i]["allocation"], self.plan["thermal"]
+                )
                 continue
             cmd = self.command(
                 serial,
@@ -283,6 +348,7 @@ class Group:
             check(ready.get("rank") == i and ready.get("ready"), "Rank unavailable")
 
     def cleanup_pending(self, app):
+        self.thermal.supported = all(s.get("thermal") == 1 for s in self.ready)
         if not self.ready:
             app.discard()
 
@@ -354,10 +420,15 @@ class Group:
             trace_position=position,
             input=ids,
             count=count,
-            window=self.args.window,
+            window=window,
             scoped=self.scoped,
             prefill_chunk=chunk,
             paired=all(stage.get("paired", False) for stage in self.ready),
+        window, decision = self.thermal.select(self.args.window, self.args.hybrid)
+        if window == 1:
+            chunk, speculate = None, False
+        elif chunk is not None:
+            chunk = min(chunk, window)
             batch=extra,
             speculate=speculate,
             live=admit is not None,
@@ -469,6 +540,9 @@ class Group:
             else None,
             interval_s={
                 f"p{p}": intervals[(len(intervals) * p - 1) // 100] if intervals else None
+        self.thermal.update(profiles, decision)
+        if self.thermal.mode != "off":
+            decision["decode_quarters"] = self.thermal.decode_quarters(stage_times)
                 for p in (50, 95, 99)
             },
             tokens=output,
@@ -482,3 +556,4 @@ class Group:
             batch=[dict(tokens=v, text=self.tokens.decode(v)) for v in others],
             aggregate_tps=(len(output) + sum(map(len, others))) / wall,
         )
+            thermal=decision,
