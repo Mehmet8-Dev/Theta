@@ -80,7 +80,41 @@ impl Pending {
     }
 }
 
+#[derive(Default, Clone, Copy)]
+pub struct PageStats {
+    pub live: u64,
+    pub peak: u64,
+    pub allocations: u64,
+    pub reused: u64,
+    pub alloc_ns: u64,
+}
 pub trait Backend: Send {
+    fn set_kv_context(&mut self, _context: usize) {}
+    fn page_stats(&self) -> PageStats {
+        PageStats::default()
+    }
+    fn attention_limit(&self, _qkv: usize, _out: usize, _width: usize, _dim: usize) -> usize {
+        1
+    }
+    fn submit_attention_rows(
+        &mut self,
+        _ops: &[Attention<'_>],
+        _caches: &mut [&mut Option<DeviceCache>],
+    ) -> Result<Pending> {
+        anyhow::bail!("unsupported attention batch")
+    }
+    fn batch_limit(&self, _gate: usize, _down: usize) -> usize {
+        1
+    }
+    fn submit_batch(
+        &mut self,
+        _gate: usize,
+        _down: usize,
+        _x: &[f32],
+        _rows: usize,
+    ) -> Result<Pending> {
+        anyhow::bail!("unsupported FFN batch")
+    }
     fn trim_idle(&mut self) {}
     fn set_kv_budget(&mut self, _bytes: usize) {}
     fn submit_attention(
