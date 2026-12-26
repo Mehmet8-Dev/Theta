@@ -1,7 +1,9 @@
 //! Persistent Theta decoder. One request uses one fresh cache and authenticated group.
 mod dag;
 mod math;
+mod pages;
 mod selection;
+mod thermal;
 mod trace;
 use anyhow::{Context, Result, ensure};
 use infer_core::{Epoch, NodeId, RunId, TransferPlan};
@@ -94,6 +96,10 @@ struct Work {
 #[derive(Default)]
 struct Profile {
     scheduled: u64,
+    gpu_batches: u64,
+    attention_batches: u64,
+    attention_rows: u64,
+    batched_rows: u64,
     cpu_jobs: u64,
     peak_lanes: usize,
     deferred: u64,
@@ -174,7 +180,11 @@ impl Stage {
         req: &Request,
         source: &mut impl BufRead,
         link: Option<&MatrixLink>,
+        monitor: &mut thermal::Monitor,
     ) -> Result<serde_json::Value> {
+        monitor.begin();
+        let kv_before = self.page_stats();
+        let host_before = self.host_pool.stats();
         let before = link.map(MatrixLink::udp_bytes).unwrap_or_default();
         let mut timing = Profile::default();
         if self.plan.tensor {
@@ -305,6 +315,7 @@ impl Stage {
             }
             // Hub relays with 3+ ranks forward one token at a time. Waiting for
             // the next lane at a downstream rank would stall that relay.
+            let local_start = timing.compute + timing.gpu_wait;
             let scheduled = req.paired && window > 1 && (direct || peers <= 2) && !hybrid;
             let serial = if scheduled {
                 self.select_trace(micro[0].pos, begin, false);
@@ -448,6 +459,15 @@ impl Stage {
                     timing.network += t.elapsed().as_nanos();
                 }
             }
+            if self.plan.thermal && req.trace_position.is_none() {
+                let pos = micro.iter().map(|w| w.pos).max().unwrap();
+                monitor.observe(
+                    micro.len(),
+                    pos,
+                    micro.iter().all(|w| w.predict && !w.draft),
+                    timing.compute + timing.gpu_wait - local_start,
+                );
+            }
             let mut micro = micro.into_iter().peekable();
             let mut prefetched = None;
             while let Some(work) = micro.next() {
@@ -457,10 +477,7 @@ impl Stage {
                     if job.done || job.tokens.get(work.pos) != Some(&work.token) {
                         // Discard a rejected lookahead on every rank before the next step.
                         for cache in &mut job.caches {
-                            cache.truncate(
-                                job.pos,
-                                self.plan.local_kv(rank) * dim / self.plan.spec.heads,
-                            );
+                            cache.truncate(job.pos);
                         }
                         continue;
                     }
@@ -596,6 +613,16 @@ impl Stage {
         });
         let first = generated.next().unwrap();
         let rest = generated.collect::<Vec<_>>();
+        let kv = self.page_stats();
+        let host = self.host_pool.stats();
+        let page_bytes = 8 * self.plan.local_kv(rank) * (dim / self.plan.spec.heads);
+        let report = |after: infer_backend::PageStats, before: infer_backend::PageStats| {
+            json!({
+                "live":after.live,"peak_session":after.peak,"peak_live_bytes":after.peak*page_bytes as u64,
+                "allocations":after.allocations-before.allocations,"reused":after.reused-before.reused,
+                "alloc_ns":after.alloc_ns-before.alloc_ns,"page_bytes":page_bytes,"tail_waste_bytes":0
+            })
+        };
         let mut udp = (0, 0);
         if let Some(conn) = link {
             conn.seal().await?;
@@ -604,7 +631,11 @@ impl Stage {
         }
         Ok(
             json!({"complete":first,"batch":rest,"proposed":proposed,"accepted":accepted,"epoch":req.epoch,"rank":rank,"forward_ns":timing.compute,
+            "thermal":self.plan.thermal.then(||monitor.report()),"effective_window":window,
             "prefill_ns":prefill,"first_selection_ns":first_selection,"first_sync_ns":first_sync,
+            "gpu_attention_batches":timing.attention_batches,"gpu_attention_rows":timing.attention_rows,
+            "gpu_ffn_batches":timing.gpu_batches,"gpu_ffn_rows":timing.batched_rows,
+            "kv_gpu_pages":report(kv,kv_before),"kv_host_pages":report(host,host_before),
             "cpu_jobs":timing.cpu_jobs,"peak_lanes":timing.peak_lanes,"scheduled":timing.scheduled,"deferred":timing.deferred,"gpu_wait_ns":timing.gpu_wait,
             "trace":self.trace,"gpu_dispatch_ns":self.gpu_ns,"transfer_wait_ns":timing.network,"token_sync_ns":timing.sync,
             "udp_bytes":udp,"layers":timing.steps,"reduce":timing.reduce,"all_reduce":timing.all_reduce}),
@@ -726,6 +757,7 @@ async fn main() -> Result<()> {
         fs::File::open(dir.join(format!("{rank}.bin")))?,
         a[5].parse()?,
     )?;
+    let mut monitor = thermal::Monitor::new(&stage.name(), stage.plan.thermal);
     let pem = if n > 1 {
         fs::read(dir.join(format!("{rank}.pem")))?
     } else {
@@ -782,7 +814,7 @@ async fn main() -> Result<()> {
             link.as_ref(),
             rank,
             1,
-            json!({"coord":1,"dag_window":4,"paired":true,"ready":stage.name(),"tensor":stage.plan.tensor,"rank":rank,"resident_bytes":stage.uploads,"direct":stage.plan.direct && n>=3}),
+            json!({"thermal":1,"coord":1,"dag_window":4,"paired":true,"ready":stage.name(),"tensor":stage.plan.tensor,"rank":rank,"resident_bytes":stage.uploads,"direct":stage.plan.direct && n>=3}),
         ),
     )
     .await??;
@@ -856,7 +888,9 @@ async fn main() -> Result<()> {
             Duration::from_secs(if stage.plan.tensor { 1200 } else { 300 }),
             async {
                 wait_for_admission(&mut stage).await?;
-                let row = stage.generate(&req, &mut source, link.as_ref()).await?;
+                let row = stage
+                    .generate(&req, &mut source, link.as_ref(), &mut monitor)
+                    .await?;
                 reports(link.as_ref(), rank, 3, row).await
             },
         )

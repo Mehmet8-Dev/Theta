@@ -238,6 +238,7 @@ struct Lane {
 #[derive(Default)]
 struct Output {
     lane: Lane,
+    batch: Vec<(usize, Lane)>,
     projection: Option<Pending>,
     timing: Profile,
     gpu_ns: u128,
@@ -251,7 +252,22 @@ impl Output {
             Op::Embed => data.x = stage.embedding(token)?,
             Op::Norm(phase) => data.part = stage.normalize(phase, &data.x)?,
             Op::Project(phase) => {
+                let rows = self.batch.len() + 1;
                 self.projection = Some(match phase {
+                    Phase::Attention(l) if rows > 1 => {
+                        self.timing.attention_batches = 1;
+                        self.timing.attention_rows = rows as u64;
+                        let inputs = std::iter::once(data)
+                            .chain(self.batch.iter_mut().map(|(_, lane)| lane))
+                            .map(|lane| {
+                                Ok((
+                                    lane.part.as_slice(),
+                                    lane.cache.as_mut().context("missing batch KV")?,
+                                ))
+                            })
+                            .collect::<Result<Vec<_>>>()?;
+                        stage.attention_batch(l, inputs)?
+                    }
                     Phase::Attention(l) => stage.attention_projection(
                         l,
                         &data.part,
@@ -259,10 +275,19 @@ impl Output {
                         pos,
                         true,
                     )?,
-                    Phase::Ffn(l) => stage.ffn_projection(l, &data.part, true)?,
+                    Phase::Ffn(l) => {
+                        if rows > 1 {
+                            for (_, other) in &self.batch {
+                                data.part.extend_from_slice(&other.part);
+                            }
+                            self.timing.gpu_batches = 1;
+                            self.timing.batched_rows = rows as u64;
+                        }
+                        stage.ffn_projection(l, &data.part, true)?
+                    }
                 });
-                self.timing.scheduled = 1;
-                self.timing.steps = u64::from(matches!(phase, Phase::Ffn(_)));
+                self.timing.scheduled = rows as u64;
+                self.timing.steps = rows as u64 * u64::from(matches!(phase, Phase::Ffn(_)));
             }
             Op::Residual => add(&mut data.x, &data.part)?,
             _ => anyhow::bail!("network operation on compute queue"),
@@ -345,11 +370,27 @@ impl Window<'_> {
                 if let Some(result) = out.projection.take() {
                     let deferred = matches!(result, Pending::Async(_));
                     let wait = Instant::now();
-                    out.lane.part = result.complete().await?;
-                    ensure!(out.lane.part.len() == self.dim, "invalid projection width");
+                    let result = result.complete().await?;
+                    ensure!(
+                        result.len() == self.dim * (1 + out.batch.len()),
+                        "invalid projection width"
+                    );
+                    if out.batch.is_empty() {
+                        out.lane.part = result;
+                    } else {
+                        out.lane.part.truncate(self.dim);
+                        out.lane.part.copy_from_slice(&result[..self.dim]);
+                        for ((_, lane), values) in out
+                            .batch
+                            .iter_mut()
+                            .zip(result[self.dim..].chunks_exact(self.dim))
+                        {
+                            lane.part.copy_from_slice(values);
+                        }
+                    }
                     if deferred {
                         out.timing.gpu_wait = wait.elapsed().as_nanos();
-                        out.timing.deferred = 1;
+                        out.timing.deferred = out.timing.scheduled;
                     }
                 }
             }
@@ -389,6 +430,11 @@ impl Stage {
         let mut run = Run::new(graph, shared);
         let mut lanes: [Lane; 4] = Default::default();
         let mut events = FuturesUnordered::new();
+        // A join spans the entire window. Never wait on a later token
+        // that depends on this phase's own KV write.
+        let independent = !shared.iter().any(|&v| v);
+        let mut waiting = Vec::with_capacity(width);
+        let mut waiting_layer = None;
         while run.left != 0 {
             while let Some(id) = run.take() {
                 let node = &graph.nodes[id];
@@ -398,8 +444,32 @@ impl Stage {
                     ..Default::default()
                 };
                 match node.op {
-                    Op::Project(Phase::Attention(l)) => {
-                        out.lane.cache = Some(std::mem::take(&mut jobs[work.seq].caches[l]))
+                    Op::Project(phase) => {
+                        let limit = match phase {
+                            Phase::Attention(l) => {
+                                let cache = std::mem::take(&mut jobs[work.seq].caches[l]);
+                                ensure!(cache.cursor == work.pos, "stale attention lane");
+                                out.lane.cache = Some(cache);
+                                if independent {
+                                    self.batch_limits[l].0
+                                } else {
+                                    1
+                                }
+                            }
+                            Phase::Ffn(l) => self.batch_limits[l].1,
+                        };
+                        if width > 1 && limit >= width {
+                            ensure!(
+                                *waiting_layer.get_or_insert(phase) == phase,
+                                "incompatible projection phases"
+                            );
+                            if waiting.len() + 1 < width {
+                                waiting.push((id, out.lane));
+                                continue;
+                            }
+                            out.batch = std::mem::take(&mut waiting);
+                            waiting_layer = None;
+                        }
                     }
                     Op::Exchange(_) => out.timing.rx = timing.rx.take(),
                     _ => {}
@@ -413,6 +483,15 @@ impl Stage {
                 jobs[micro[node.lane].seq].caches[l] =
                     out.lane.cache.take().context("lost KV state")?;
             }
+            for (other, mut lane) in out.batch {
+                let target = &graph.nodes[other];
+                if let Op::Project(Phase::Attention(l)) = target.op {
+                    jobs[micro[target.lane].seq].caches[l] =
+                        lane.cache.take().context("lost batch KV")?;
+                }
+                lanes[target.lane] = lane;
+                run.finish(other)?;
+            }
             lanes[node.lane] = out.lane;
             let t = out.timing;
             if t.rx.is_some() {
@@ -423,6 +502,10 @@ impl Stage {
             timing.steps += t.steps;
             timing.compute += t.compute;
             timing.cpu_jobs += t.cpu_jobs;
+            timing.attention_batches += t.attention_batches;
+            timing.attention_rows += t.attention_rows;
+            timing.gpu_batches += t.gpu_batches;
+            timing.batched_rows += t.batched_rows;
             timing.scheduled += t.scheduled;
             timing.deferred += t.deferred;
             timing.gpu_wait += t.gpu_wait;

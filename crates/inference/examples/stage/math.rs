@@ -34,6 +34,8 @@ pub struct TensorLayout {
 }
 #[derive(Deserialize)]
 pub struct Plan {
+    #[serde(default)]
+    pub thermal: bool,
     pub reduce_block: Option<usize>,
     pub vocab_shards: Option<String>,
     pub tensor_layout: Option<TensorLayout>,
@@ -196,9 +198,8 @@ impl Matrix {
 pub struct Cache {
     device: Option<infer_backend::DeviceCache>,
     capacity: usize,
-    cursor: usize,
-    keys: Vec<f32>,
-    values: Vec<f32>,
+    pub(super) cursor: usize,
+    pages: Vec<super::pages::Page>,
 }
 impl Cache {
     pub fn new(capacity: usize) -> Self {
@@ -207,22 +208,23 @@ impl Cache {
             ..Default::default()
         }
     }
-    pub fn truncate(&mut self, pos: usize, width: usize) {
+    pub fn truncate(&mut self, pos: usize) {
         self.cursor = self.cursor.min(pos);
-        self.keys.truncate(pos * width);
-        self.values.truncate(pos * width);
+        self.pages.truncate(pos);
     }
 }
 use super::dag::{Graph, Workers};
 use infer_backend::Pending;
 use std::sync::{Arc, Mutex};
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
     Attention(usize),
     Ffn(usize),
 }
 
 pub struct Stage {
+    pub host_pool: super::pages::Pool,
+    pub batch_limits: Arc<Vec<(usize, usize)>>,
     pub graphs: Arc<[Graph; 4]>,
     pub workers: Option<Workers>,
     pub gpu: bool,
@@ -256,7 +258,9 @@ impl Stage {
             } else {
                 a.kv * (plan.cuts[rank + 1] - plan.cuts[rank])
             };
+        let host_pool = super::pages::Pool::new(used, plan.local_kv(rank) * (a.dim / a.heads));
         device.set_kv_budget(used);
+        device.set_kv_context(a.context);
         let mut uploads = 0;
         for t in &plan.weights[rank] {
             ensure!(
@@ -307,8 +311,40 @@ impl Stage {
             input.read(&mut [0])? == 0 && hex::encode(hash.finalize()) == plan.hashes[rank],
             "weight integrity failure"
         );
+        let batch_limits = Arc::new(
+            (0..a.layers)
+                .map(|l| {
+                    let slot = |name: &str| match &weights.get(name)?.w {
+                        Weights::Resident(ids) if ids.len() == 1 => Some(ids[0]),
+                        _ => None,
+                    };
+                    let attention = match (
+                        slot(&format!("blk.{l}.attn_qkv")),
+                        slot(&format!("blk.{l}.attn_output")),
+                    ) {
+                        (Some(q), Some(out)) => device.attention_limit(
+                            q,
+                            out,
+                            plan.local_kv(rank) * (a.dim / a.heads),
+                            a.dim / a.heads,
+                        ),
+                        _ => 1,
+                    };
+                    let ffn = match (
+                        slot(&format!("blk.{l}.ffn_swiglu")),
+                        slot(&format!("blk.{l}.ffn_down")),
+                    ) {
+                        (Some(g), Some(d)) => device.batch_limit(g, d),
+                        _ => 1,
+                    };
+                    (attention, ffn)
+                })
+                .collect(),
+        );
         let graphs = Arc::new(std::array::from_fn(|i| Graph::compile(&plan, rank, i + 1)));
         Ok(Self {
+            host_pool,
+            batch_limits,
             graphs,
             workers: None,
             gpu,
@@ -323,6 +359,8 @@ impl Stage {
     }
     pub fn worker(&self) -> Self {
         Self {
+            host_pool: self.host_pool.clone(),
+            batch_limits: self.batch_limits.clone(),
             graphs: self.graphs.clone(),
             workers: None,
             gpu: self.gpu,
@@ -341,7 +379,11 @@ impl Stage {
             Phase::Ffn(l) => self.norm(&format!("blk.{l}.ffn_norm"), x),
         }
     }
+    pub fn page_stats(&self) -> infer_backend::PageStats {
+        self.device.lock().unwrap().page_stats()
+    }
     pub fn trim_idle(&mut self) {
+        self.host_pool.trim();
         self.device.lock().unwrap().trim_idle();
     }
     pub fn select_trace(&mut self, pos: usize, begin: Instant, enabled: bool) {
@@ -462,6 +504,11 @@ impl Stage {
         self.ffn_projection(l, &normalized, false)?.immediate()
     }
     pub fn ffn_projection(&mut self, l: usize, x: &[f32], defer: bool) -> Result<Pending> {
+        let rows = x.len() / self.plan.spec.dim;
+        ensure!(
+            rows > 0 && rows * self.plan.spec.dim == x.len() && rows <= self.batch_limits[l].1,
+            "invalid FFN batch"
+        );
         let width = if self.plan.tensor {
             let cut = self
                 .plan
@@ -483,13 +530,25 @@ impl Stage {
             let up = self.matrix(&fused)?;
             let down = self.matrix(&format!("blk.{l}.ffn_down"))?;
             ensure!(
-                up.k == x.len() && up.n == width && down.n == x.len() && down.k == width,
+                up.k == self.plan.spec.dim
+                    && up.n == width
+                    && down.n == self.plan.spec.dim
+                    && down.k == width,
                 "invalid FFN shape"
             );
             if let (Weights::Resident(u), Weights::Resident(d)) = (&up.w, &down.w) {
                 if u.len() == 1 && d.len() == 1 {
                     let pair = (u[0], d[0]);
                     let start = Instant::now();
+                    if rows > 1 {
+                        let result = self
+                            .device
+                            .lock()
+                            .unwrap()
+                            .submit_batch(pair.0, pair.1, x, rows)?;
+                        self.gpu_ns += start.elapsed().as_nanos();
+                        return Ok(result);
+                    }
                     if defer {
                         let result = self
                             .device
@@ -546,6 +605,55 @@ impl Stage {
         let normalized = self.normalize(Phase::Attention(l), x)?;
         self.attention_projection(l, &normalized, cache, pos, false)?
             .immediate()
+    }
+    pub fn attention_batch(
+        &mut self,
+        l: usize,
+        mut rows: Vec<(&[f32], &mut Cache)>,
+    ) -> Result<Pending> {
+        let spec = &self.plan.spec;
+        let kv = self.plan.local_kv(self.rank);
+        let slot = |name: &str| -> Result<usize> {
+            match &self.matrix(name)?.w {
+                Weights::Resident(ids) if ids.len() == 1 => Ok(ids[0]),
+                _ => anyhow::bail!("missing batch weights"),
+            }
+        };
+        let slots = [slot(&format!("blk.{l}.attn_qkv"))?];
+        let output = slot(&format!("blk.{l}.attn_output"))?;
+        let mut ops = Vec::with_capacity(rows.len());
+        let mut devices = Vec::with_capacity(rows.len());
+        for (input, cache) in &mut rows {
+            ensure!(
+                input.len() == spec.dim
+                    && cache.cursor < cache.capacity
+                    && cache.cursor < spec.context,
+                "stale KV position"
+            );
+            ops.push(infer_backend::Attention {
+                slots: &slots,
+                output,
+                input,
+                heads: kv * (spec.heads / spec.kv),
+                kv,
+                dim: spec.dim / spec.heads,
+                pos: cache.cursor,
+                capacity: cache.capacity,
+                base: spec.base,
+            });
+            devices.push(&mut cache.device);
+        }
+        let start = Instant::now();
+        let pending = self
+            .device
+            .lock()
+            .unwrap()
+            .submit_attention_rows(&ops, &mut devices)?;
+        self.gpu_ns += start.elapsed().as_nanos();
+        for (_, cache) in rows {
+            cache.cursor += 1;
+        }
+        Ok(pending)
     }
     pub fn attention_projection(
         &mut self,
@@ -618,7 +726,7 @@ impl Stage {
             }
         }
         ensure!(
-            cache.device.is_none() && cache.keys.len() == pos * width,
+            cache.device.is_none() && cache.pages.len() == pos,
             "missing host KV history"
         );
         let (mut q, mut k, v) = if self.weights.contains_key(&fused) {
@@ -639,16 +747,15 @@ impl Stage {
                 (row[j], row[j + 1]) = (row[j] * c - row[j + 1] * s, row[j] * s + row[j + 1] * c);
             }
         }
+        cache.pages.push(self.host_pool.write(&k, &v)?);
         cache.cursor += 1;
-        cache.keys.extend(k);
-        cache.values.extend(v);
         let mut merged = vec![0.; n];
         let mut scores = vec![0.; pos + 1];
         for (i, head) in q.chunks_exact(d).enumerate() {
             let start = i / (h / kv) * d;
             for (t, z) in scores.iter_mut().enumerate() {
-                let a = t * width + start;
-                *z = infer_cpu::dot(head, &cache.keys[a..a + d]) / (d as f32).sqrt();
+                *z = infer_cpu::dot(head, &cache.pages[t].key()[start..start + d])
+                    / (d as f32).sqrt();
             }
             let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             for z in &mut scores {
@@ -656,10 +763,9 @@ impl Stage {
             }
             let total = scores.iter().sum::<f32>();
             for (t, z) in scores.iter().enumerate() {
-                let a = t * width + start;
                 for (dst, val) in merged[i * d..(i + 1) * d]
                     .iter_mut()
-                    .zip(&cache.values[a..a + d])
+                    .zip(&cache.pages[t].value()[start..start + d])
                 {
                     *dst += (*z / total) * val;
                 }
