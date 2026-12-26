@@ -201,6 +201,15 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
 }
 
 impl Backend for Vulkan {
+    fn configure_tensor_chain(&mut self, format: &str) -> Result<bool> {
+        self.prepare_tensor(format)
+    }
+    fn tensor_step(
+        &mut self,
+        step: infer_backend::TensorStep<'_>,
+    ) -> Result<infer_backend::TensorOutput> {
+        self.run_tensor(step)
+    }
     fn configure_reduction(&mut self, width: usize) -> Result<bool> {
         self.reduction = reduction::Reduction::new(self, width)?;
         Ok(self.reduction.is_some())

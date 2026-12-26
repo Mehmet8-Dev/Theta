@@ -12,7 +12,7 @@ use std::sync::Arc;
 pub(super) struct Reduction {
     pub width: usize,
     pub owner: Arc<()>,
-    ring: Ring,
+    pub(super) ring: Ring,
     pipeline: wgpu::ComputePipeline,
 }
 

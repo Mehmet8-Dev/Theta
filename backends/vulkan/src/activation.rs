@@ -8,6 +8,7 @@ use anyhow::{Context, Result, ensure};
 use infer_backend::{Attention, Backend, DecoderLayer, DecoderOutput, DecoderResult, DecoderRow};
 use wgpu::{BindGroup, Buffer, ComputePipeline, util::DeviceExt};
 
+mod tensor;
 struct Layer {
     qkv: Vec<usize>,
     output: usize,
@@ -25,6 +26,7 @@ struct Head {
 }
 
 pub(super) struct Decoder {
+    tensor: Option<tensor::Chain>,
     head: Option<Head>,
     layers: Vec<Layer>,
     pub(super) ring: Ring,
@@ -210,6 +212,7 @@ impl Vulkan {
             return Err(e.into());
         }
         self.decoder = Some(Decoder {
+            tensor: None,
             head,
             layers,
             ring,
@@ -237,6 +240,58 @@ impl Vulkan {
         let mut slot = c.ring.reserve((rows * c.width * 4) as u64)?;
         slot.map_write(self)?;
         Ok(Some(Box::new(slot)))
+    }
+
+    // Both local and tensor chains use the same RMSNorm, attention, residual
+    // and FFN kernels. The caller decides when the FFN row is complete.
+    fn encode_layer(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        rows: &mut [DecoderRow<'_>],
+        i: usize,
+        l: &Layer,
+        index: usize,
+    ) -> Result<Vec<std::sync::Arc<super::pages::Table>>> {
+        let c = self.decoder.as_ref().context("missing decoder")?;
+        let count = rows.len();
+        let width = c.width;
+        dispatch(encoder, &c.rms, &l.norms[0][index], count, 1);
+        let mut ops = Vec::with_capacity(count);
+        let mut caches = Vec::with_capacity(count);
+        for row in rows {
+            ops.push(Attention {
+                slots: &l.qkv,
+                output: l.output,
+                input: &row.input,
+                heads: c.heads,
+                kv: c.kv,
+                dim: width / c.heads,
+                pos: row.pos,
+                capacity: row.capacity,
+                base: c.base,
+            });
+            caches.push(&mut *row.caches[i]);
+        }
+        let readers = self
+            .encode_rows(&ops, &mut caches, encoder, false)?
+            .context("unsupported resident attention")?;
+        dispatch(
+            encoder,
+            &c.residual,
+            &c.add[index],
+            width.div_ceil(128),
+            count,
+        );
+        dispatch(encoder, &c.rms, &l.norms[1][index], count, 1);
+        dispatch(encoder, &self.packed, &l.gate, l.hidden, count);
+        dispatch(
+            encoder,
+            &self.packed,
+            self.downstream[l.down].as_ref().unwrap(),
+            width,
+            count,
+        );
+        Ok(readers)
     }
 
     pub(super) fn run_chain(
@@ -288,43 +343,7 @@ impl Vulkan {
         let mut encoder = self.device.create_command_encoder(&Default::default());
         let mut readers = Vec::with_capacity(count * c.layers.len());
         for (i, l) in c.layers.iter().enumerate() {
-            dispatch(&mut encoder, &c.rms, &l.norms[0][index], count, 1);
-            let mut ops = Vec::with_capacity(count);
-            let mut caches = Vec::with_capacity(count);
-            for row in &mut rows {
-                ops.push(Attention {
-                    slots: &l.qkv,
-                    output: l.output,
-                    input: &row.input,
-                    heads: c.heads,
-                    kv: c.kv,
-                    dim: width / c.heads,
-                    pos: row.pos,
-                    capacity: row.capacity,
-                    base: c.base,
-                });
-                caches.push(&mut *row.caches[i]);
-            }
-            readers.extend(
-                self.encode_rows(&ops, &mut caches, &mut encoder, false)?
-                    .context("unsupported resident attention")?,
-            );
-            dispatch(
-                &mut encoder,
-                &c.residual,
-                &c.add[index],
-                width.div_ceil(128),
-                count,
-            );
-            dispatch(&mut encoder, &c.rms, &l.norms[1][index], count, 1);
-            dispatch(&mut encoder, &self.packed, &l.gate, l.hidden, count);
-            dispatch(
-                &mut encoder,
-                &self.packed,
-                self.downstream[l.down].as_ref().unwrap(),
-                width,
-                count,
-            );
+            readers.extend(self.encode_layer(&mut encoder, &mut rows, i, l, index)?);
             dispatch(
                 &mut encoder,
                 &c.residual,
