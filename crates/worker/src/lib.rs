@@ -18,11 +18,16 @@ use tokio::{
 use tonic::transport::Channel;
 
 pub trait Platform: Send + Sync {
+    /// A platform can share one quota with a separately hosted decoder.
+    fn reserve(&self, _network: u64, _tensors: u64) -> Result<Option<Arc<dyn Send + Sync>>> {
+        Ok(None)
+    }
     fn resources(&self) -> (Budget, Health);
     fn prepare(&self, plan: TransferPlan, route: Route, pool: &Pool) -> Result<DataChannel>;
     fn event(&self, _state: &str) {}
 }
 struct Pending {
+    lease: Option<Arc<dyn Send + Sync>>,
     plan: TransferPlan,
     until: Instant,
     channel: Option<DataChannel>,
@@ -85,7 +90,9 @@ impl<P: Platform> Worker<P> {
             .transpose()?;
         let available_before = self.pool.available();
         let mut reserved = plan.payload_bytes;
+        let lease;
         let channel = if req.hub_addr.is_empty() {
+            lease = self.platform.reserve(reserved, 0)?;
             ensure!(
                 req.rounds == 0 && req.certificate_sha256.is_empty(),
                 "incomplete route"
@@ -101,6 +108,8 @@ impl<P: Platform> Worker<P> {
                 reserved <= infer_core::Budget::from(budget).usable_bytes(),
                 "insufficient buffer budget"
             );
+            let network = infer_transport::required(&plan)?;
+            lease = self.platform.reserve(network, reserved - network)?;
             let route = Route {
                 hub,
                 pins: req.certificate_sha256.clone(),
@@ -109,6 +118,7 @@ impl<P: Platform> Worker<P> {
             Some(self.platform.prepare(plan.clone(), route, &self.pool)?)
         };
         Ok(Pending {
+            lease,
             available_before,
             tensors: infer_tensor::Pool::new(TENSOR_BUDGET),
             plan,
@@ -164,6 +174,9 @@ impl<P: Platform> Worker<P> {
         for seq in 1u64.. {
             let (budget, health) = self.platform.resources();
             if let Some(job) = &held {
+                if infer_core::Budget::from(&budget).usable_bytes() <= job.reserved {
+                    job.tensors.trim();
+                }
                 if job.until <= Instant::now()
                     || job.reserved > infer_core::Budget::from(&budget).usable_bytes()
                 {
@@ -262,7 +275,10 @@ impl<P: Platform> Worker<P> {
                         let until = job.until;
                         let tensors = job.tensors.clone();
                         let device = self.device.clone();
+                        let lease = job.lease.clone();
                         transfer.spawn(async move {
+                            // Keep the charge through cancellation and session teardown.
+                            let _lease = lease;
                             if let Some(program) = program {
                                 let report = tokio::time::timeout_at(
                                     until,

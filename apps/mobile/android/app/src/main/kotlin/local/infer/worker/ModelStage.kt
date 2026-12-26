@@ -13,8 +13,9 @@ import java.io.File
  * There is no exported intent, shell command or executable path in the ticket.
  */
 @Suppress("DEPRECATION")
-internal class ModelStage(ctx: Context, private val limitMiB: Int, private val preference: String) {
+internal class ModelStage(ctx: Context, private val ledger: MemoryLedger, private val preference: String) {
     private val root = File(ctx.cacheDir, "stages").apply { mkdirs() }
+    private val pressure = File(root, "memory.pressure")
     private val binary = File(ctx.applicationInfo.nativeLibraryDir, "libtheta_stage.so")
     private val main = Handler(Looper.getMainLooper())
     private var child: Process? = null
@@ -30,13 +31,34 @@ internal class ModelStage(ctx: Context, private val limitMiB: Int, private val p
     fun start() {
         if (!binary.canExecute()) return
         watcher.startWatching()
-        File(root, "active").writeText(limitMiB.toString())
+        refresh(ledger.view())
+    }
+
+    private var published = -1L
+    fun refresh(view: MemoryLedger.View) {
+        if (closed || !binary.canExecute()) return
+        runCatching {
+            if (view.reason == "pressure" || view.memory.safe == 0L) {
+                pressure.createNewFile()
+            } else if (pressure.exists()) {
+                pressure.delete()
+            }
+        }
+        val free = if (child == null) view.free / MIB else 0L
+        if (published == free) return
+        val temp = File(root, "active.tmp")
+        runCatching {
+            temp.writeText("v2:$free")
+            if (temp.renameTo(File(root, "active"))) published = free
+        }
     }
 
     private fun accept(name: String) {
         if (closed) return
         val ticket = File(root, "$name.ready")
         val dir = File(root, name)
+        var lease = 0L
+        var result = "invalid"
         try {
             require(child == null && dir.canonicalFile.parentFile == root.canonicalFile)
             require(ticket.length() in 1L..2048L)
@@ -48,11 +70,22 @@ internal class ModelStage(ctx: Context, private val limitMiB: Int, private val p
             require(rank in 1..3 && hash.matches(Regex("[a-f0-9]{64}")))
             require(backend in setOf("cpu", "vulkan:0"))
             require(preference == "auto" || preference == backend.substringBefore(':'))
-            require(bytes in 1L..(limitMiB.toLong() shl 20))
+            require(job.getInt("version") == 2)
+            val parts = job.getJSONObject("allocation")
+            val allocation = Allocation(weights = parts.getLong("weights"), kv = parts.getLong("kv"),
+                workspace = parts.getLong("workspace"), tx = parts.getLong("tx"), rx = parts.getLong("rx"))
+            require(allocation.weights > 0 && allocation.kv > 0 && allocation.workspace > 0 &&
+                allocation.tx > 0 && allocation.rx > 0 && bytes == allocation.weights + allocation.kv)
+            result = "budget"
+            lease = ledger.reserve(allocation)
+            check(lease > 0)
+            result = "launch"
             val process = ProcessBuilder(binary.absolutePath, "serve", dir.absolutePath,
                 rank.toString(), hash, backend, bytes.toString())
-                .redirectErrorStream(true).start()
+                .redirectErrorStream(true)
+                .apply { environment()["THETA_PRESSURE_FILE"] = pressure.absolutePath }.start()
             child = process
+            val handle = lease
             Thread {
                 try {
                     process.inputStream.use { stream ->
@@ -62,15 +95,31 @@ internal class ModelStage(ctx: Context, private val limitMiB: Int, private val p
                     process.waitFor()
                 } finally {
                     process.destroy()
+                    process.waitFor()
+                    ledger.release(handle)
                     dir.deleteRecursively()
-                    main.post { if (child === process) child = null }
+                    main.post { if (child === process) { child = null; refresh(ledger.view()) } }
                 }
             }.start()
+            lease = 0L
+            result = "accepted"
+            refresh(ledger.view())
         } catch (_: Exception) {
-            // Refusal is visible to the controller as a failed group handshake.
+            // The controller can report refusal without waiting for QUIC timeout.
+            if (lease != 0L) {
+                child?.destroy()
+                child?.waitFor()
+                child = null
+                ledger.release(lease)
+            }
             if (child == null) dir.deleteRecursively()
         } finally {
             ticket.delete()
+            runCatching {
+                val temp = File(root, "$name.tmp")
+                temp.writeText(result)
+                temp.renameTo(File(root, "$name.reply"))
+            }
         }
     }
 

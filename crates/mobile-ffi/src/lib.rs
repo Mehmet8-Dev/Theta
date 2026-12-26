@@ -98,6 +98,19 @@ impl rustls::client::ResolvesClientCert for Identity {
         true
     }
 }
+struct Lease(Arc<Bridge>, i64);
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if let Ok(mut env) = self.0.vm.attach_current_thread() {
+            let _ = env.call_method(
+                &self.0.obj,
+                "releaseMemory",
+                "(J)V",
+                &[JValue::Long(self.1)],
+            );
+        }
+    }
+}
 struct Android {
     bridge: Arc<Bridge>,
     certs: Vec<CertificateDer<'static>>,
@@ -105,6 +118,22 @@ struct Android {
     limit: u64,
 }
 impl Platform for Android {
+    fn reserve(&self, network: u64, tensors: u64) -> Result<Option<Arc<dyn Send + Sync>>> {
+        let mut env = self.bridge.vm.attach_current_thread()?;
+        let id = env
+            .call_method(
+                &self.bridge.obj,
+                "reserveMemory",
+                "(JJ)J",
+                &[
+                    JValue::Long(network.try_into()?),
+                    JValue::Long(tensors.try_into()?),
+                ],
+            )?
+            .j()?;
+        ensure!(id > 0, "Android memory pressure or quota exceeded");
+        Ok(Some(Arc::new(Lease(self.bridge.clone(), id))))
+    }
     fn resources(&self) -> (Budget, Health) {
         let get = |name| {
             self.bridge
@@ -120,7 +149,7 @@ impl Platform for Android {
             Budget {
                 user_limit_bytes: self.limit,
                 available_bytes: self.bridge.memory().unwrap_or_default(),
-                reserve_bytes: 4 << 20,
+                reserve_bytes: 0,
             },
             Health {
                 charging: get("charging").filter(|v| *v >= 0).map(|v| v == 1),
@@ -145,7 +174,7 @@ async fn run(bridge: Arc<Bridge>, v: serde_json::Value) -> Result<()> {
     let boot = hex::decode(field("boot")?)?;
     let limit = v["mib"]
         .as_u64()
-        .filter(|i| (8..=512).contains(i))
+        .filter(|i| (32..=i32::MAX as u64).contains(i))
         .context("limit")?
         << 20;
     let mut roots = rustls::RootCertStore::empty();
@@ -178,7 +207,7 @@ async fn run(bridge: Arc<Bridge>, v: serde_json::Value) -> Result<()> {
         },
         node,
         boot,
-        pool: Pool::new(limit),
+        pool: Pool::new(limit.min(u32::MAX as u64)),
     };
     loop {
         bridge.notify("connecting")?;

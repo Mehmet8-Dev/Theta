@@ -1,6 +1,5 @@
 package local.infer.worker
 
-import android.app.ActivityManager
 import android.content.*
 import android.os.BatteryManager
 import android.net.nsd.NsdManager
@@ -33,7 +32,7 @@ private fun parseCert(text: String) = CertificateFactory.getInstance("X.509")
     .generateCertificate(Base64.decode(text, Base64.DEFAULT).inputStream()) as X509Certificate
 
 @Keep
-class NativeWorker(private val ctx: Context, private val alias: String, val notifyState: (String) -> Unit) {
+class NativeWorker internal constructor(private val ctx: Context, private val alias: String, private val ledger: MemoryLedger, val notifyState: (String) -> Unit) {
     companion object { init { System.loadLibrary("infer_mobile_ffi") } }
     external fun start(config: String): Boolean
     external fun stop()
@@ -46,10 +45,14 @@ class NativeWorker(private val ctx: Context, private val alias: String, val noti
         }
     }.getOrNull()
     fun available(): Long {
-        val info = ActivityManager.MemoryInfo()
-        ctx.getSystemService(ActivityManager::class.java).getMemoryInfo(info)
-        return info.availMem
+        val view = ledger.view()
+        // The worker protocol reports one payload size. We budget both directions.
+        return view.transfer + view.free / 2
     }
+    fun reserveMemory(network: Long, tensors: Long): Long = runCatching {
+        ledger.reserve(Allocation(tx = network, rx = network, tensors = tensors))
+    }.getOrDefault(0L)
+    fun releaseMemory(id: Long) = ledger.release(id)
     private fun level(name: String) = ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         ?.getIntExtra(name, -1) ?: -1
     fun battery() = ctx.getSystemService(BatteryManager::class.java)
@@ -63,7 +66,10 @@ class MainActivity : FlutterActivity() {
     private lateinit var channel: MethodChannel
     private var visible = false
     private var pairing = false
-    private val observer: (String) -> Unit = { channel.invokeMethod("event", it) }
+    private val observer: (String) -> Unit = {
+        if (it == "memory-update") channel.invokeMethod("memory", WorkerService.memory(this, 32, true))
+        else channel.invokeMethod("event", it)
+    }
 
     override fun onResume() {
         super.onResume()
@@ -130,7 +136,9 @@ class MainActivity : FlutterActivity() {
             try {
                 when (call.method) {
                     "discover" -> discover(result)
-                    "status" -> result.success(WorkerService.status(prefs.getString("node", null)) +
+                    "memory" -> result.success(WorkerService.memory(this,
+                        requireNotNull(call.argument<Int>("mib")), call.argument<Boolean>("automatic") == true))
+                    "status" -> result.success(WorkerService.status(this, prefs.getString("node", null)) +
                         ("usbInvite" to takeUsbInvite()))
                     "pair" -> {
                         check(!pairing && !WorkerService.active)
@@ -148,7 +156,8 @@ class MainActivity : FlutterActivity() {
                         check(visible && !pairing && !WorkerService.active)
                         check(prefs.contains("alias"))
                         WorkerService.launch(this, call.argument<Boolean>("charging") ?: true,
-                            requireNotNull(call.argument<Int>("mib")), call.argument<String>("backend") ?: "auto")
+                            requireNotNull(call.argument<Int>("mib")), call.argument<String>("backend") ?: "auto",
+                            call.argument<Boolean>("automatic") == true)
                         result.success(true)
                         if (android.os.Build.VERSION.SDK_INT >= 33 &&
                             checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=

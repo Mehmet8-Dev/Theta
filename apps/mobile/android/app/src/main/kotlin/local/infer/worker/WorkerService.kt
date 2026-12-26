@@ -21,16 +21,41 @@ class WorkerService : Service() {
         var active = false
             private set
 
-        fun status(node: String?) = mapOf("node" to node, "running" to active,
-            "backend" to backend, "selected" to selected, "state" to state, "mib" to limit, "charging" to charging)
+        private var ledger: MemoryLedger? = null
+        private var automatic = true
 
-        fun launch(ctx: Context, chargingOnly: Boolean, mib: Int, preference: String) {
+        fun memory(ctx: Context, mib: Int, auto: Boolean): Map<String, Any> {
+            val current = ledger
+            if (active && current != null) return current.view().fields()
+            return MemoryLedger(mib, auto) { memoryReading(ctx) }.view().fields()
+        }
+
+        fun status(ctx: Context, node: String?): Map<String, Any?> {
+            if (!active) {
+                val prefs = ctx.getSharedPreferences("memory", MODE_PRIVATE)
+                limit = prefs.getInt("mib", limit).coerceAtLeast(32)
+                automatic = prefs.getBoolean("automatic", automatic)
+            }
+            return mapOf("node" to node, "running" to active, "automatic" to automatic,
+                "backend" to backend, "selected" to selected, "state" to state, "mib" to limit,
+                "charging" to charging, "memory" to memory(ctx, limit, automatic))
+        }
+
+        fun launch(ctx: Context, chargingOnly: Boolean, mib: Int, preference: String, auto: Boolean) {
             require(preference in setOf("cpu", "vulkan", "auto"))
-            check(!active && mib in 32..512)
+            check(!active && ledger?.drained() != false)
+            val app = ctx.applicationContext
+            val next = MemoryLedger(mib, auto) { memoryReading(app) }
+            val snapshot = next.view()
+            check((snapshot.memory.total == 0L || mib <= snapshot.memory.maxMiB) && snapshot.free >= 32 * MIB)
             val intent = Intent(ctx, WorkerService::class.java)
             val component = if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(intent)
                 else ctx.startService(intent)
             checkNotNull(component)
+            ledger = next
+            automatic = auto
+            ctx.getSharedPreferences("memory", MODE_PRIVATE).edit()
+                .putInt("mib", mib).putBoolean("automatic", auto).apply()
             charging = chargingOnly
             limit = mib
             backend = preference
@@ -96,8 +121,9 @@ class WorkerService : Service() {
         try {
             startForeground(ID, notification())
             val prefs = getSharedPreferences("identity", MODE_PRIVATE)
+            val budget = checkNotNull(ledger)
             lateinit var current: NativeWorker
-            current = NativeWorker(applicationContext, requireNotNull(prefs.getString("alias", null))) { next ->
+            current = NativeWorker(applicationContext, requireNotNull(prefs.getString("alias", null)), budget) { next ->
                 main.post {
                     if (worker === current) {
                         if (next == "error") end(next) else update(next)
@@ -111,12 +137,40 @@ class WorkerService : Service() {
                 val config = JSONObject(prefs.all).put("mib", limit).put("backend", backend)
                     .put("boot", UUID.randomUUID().toString().replace("-", ""))
                 check(current.start(config.toString()))
-                stage = ModelStage(applicationContext, limit, backend).also { it.start() }
+                stage = ModelStage(applicationContext, budget, backend).also { it.start() }
+                main.post(monitor)
             }
         } catch (_: Exception) {
             end("error")
         }
         return START_NOT_STICKY
+    }
+
+    private var lowSamples = 0
+    private val monitor = object : Runnable {
+        override fun run() {
+            if (!active || worker == null) return
+            val view = ledger?.view() ?: return
+            lowSamples = if (view.memory.low) lowSamples + 1 else 0
+            stage?.refresh(view)
+            observer?.invoke("memory-update")
+            if (lowSamples >= 3) {
+                end("memory")
+                return
+            }
+            main.postDelayed(this, 5000)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        // UI_HIDDEN is a lifecycle transition, not a low-memory notification.
+        if (level in ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW..ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+            level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE) {
+            ledger?.pressure()
+            ledger?.view()?.let { stage?.refresh(it) }
+        }
     }
 
     private fun update(next: String) {
@@ -141,6 +195,8 @@ class WorkerService : Service() {
     }
 
     private fun release(reason: String) {
+        main.removeCallbacks(monitor)
+        ledger?.close()
         stage?.stop()
         stage = null
         worker?.stop()
