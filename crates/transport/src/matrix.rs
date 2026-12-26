@@ -4,10 +4,11 @@ use anyhow::{Context, Result, ensure};
 use futures_util::future::try_join_all;
 use infer_core::TransferPlan;
 use quinn::Connection;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Instant};
 
 const CHUNK: usize = 4096; // F32 elements
 pub struct MatrixLink {
+    block: usize,
     channel: Channel,
     peers: BTreeMap<usize, Connection>,
 }
@@ -44,6 +45,7 @@ impl Channel {
             peers.insert(0, conn);
         }
         Ok(MatrixLink {
+            block: CHUNK,
             channel: self,
             peers,
         })
@@ -94,6 +96,18 @@ fn token_frame(p: &TransferPlan, leaf: u32, position: u32, token: u32, ack: bool
 }
 
 impl MatrixLink {
+    pub fn set_reduction_block(&mut self, bytes: usize) -> Result<()> {
+        ensure!(
+            matches!(bytes, 512 | 1024 | 2048 | 4096 | 8192),
+            "invalid reduction block"
+        );
+        self.block = bytes / 4;
+        Ok(())
+    }
+    pub fn incremental(&self) -> bool {
+        self.block != CHUNK
+    }
+
     /// Set up consecutive leaf connections using the same pinned QUIC endpoints.
     /// The hub forwards observed socket addresses only. Never forward a private key.
     pub async fn pipeline(&mut self, pem: &[u8]) -> Result<()> {
@@ -154,7 +168,28 @@ impl MatrixLink {
     }
     /// The hub proposes one token. Leaves echo it only at their own KV cursor.
     pub async fn agree_token(&self, position: u32, choice: Option<u32>, vocab: u32) -> Result<u32> {
+        self.agree_scoped(position, choice, vocab, None).await
+    }
+    /// Optional (sequence, KV position) extends the existing run, epoch,
+    /// manifest and global step identity without changing legacy frames.
+    pub async fn agree_scoped(
+        &self,
+        position: u32,
+        choice: Option<u32>,
+        vocab: u32,
+        scope: Option<[u32; 2]>,
+    ) -> Result<u32> {
         let p = &self.channel.plan;
+        let frame = |leaf, token, ack| {
+            let mut bytes = token_frame(p, leaf, position, token, ack).to_vec();
+            if let Some(key) = scope {
+                for v in key {
+                    bytes.extend(v.to_be_bytes());
+                }
+            }
+            bytes
+        };
+        let size = if scope.is_some() { 112 } else { 104 };
         ensure!(
             position > 0 && (p.rank == 0) == choice.is_some(),
             "invalid token role or position"
@@ -163,13 +198,11 @@ impl MatrixLink {
             ensure!(token < vocab, "invalid token");
             try_join_all(self.peers.iter().map(|(&leaf, conn)| async move {
                 let mut stream = conn.open_uni().await?;
-                stream
-                    .write_all(&token_frame(p, leaf as u32, position, token, false))
-                    .await?;
+                stream.write_all(&frame(leaf as u32, token, false)).await?;
                 stream.finish()?;
-                let ack = conn.accept_uni().await?.read_to_end(104).await?;
+                let ack = conn.accept_uni().await?.read_to_end(size).await?;
                 ensure!(
-                    ack == token_frame(p, leaf as u32, position, token, true),
+                    ack == frame(leaf as u32, token, true),
                     "incorrect token acknowledgement"
                 );
                 Ok::<_, anyhow::Error>(())
@@ -178,17 +211,15 @@ impl MatrixLink {
             Ok(token)
         } else {
             let conn = &self.peers[&0];
-            let data = conn.accept_uni().await?.read_to_end(104).await?;
-            ensure!(data.len() == 104, "truncated token");
-            let token = u32::from_be_bytes(data[100..].try_into()?);
+            let data = conn.accept_uni().await?.read_to_end(size).await?;
+            ensure!(data.len() == size, "truncated token");
+            let token = u32::from_be_bytes(data[100..104].try_into()?);
             ensure!(
-                token < vocab && data == token_frame(p, p.rank, position, token, false),
+                token < vocab && data == frame(p.rank, token, false),
                 "token or KV position mismatch"
             );
             let mut stream = conn.open_uni().await?;
-            stream
-                .write_all(&token_frame(p, p.rank, position, token, true))
-                .await?;
+            stream.write_all(&frame(p.rank, token, true)).await?;
             stream.finish()?;
             Ok(token)
         }
@@ -289,15 +320,19 @@ impl MatrixLink {
                 .filter(|(id, _)| target.is_none_or(|t| t == **id))
                 .map(|(&peer, conn)| async move {
                     let mut stream = conn.open_uni().await?;
-                    let mut buf = Vec::with_capacity(CHUNK.min(values.len()) * 4);
-                    for (index, part) in values.chunks(CHUNK).enumerate() {
+                    #[cfg(target_endian = "big")]
+                    let mut buf = Vec::with_capacity(self.block.min(values.len()) * 4);
+                    for (index, part) in values.chunks(self.block).enumerate() {
                         let h = header(p, peer, step, p.rank != 0, shape, index, part.len());
-                        buf.clear();
-                        for v in part {
-                            buf.extend_from_slice(&v.to_le_bytes());
-                        }
                         stream.write_all(&h).await?;
-                        stream.write_all(&buf).await?;
+                        #[cfg(target_endian = "little")]
+                        stream.write_all(bytemuck::cast_slice(part)).await?;
+                        #[cfg(target_endian = "big")]
+                        {
+                            buf.clear();
+                            buf.extend(part.iter().flat_map(|v| v.to_le_bytes()));
+                            stream.write_all(&buf).await?;
+                        }
                     }
                     stream.finish()?;
                     Ok::<_, anyhow::Error>(())
@@ -312,34 +347,86 @@ impl MatrixLink {
         step: u32,
         shape: [usize; 2],
     ) -> Result<Vec<f32>> {
+        let n = elements(&self.channel.plan, step, shape)?;
+        self.receive_into(peer, step, shape, vec![0.; n], None)
+            .await
+    }
+    /// Optional receiver-local application timestamps. The first byte is
+    /// from the matrix header, the last is from the final payload chunk.
+    /// The future owns the buffer until every chunk and FIN are verified.
+    /// Cancellation or failure discards partial data instead of publishing it.
+    pub async fn receive_into<B: AsMut<[f32]>>(
+        &self,
+        peer: usize,
+        step: u32,
+        shape: [usize; 2],
+        buffer: B,
+        stamps: Option<&mut [Instant; 2]>,
+    ) -> Result<B> {
+        self.receive_chunks(peer, step, shape, buffer, stamps, None)
+            .await
+    }
+    /// Fold verified blocks into a private projection. The caller must discard
+    /// that projection on any error and commit the residual only after FIN.
+    pub async fn receive_chunks<B: AsMut<[f32]>>(
+        &self,
+        peer: usize,
+        step: u32,
+        shape: [usize; 2],
+        mut buffer: B,
+        mut stamps: Option<&mut [Instant; 2]>,
+        mut projection: Option<&mut [f32]>,
+    ) -> Result<B> {
         let p = &self.channel.plan;
         let n = elements(p, step, shape)?;
+        if let Some(local) = projection.as_ref() {
+            ensure!(local.len() == n, "wrong reduction length");
+        }
+        let values = buffer.as_mut();
+        ensure!(values.len() == n, "incorrect receive buffer size");
         let mut stream = self
             .peers
             .get(&peer)
             .context("unknown rank")?
             .accept_uni()
             .await?;
-        let mut values = Vec::with_capacity(n);
-        let mut bytes = vec![0; CHUNK.min(n) * 4];
-        for index in 0..n.div_ceil(CHUNK) {
-            let len = (n - values.len()).min(CHUNK);
+        for (index, chunk) in values.chunks_mut(self.block).enumerate() {
+            let len = chunk.len();
             let expected = header(p, peer, step, peer != 0, shape, index, len);
             let mut h = [0; 72];
-            stream.read_exact(&mut h).await?;
+            if let Some(times) = stamps.as_deref_mut().filter(|_| index == 0) {
+                stream.read_exact(&mut h[..1]).await?;
+                times[0] = Instant::now();
+                stream.read_exact(&mut h[1..]).await?;
+            } else {
+                stream.read_exact(&mut h).await?;
+            }
             ensure!(h == expected, "wrong matrix header");
-            stream.read_exact(&mut bytes[..len * 4]).await?;
-            for b in bytes[..len * 4].chunks_exact(4) {
-                let v = f32::from_le_bytes(b.try_into()?);
-                ensure!(v.is_finite(), "invalid matrix value");
-                values.push(v);
+            stream.read_exact(bytemuck::cast_slice_mut(chunk)).await?;
+            if let Some(times) = stamps
+                .as_deref_mut()
+                .filter(|_| index * self.block + len == n)
+            {
+                times[1] = Instant::now();
+            }
+            #[cfg(target_endian = "big")]
+            for v in chunk.iter_mut() {
+                *v = f32::from_bits(u32::from_le(v.to_bits()));
+            }
+            ensure!(chunk.iter().all(|v| v.is_finite()), "invalid matrix value");
+            if let Some(local) = projection.as_deref_mut() {
+                let offset = index * self.block;
+                for (dst, &src) in local[offset..offset + len].iter_mut().zip(chunk.iter()) {
+                    *dst += src;
+                    ensure!(dst.is_finite(), "nonfinite partial reduction");
+                }
             }
         }
         ensure!(
             stream.read_chunk(1, true).await?.is_none(),
             "trailing matrix data"
         );
-        Ok(values)
+        Ok(buffer)
     }
 
     /// A leaf seals its contribution after its last step. A second matrix
@@ -435,6 +522,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reused_storage_is_published_only_after_valid_fin() {
+        let (mut channels, _) = cluster(2, 65536, 1);
+        let (hub, leaf) = tokio::try_join!(
+            channels.remove(0).matrix_link(),
+            channels.remove(0).matrix_link()
+        )
+        .unwrap();
+        let mut buffer = vec![0f32; CHUNK + 1];
+        let address = buffer.as_ptr() as usize;
+        for step in 1..=2 {
+            let data = vec![-1.25 * step as f32; CHUNK + 1];
+            let shape = [1, data.len()];
+            hub.send(step, shape, &data).await.unwrap();
+            buffer = leaf
+                .receive_into(0, step, shape, buffer, None)
+                .await
+                .unwrap();
+            assert_eq!(buffer, data);
+            assert_eq!(buffer.as_ptr() as usize, address);
+        }
+        for bytes in [vec![1, 2], vec![0; 5], f32::NAN.to_le_bytes().to_vec()] {
+            let mut stream = hub.peers[&1].open_uni().await.unwrap();
+            stream
+                .write_all(&header(&hub.channel.plan, 1, 3, false, [1, 1], 0, 1))
+                .await
+                .unwrap();
+            stream.write_all(&bytes).await.unwrap();
+            stream.finish().unwrap();
+            assert!(
+                leaf.receive_into(0, 3, [1, 1], vec![1.], None)
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn duplicate_contribution_cannot_seal_a_rank() {
         let (mut channels, _) = cluster(2, 128, 1);
         let (hub, leaf) = tokio::try_join!(
@@ -522,5 +646,83 @@ mod tests {
         };
         let (result, _) = tokio::join!(hub.agree_token(4, Some(42), 512), wrong);
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn incremental_reduction_checks_offsets_tail_and_order() -> Result<()> {
+        let (mut channels, _) = cluster(2, 65536, 1);
+        let (mut hub, mut leaf) = tokio::try_join!(
+            channels.remove(0).matrix_link(),
+            channels.remove(0).matrix_link()
+        )?;
+        assert!(hub.set_reduction_block(513).is_err());
+        let n = 2053;
+        let shape = [1, n];
+        let data: Vec<_> = (0..n).map(|v| v as f32 * 0.25).collect();
+        for bytes in [8192, 4096, 2048, 1024, 512] {
+            hub.set_reduction_block(bytes)?;
+            leaf.set_reduction_block(bytes)?;
+            let mut part = vec![2.; n];
+            hub.send(bytes as u32, shape, &data).await?;
+            leaf.receive_chunks(0, bytes as u32, shape, vec![0.; n], None, Some(&mut part))
+                .await?;
+            assert!(part.iter().zip(&data).all(|(v, d)| *v == 2. + d));
+        }
+        for indexes in [&[0][..], &[0, 0], &[1, 0]] {
+            let mut stream = hub.peers[&1].open_uni().await?;
+            for &index in indexes {
+                stream
+                    .write_all(&header(
+                        &hub.channel.plan,
+                        1,
+                        7,
+                        false,
+                        [1, 256],
+                        index,
+                        128,
+                    ))
+                    .await?;
+                stream.write_all(&[0; 512]).await?;
+            }
+            stream.finish()?;
+            let mut private = vec![1.; 256];
+            assert!(
+                leaf.receive_chunks(0, 7, [1, 256], vec![0.; 256], None, Some(&mut private))
+                    .await
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scoped_ack_rejects_late_duplicate_and_wrong_sequence() -> Result<()> {
+        let (mut channels, _) = cluster(2, 256, 1);
+        let (hub, leaf) = tokio::try_join!(
+            channels.remove(0).matrix_link(),
+            channels.remove(0).matrix_link()
+        )?;
+        let scope = Some([1, 3]);
+        let result = tokio::try_join!(
+            hub.agree_scoped(1, Some(7), 10, scope),
+            leaf.agree_scoped(1, None, 10, scope)
+        )?;
+        assert_eq!(result, (7, 7));
+        for (step, seq, pos) in [(1, 1u32, 3u32), (2, 2, 3), (2, 1, 2)] {
+            let wrong = async {
+                leaf.peers[&0].accept_uni().await?.read_to_end(112).await?;
+                let mut ack = token_frame(&leaf.channel.plan, 1, step, 7, true).to_vec();
+                ack.extend(seq.to_be_bytes());
+                ack.extend(pos.to_be_bytes());
+                let mut stream = leaf.peers[&0].open_uni().await?;
+                stream.write_all(&ack).await?;
+                stream.finish()?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let (ack, sent) = tokio::join!(hub.agree_scoped(2, Some(7), 10, scope), wrong);
+            sent?;
+            assert!(ack.is_err());
+        }
+        Ok(())
     }
 }
