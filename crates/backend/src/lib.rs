@@ -61,7 +61,15 @@ pub struct Attention<'a> {
 
 pub type DeviceCache = Box<dyn std::any::Any + Send>;
 
+/// One GPU-resident projection row. Its lifetime pins the allocation while
+/// the corresponding host values are sent to the peer.
+pub type ReductionRow = Box<dyn std::any::Any + Send>;
+pub type TensorProjection = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<(Vec<f32>, Vec<ReductionRow>)>> + Send>,
+>;
+
 pub enum Pending {
+    Tensor(TensorProjection),
     Ready(Vec<f32>),
     Async(std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<f32>>> + Send>>),
 }
@@ -69,13 +77,14 @@ impl Pending {
     pub fn immediate(self) -> Result<Vec<f32>> {
         match self {
             Self::Ready(v) => Ok(v),
-            Self::Async(_) => anyhow::bail!("unexpected deferred projection"),
+            Self::Async(_) | Self::Tensor(_) => anyhow::bail!("unexpected deferred projection"),
         }
     }
     pub async fn complete(self) -> Result<Vec<f32>> {
         match self {
             Self::Ready(v) => Ok(v),
             Self::Async(f) => f.await,
+            Self::Tensor(f) => Ok(f.await?.0),
         }
     }
 }
@@ -131,6 +140,22 @@ pub type DecoderOutput =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<DecoderResult>> + Send>>;
 
 pub trait Backend: Send {
+    /// Only enabled for two-rank tensor stages with full-vector exchanges.
+    fn configure_reduction(&mut self, _width: usize) -> Result<bool> {
+        Ok(false)
+    }
+    fn reduction_input(&mut self) -> Result<Box<dyn DecoderInput>> {
+        anyhow::bail!("shared reduction unavailable")
+    }
+    fn submit_reduction(
+        &mut self,
+        _local: ReductionRow,
+        _remote: Box<dyn DecoderInput>,
+        _residual: &[f32],
+        _mirror: Option<&[f32]>,
+    ) -> Result<DecoderOutput> {
+        anyhow::bail!("shared reduction unavailable")
+    }
     /// Zero indicates that the original per-projection path must be used.
     fn configure_decoder(
         &mut self,
