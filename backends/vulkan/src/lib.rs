@@ -4,6 +4,7 @@ mod android;
 mod attention;
 mod pages;
 mod pool;
+mod ring;
 use anyhow::{Context, Result};
 use infer_backend::Pending;
 use infer_backend::{Backend, DispatchStats, Projection};

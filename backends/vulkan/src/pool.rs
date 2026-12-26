@@ -106,11 +106,67 @@ impl Completion {
     pub fn submit(
         &self,
         gpu: &super::Vulkan,
-        mut encoder: wgpu::CommandEncoder,
+        encoder: wgpu::CommandEncoder,
         output: &Buffer,
         size: u64,
         kv: Vec<Arc<super::pages::Table>>,
     ) -> Result<infer_backend::Pending> {
+        let ready = self.read_into(gpu, encoder, output, size, kv, |data| data.to_vec())?;
+        Ok(infer_backend::Pending::Async(Box::pin(ready)))
+    }
+
+    pub fn map_activation(
+        &self,
+        gpu: &super::Vulkan,
+        mut encoder: wgpu::CommandEncoder,
+        mut slot: super::ring::Slot,
+        kv: Vec<Arc<super::pages::Table>>,
+    ) -> Result<infer_backend::DecoderOutput> {
+        slot.host_barrier(&mut encoder);
+        let index = gpu.queue.submit([encoder.finish()]);
+        let mapping = if slot.external() {
+            None
+        } else {
+            let (tx, rx) = mpsc::sync_channel(1);
+            slot.buffer
+                .slice(..slot.bytes)
+                .map_async(wgpu::MapMode::Read, move |r| {
+                    let _ = tx.send(r);
+                });
+            Some(rx)
+        };
+        let (done, ready) = tokio::sync::oneshot::channel();
+        let job: Job = Box::new(move |device| {
+            device.poll(wgpu::Maintain::WaitForSubmissionIndex(index));
+            drop(kv);
+            let result = (|| -> Result<infer_backend::DecoderResult> {
+                if let Some(rx) = mapping {
+                    rx.recv()??;
+                    slot.mark_readable();
+                }
+                Ok(infer_backend::DecoderResult::Mapped(Box::new(slot)))
+            })();
+            let _ = done.send(result);
+        });
+        self.sender
+            .as_ref()
+            .unwrap()
+            .send(job)
+            .map_err(|_| anyhow::anyhow!("GPU poll worker stopped"))?;
+        Ok(Box::pin(
+            async move { ready.await.context("GPU mapping lost")? },
+        ))
+    }
+
+    pub fn read_into<T: Send + 'static, F: FnOnce(&[f32]) -> T + Send + 'static>(
+        &self,
+        gpu: &super::Vulkan,
+        mut encoder: wgpu::CommandEncoder,
+        output: &Buffer,
+        size: u64,
+        kv: Vec<Arc<super::pages::Table>>,
+        consume: F,
+    ) -> Result<impl std::future::Future<Output = Result<T>> + Send + use<T, F>> {
         ensure!(size <= 65536 * 4, "oversized readback");
         // Same queue for all writes, kernels and copies. Only the mapped
         // destinations need distinct storage between consecutive submissions.
@@ -130,18 +186,20 @@ impl Completion {
         let (done, ready) = tokio::sync::oneshot::channel();
         let job: Job = Box::new(move |device| {
             device.poll(wgpu::Maintain::WaitForSubmissionIndex(index));
-            let result = (|| -> Result<Vec<f32>> {
+            let result = (|| -> Result<T> {
                 rx.recv()??;
-                let data =
-                    bytemuck::cast_slice::<_, f32>(&lease.buffer.slice(..size).get_mapped_range())
-                        .to_vec();
+                let value = {
+                    let view = lease.buffer.slice(..size).get_mapped_range();
+                    let data = bytemuck::cast_slice::<_, f32>(&view);
+                    ensure!(
+                        data.iter().all(|v| v.is_finite()),
+                        "nonfinite GPU projection"
+                    );
+                    consume(data)
+                };
                 lease.buffer.unmap();
                 lease.reusable = true;
-                ensure!(
-                    data.iter().all(|v| v.is_finite()),
-                    "nonfinite GPU projection"
-                );
-                Ok(data)
+                Ok(value)
             })();
             drop(lease);
             drop(kv);
@@ -152,9 +210,7 @@ impl Completion {
             .unwrap()
             .send(job)
             .map_err(|_| anyhow::anyhow!("GPU poll worker stopped"))?;
-        Ok(infer_backend::Pending::Async(Box::pin(async move {
-            ready.await.context("GPU completion lost")?
-        })))
+        Ok(async move { ready.await.context("GPU completion lost")? })
     }
 }
 impl Drop for Completion {
