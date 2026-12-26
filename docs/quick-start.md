@@ -152,6 +152,23 @@ Kaynak koddan ARM64 programını üretmek için NDK ve aarch64-linux-android hed
 
 Üç veya dört aşamada ara aktivasyonlar doğrudan aktarılır. Wi-Fi cihazları birbirine erişemiyorsa `--relay` kullan. `--apk` için paketteki sürümle uyumlu worker gerekir. `model run` için `--also "ikinci istem"` ve `--speculate`, `model serve` için `--continuous` seçenekleri vardır. Spekülatif doğrulama ve sürekli gruplama iki veya dört yuvalı pipeline ile çalışır. Spekülatif doğrulama bir sonraki taslak tokenı sınar.
 
+### USB üzerinden PC ve Android
+
+Linux PC ve tek Android için USB internet paylaşımı zaten açıksa güncel stage ikilileriyle şu komut kullanılabilir.
+
+```sh
+./theta model run tinyllama.gguf --android SERI --usb-tether --tensor \
+  --tensor-sync ffn --activation auto --backends vulkan,vulkan
+```
+
+`--usb-tether` telefon ayarlarını değiştirmez. Android'de rndis, usb veya ncm ve PC'de rndis_host, cdc_ncm veya cdc_ether aranır. Tek bir eşleşme ve her iki yönde doğrudan rota gerekir. QUIC seçilen IP adreslerine bağlanır. Doğrulama başarısızsa işlem durur. ADB kurulum ve süreç yönetimi için kullanılmaya devam eder.
+
+### Toplama ve aktarım seçenekleri
+
+- `--tensor-sync auto` varsayılandır. Yüzde belirtilmemişse ve iki bellek bütçesi yeterliyse her iki rank tüm attention hesabını yapar ve tüm KV geçmişini tutar. Yalnız FFN katkıları paylaşılır. Aksi halde attention da bölünür.
+- `--tensor-sync ffn` yerel attention gerektirir. TinyLlama için konum başına 22 toplama yapılır. `--tensor-percent` bu kipte yalnız FFN payını belirler. `--tensor-sync full` klasik 44 toplamayı korur. Farklı GPU'larda yerel attention sonuçları yuvarlama nedeniyle ayrışabilir. Seçilen planı `profile[].replicated_attention` gösterir.
+- `--activation fp32` varsayılandır. Tensor ve pipeline için `auto` blok başına %0,5 göreli L2 hata sınırıyla INT8, FP16, BF16 veya FP32 seçer. `int8`, `fp16` ve `bf16` tek bir sıkıştırma biçimini dener. Temsil edilemeyen blok FP32 kalır. Sıkıştırma ek kopya ve hesaplama gerektirir, token seçimini değiştirebilir. `profile[].activation_tx.bytes` gönderilen yükü, `fp32_bytes` aynı verinin FP32 boyutunu verir. Ağ başlıkları hariçtir.
+
 ### İki Android cihazla tensor paralelliği
 
 İki ARM64 Android cihazı aynı yerel ağa bağla. İkisinde de ADB erişimini doğrula. Kaynaktan çalıştırırken önce `apps/mobile/build-arm64.sh` ile güncel ARM64 stage ikilisini derle. Linux paketinde aynı sürümün `bin/android/stage` dosyası bulunmalıdır.
@@ -163,7 +180,7 @@ Kaynak koddan ARM64 programını üretmek için NDK ve aarch64-linux-android hed
   --prompt "Once upon a time"
 ```
 
-Bu komut geçici ADB süreçleri kullanır. `--hub` ilk Android cihazın yerel IPv4 adresidir. PC planı ve model dilimlerini hazırlar, token kimliklerini metne dönüştürür. İlk cihaz çıktı projeksiyonunu ve token seçimini yapar. Girdi tablosu ve katman normalizasyonları iki cihazda da tutulur. Varsayılan paylaşım %50/%50’dir. Kısmi çıktılar iki kez karşılıklı toplanır. Çıkış projeksiyonu ve FFN down dilimlerinin kuantizasyon bloklarına hizalanması gerekir.
+Bu komut geçici ADB süreçleri kullanır. `--hub` ilk Android cihazın yerel IPv4 adresidir. PC planı ve model dilimlerini hazırlar, token kimliklerini metne dönüştürür. İlk cihaz çıktı projeksiyonunu ve token seçimini yapar. Girdi tablosu ve katman normalizasyonları iki cihazda da tutulur. Varsayılan FFN paylaşımı %50/%50’dir. Toplama sayısı attention dağılımına bağlıdır. Çıkış projeksiyonu ve FFN down dilimlerinin kuantizasyon bloklarına hizalanması gerekir.
 
 `--tensor` iki bağımsız süreç gerektirir. `--hybrid` ve `--apk` ile birlikte kullanılamaz. `--memory` sınırını her cihazın kullanılabilir belleğine göre seç. `--tokens` üst sınırdır, EOS daha erken durdurabilir. `all_reduce` her süreçte aynı mantıksal işlemleri sayar. İki sayacı birbirine ekleme.
 
@@ -190,6 +207,12 @@ Rank profilinde `peak_lanes` aynı anda yürütülmek üzere kuyruğa alınan ve
 `--window 2` veya `--window 4` seçildiğinde uyumlu Vulkan projeksiyonları otomatik olarak birleştirilir. Birleşik veya ayrı paketli Q/K/V için pencerenin tamamında bağımsız diziler, 64 veya 128 elemanlı başlıklar, en fazla 2048 konumlu bağlam ve tek GPU tamponuna sığan yerel KV gerekir. Her satır kendi konumuna kadar okur. Aynı dizinin art arda gelen konumlarında FFN yine toplu çalışabilir. Girdi ya da ara sonuç toplamı 65.536 FP32 eleman sınırını aşan projeksiyonlar tek tek çalışır.
 
 Rank profilindeki `gpu_attention_batches` ve `gpu_ffn_batches` toplu gönderimleri, `gpu_attention_rows` ve `gpu_ffn_rows` bu gönderimlerdeki satırları sayar. `kv_host_pages` ve `kv_gpu_pages` içindeki `live` istek sonundaki aktif sayfa sayısıdır. `peak_live_bytes` oturum boyunca kullanılan en yüksek aktif KV yükünü gösterir. Boş havuz, sayfa tablosu, sürücü ve diğer tamponlar bu sayıya dahil değildir. `alloc_ns` uygulamanın sayfa edinme süresidir.
+
+### Vulkan ile doğrudan GPU toplaması
+
+`--tensor` ile iki rank kullanıldığında desteklenen Vulkan projeksiyonları GPU'da toplanır. Eşlenebilir tamponlar ve yeterli bellek varsa ayrıca seçenek vermek gerekmez. Uzak katkı doğrulandıktan sonra GPU iki katkıyı toplar ve residual değerini bir kez ekler. Sonraki normalizasyon için sonuç hosta döner.
+
+`profile[].gpu_reductions` GPU'da tamamlanan toplama sayısıdır. `gpu_ahb_reductions` Android donanım tamponu kullananları sayar. Her projeksiyon uygun olduğunda `gpu_reductions` ve `all_reduce` eşit olur. `--reduce-block` veya `--trace-position` seçildiğinde CPU toplaması korunur.
 
 ### Parçalı toplama ve token seçimi
 
@@ -285,6 +308,6 @@ Tek telefon için LAN adresi gerekmez. İkinci komut grubunda telefon, tablet, p
 
 Stage, paketli Q/K/V ve çıktı matrisleri tekil GPU yuvalarına sığdığında, başlık boyutu 64 veya 128 ve dizi kapasitesi en fazla 2.048 konum olduğunda Vulkan attention yolunu otomatik kullanır. Üç matrisin kuantizasyon türleri farklı olabilir. Q/K/V, RoPE, causal GQA, softmax ve çıktı projeksiyonu aynı komut tamponunda çalışır. Dizi başına KV kapasitesi giriş uzunluğu ve çıktı sınırının toplamıdır. Dizi bırakılınca tamponlar da bırakılır. Taslak reddinde geri alınan konum bir sonraki yazımda yenilenir.
 
-Bu yolda `gpu_attention_host` bir attention zincirini gösterir. Tek parçalı paketli sözcük projeksiyonunda `gpu_greedy_host` yalnızca seçilen kimliği geri okur. Eşit skorda küçük token kimliği seçilir. Parçalı sözcük tablosunda seçim host üzerinde devam eder. Desteklenmeyen attention şekillerinde ilk konumdan itibaren eski yol kullanılır. Aktif KV geçmişi hata durumunda sessizce değiştirilemez. Kalıcı zincir dışında RMSNorm ve residual CPU tarafında kalır. Tensor paralelliğinde cihazlar arası toplama CPU üzerinde yapılır.
+Bu yolda `gpu_attention_host` bir attention zincirini gösterir. Tek parçalı paketli sözcük projeksiyonunda `gpu_greedy_host` yalnızca seçilen kimliği geri okur. Eşit skorda küçük token kimliği seçilir. Parçalı sözcük tablosunda seçim host üzerinde devam eder. Desteklenmeyen attention şekillerinde ilk konumdan itibaren eski yol kullanılır. Aktif KV geçmişi hata durumunda sessizce değiştirilemez. Kalıcı zincir dışında RMSNorm CPU üzerinde çalışır. Uyumlu tensor projeksiyonlarında GPU toplaması residual işlemini de içerir.
 
 Fiziksel Vulkan adaptöründe `cargo test --locked -p infer-vulkan --lib -- --ignored` komutu GQA, taslak geri alma ve eşit skorda seçim davranışını sınar.
