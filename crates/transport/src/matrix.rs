@@ -123,6 +123,71 @@ impl MatrixLink {
         self.stats.snapshot()
     }
 
+    /// Receive a single block directly into the mapped GPU slot. Never
+    /// release the slot to the decoder until both the payload and FIN pass.
+    pub async fn receive_encoded(&self, peer: usize, step: u32, dst: &mut [f32]) -> Result<u8> {
+        let p = &self.channel.plan;
+        let width = dst.len();
+        let shape = [1, width];
+        ensure!(
+            width <= self.block && elements(p, step, shape)? == width,
+            "invalid encoded row"
+        );
+        let mut stream = self
+            .peers
+            .get(&peer)
+            .context("unknown rank")?
+            .accept_uni()
+            .await?;
+        let mut h = [0; 72];
+        stream.read_exact(&mut h).await?;
+        let n = self.mode.size(h[6], width)?;
+        let mut expected = header(p, peer, step, peer != 0, shape, 0, width);
+        expected[6] = h[6];
+        expected[56..64].copy_from_slice(&(n as u64).to_be_bytes());
+        ensure!(h == expected, "wrong encoded header");
+        let bytes = &mut bytemuck::cast_slice_mut(dst)[..n];
+        stream.read_exact(bytes).await?;
+        activation::validate_wire(h[6], bytes)?;
+        ensure!(
+            stream.read_chunk(1, true).await?.is_none(),
+            "trailing encoded data"
+        );
+        Ok(h[6])
+    }
+    pub async fn send_encoded(
+        &self,
+        peer: usize,
+        step: u32,
+        width: usize,
+        tag: u8,
+        data: bytes::Bytes,
+    ) -> Result<()> {
+        let plan = &self.channel.plan;
+        let shape = [1, width];
+        ensure!(
+            width <= self.block
+                && elements(plan, step, shape)? == width
+                && self.mode.size(tag, width)? == data.len(),
+            "invalid GPU activation frame"
+        );
+        activation::validate_wire(tag, &data)?;
+        let mut h = header(plan, peer, step, plan.rank != 0, shape, 0, width);
+        h[6] = tag;
+        h[56..64].copy_from_slice(&(data.len() as u64).to_be_bytes());
+        let mut stream = self
+            .peers
+            .get(&peer)
+            .context("unknown tensor rank")?
+            .open_uni()
+            .await?;
+        stream.write_all(&h).await?;
+        let len = data.len();
+        stream.write_chunk(data).await?;
+        stream.finish()?;
+        self.stats.record(tag, width, len);
+        Ok(())
+    }
     // For tensor SUM both ranks must add the same two decoded values.
     // Return a sender-local reconstruction only for lossy transmission.
     pub async fn send_contribution(
@@ -628,6 +693,37 @@ impl MatrixLink {
 mod tests {
     use super::*;
     use crate::tests::cluster;
+
+    #[tokio::test]
+    async fn encoded_slots_validate_before_gpu_dispatch() -> Result<()> {
+        let (mut channels, _) = cluster(2, 65536, 1);
+        let (mut a, mut b) = tokio::try_join!(
+            channels.remove(0).matrix_link(),
+            channels.remove(0).matrix_link()
+        )?;
+        a.set_activation_mode("auto")?;
+        b.set_activation_mode("auto")?;
+        let mut slot = [0f32; 8];
+        for (id, mode) in ["fp16", "bf16", "int8"].into_iter().enumerate() {
+            let (tag, bytes) = Mode::parse(mode)?.encode(&[1.25; 8]).unwrap();
+            let step = id as u32 + 1;
+            a.send_encoded(1, step, 8, tag, bytes.clone().into())
+                .await?;
+            assert_eq!(b.receive_encoded(0, step, &mut slot).await?, tag);
+            assert_eq!(&bytemuck::cast_slice::<_, u8>(&slot)[..bytes.len()], bytes);
+        }
+        for payload in [vec![255u8; 16], vec![0; 17], vec![0; 15]] {
+            let mut h = header(&a.channel.plan, 1, 4, false, [1, 8], 0, 8);
+            h[6] = 5;
+            h[56..64].copy_from_slice(&16u64.to_be_bytes());
+            let mut stream = a.peers[&1].open_uni().await?;
+            stream.write_all(&h).await?;
+            stream.write_all(&payload).await?;
+            stream.finish()?;
+            assert!(b.receive_encoded(0, 4, &mut slot).await.is_err());
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn compact_contributions_match_local_mirror_including_tail() {

@@ -96,6 +96,32 @@ impl Mode {
     }
 }
 
+// Check the encoded representation without expanding it into a host FP32 row.
+// The caller already checked the negotiated tag and payload length.
+pub(super) fn validate_wire(tag: u8, bytes: &[u8]) -> Result<()> {
+    let valid = match tag {
+        F32 => bytes
+            .chunks_exact(4)
+            .all(|b| f32::from_le_bytes(b.try_into().unwrap()).is_finite()),
+        F16 | BF16 => {
+            let mask = if tag == F16 { 0x7c00 } else { 0x7f80 };
+            bytes
+                .chunks_exact(2)
+                .all(|b| u16::from_le_bytes(b.try_into().unwrap()) & mask != mask)
+        }
+        I8 => {
+            let scale = f32::from_le_bytes(bytes[..4].try_into()?);
+            scale.is_normal()
+                && scale > 0.
+                && (127. * scale).is_finite()
+                && !bytes[4..].contains(&128)
+        }
+        _ => false,
+    };
+    ensure!(valid, "invalid encoded activation");
+    Ok(())
+}
+
 pub fn decode(tag: u8, data: &[u8], dst: &mut [f32]) -> Result<()> {
     ensure!(
         data.len() == Mode::Auto.size(tag, dst.len())?,
