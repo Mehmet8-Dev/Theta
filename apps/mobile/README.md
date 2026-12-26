@@ -11,7 +11,7 @@ flutter test
 adb -s "$DEVICE" install -r build/app/outputs/flutter-apk/app-debug.apk
 ```
 
-Yalnızca kendi ARM64 test cihazında debug paketi kullan. Farklı imzalı bir kurulum varsa kaldırma, aynı anahtarla tekrar derle. QR okut ve PC ile tüm CSR parmak izini karşılaştır. PC'de onayladıktan sonra Worker seç, aktarım sınırını belirle, Başlat'a dokun. C2 gRPC portu 18444'tür. Anahtar Android Keystore içinde kalır. Yeniden eşleştirme yeni kimlik oluşturur. PC'den eski kimliği iptal et.
+Yalnızca kendi ARM64 test cihazında debug paketi kullan. Farklı imzalı bir kurulum varsa kaldırma, aynı anahtarla tekrar derle. QR okut ve PC ile tüm CSR parmak izini karşılaştır. PC'de onayladıktan sonra Worker seç, Theta bellek bütçesini belirle, Başlat'a dokun. C2 gRPC portu 18444'tür. Anahtar Android Keystore içinde kalır. Yeniden eşleştirme yeni kimlik oluşturur. PC'den eski kimliği iptal et.
 
 ## Arka plan oturumu
 
@@ -24,3 +24,13 @@ Android 13 ve üzerinde bildirim izni istenir. İzin verilirse bildirimdeki Durd
 Fiziksel kabul bekliyor. Test cihazında ana ekran, ekran kilidi, son uygulamalardan kaldırma ve yeniden açma sırasında C2’de aynı worker oturumunun sürdüğünü kontrol et. Bildirimden durdurma, uygulamadan durdurma ve güç kesilmesi sonrasında bağlantının kapandığını ayrıca doğrula.
 
 [CLI ile Android kurulumu](../../docs/quick-start.md) terminal QR veya USB üzerinden de yapılabilir.
+
+## Theta bellek bütçesi
+
+Worker ekranında kullanıcı tavanı en az 32 MiB'dir. Yeni kurulumda 128 MiB ile başlar. Başlatıldığında kip ve tavan kaydedilir. Otomatik kip kullanıcı tavanını ve fiziksel RAM'in dörtte birini aşmaz. Manuel kipte kullanıcı tavanı esas alınır. Her iki kipte de Android'in kullanılabilir bellek tahmininden düşük bellek eşiği ve güvenlik payı çıkarılır. Güvenlik payı 128 MiB ile toplam RAM'in 1/16'sından büyük olanıdır. Telemetri alınamazsa toplam kota 32 MiB ile sınırlanır.
+
+Ekrandaki model ve worker değerleri ayrılan kotadır. Gerçek süreç RSS ölçümü için kullanılmaz. Model ağırlıkları, KV, çalışma alanı, TX/RX ve worker tensorları ortak tavana tabidir. Aktarım mesajı sınırları değişmez. Bütçe yetmezse model başlatma reddedilir. Bir rezervasyon çalışan süreç veya aktarım bitince iade edilir.
+
+Android bellek baskısı bildirdiğinde yeni tahsisler durur. Geçici uyarıda 15 saniyelik bekleme uygulanır. Beş saniye aralıklı üç düşük bellek örneğinde servis kapanır. Aktif KV kayıtları başka bir isteğe verilmez.
+
+`--apk` oturumlarında APK ile PC'deki `theta_model` paketini birlikte güncelle. Uygulama dizinindeki `cache/stages/active` kaydı `v2:<boş MiB>` biçimindedir. Eski oturum işaretleri ve sürümsüz biletler reddedilir. Geçici ADB stage süreçlerinin `--memory` ayarı bağımsızdır.

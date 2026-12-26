@@ -200,6 +200,91 @@ class _WorkerPageState extends State<WorkerPage> {
   static const bridge = MethodChannel('local.infer.worker/v1');
   bool worker = false, charging = true, running = false, busy = false;
   int limit = 128;
+  bool automatic = true;
+  Map<dynamic, dynamic> memory = {};
+  int revision = 0;
+
+  Future<void> previewBudget() async {
+    final request = ++revision;
+    try {
+      final data = await bridge.invokeMapMethod<String, dynamic>('memory', {
+        'mib': limit,
+        'automatic': automatic,
+      });
+      if (mounted && request == revision && data != null && !running) {
+        setState(() => memory = data);
+      }
+    } on PlatformException {
+      if (mounted && request == revision) setState(() => memory = {});
+    }
+  }
+
+  Widget budgetControls(bool locked) {
+    final max = (memory['maximum'] as int? ?? limit).clamp(limit, 2147483647);
+    String mib(String key) =>
+        ((memory[key] as int? ?? 0) / 1048576).toStringAsFixed(0);
+    final reason = const {
+      'pressure': 'Bellek baskısı · Yeni işler bekletiliyor',
+      'user': 'Kullanıcı tavanı',
+      'auto': 'Otomatik sınır',
+      'system': 'Sistem için ayrılan pay',
+      'unknown': 'Bellek bilgisi alınamadı',
+    }[memory['reason']];
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text('Theta bellek bütçesi · $limit MiB'),
+        const SizedBox(height: 8),
+        SegmentedButton<bool>(
+          showSelectedIcon: false,
+          segments: const [
+            ButtonSegment(value: true, label: Text('Otomatik')),
+            ButtonSegment(value: false, label: Text('Manuel')),
+          ],
+          selected: {automatic},
+          onSelectionChanged: locked
+              ? null
+              : (values) {
+                  setState(() => automatic = values.single);
+                  previewBudget();
+                },
+        ),
+        const SizedBox(height: 8),
+        Text(
+          automatic
+              ? 'Kullanıcı tavanı · Otomatik öneri bu sınırı aşmaz'
+              : 'Kullanıcı tavanı · Sistem payı korunur',
+        ),
+        Slider(
+          value: limit.toDouble(),
+          min: 32,
+          max: max.toDouble(),
+          label: '$limit MiB',
+          onChanged: locked || max <= 32
+              ? null
+              : (v) => setState(() => limit = v.round()),
+          onChangeEnd: locked ? null : (_) => previewBudget(),
+        ),
+        if (memory.isNotEmpty) ...[
+          Text(
+            'RAM ${mib("total")} MiB · Kullanılabilir ${mib("available")} MiB',
+          ),
+          Text(
+            'Eşik ${mib("threshold")} MiB · Güvenlik payı ${mib("margin")} MiB',
+          ),
+          Text(
+            'Öneri ${mib("recommended")} MiB · Etkin ${mib("effective")} MiB',
+          ),
+          Text(
+            'Ayrılan · Model ${mib("model")} MiB · Worker ${mib("transfer")} MiB',
+          ),
+          if (reason != null) Text(reason),
+        ],
+        const SizedBox(height: 12),
+      ],
+    );
+  }
+
   String backend = 'auto';
   String? selected;
   String? node;
@@ -214,6 +299,7 @@ class _WorkerPageState extends State<WorkerPage> {
     'failed': 'Koşu başarısız',
     'completed': 'Koşu tamamlandı',
     'offline': 'Bağlantı kesildi · Tekrar deneniyor',
+    'memory': 'Bellek baskısı nedeniyle durduruldu',
     'power': 'Şarj kesildi · Durduruldu',
     'error': 'Worker başlatılamadı veya bağlantı reddedildi',
     'cancelled': 'Koşu iptal edildi',
@@ -223,6 +309,9 @@ class _WorkerPageState extends State<WorkerPage> {
   void initState() {
     super.initState();
     bridge.setMethodCallHandler((call) async {
+      if (call.method == 'memory' && mounted && running) {
+        setState(() => memory = call.arguments as Map);
+      }
       if (call.method == 'usbInvite' && mounted) {
         await confirmUsb(call.arguments as String);
       }
@@ -234,7 +323,9 @@ class _WorkerPageState extends State<WorkerPage> {
             return;
           }
           state = event;
-          if (['paused', 'power', 'error'].contains(state)) running = false;
+          if (['paused', 'power', 'memory', 'error'].contains(state)) {
+            running = false;
+          }
         });
       }
     });
@@ -247,6 +338,8 @@ class _WorkerPageState extends State<WorkerPage> {
         state = snapshot['state'] as String;
         charging = snapshot['charging'] as bool;
         limit = snapshot['mib'] as int;
+        memory = snapshot['memory'] as Map? ?? {};
+        automatic = snapshot['automatic'] as bool? ?? true;
         backend = snapshot['backend'] as String? ?? 'auto';
         selected = snapshot['selected'] as String?;
       });
@@ -319,6 +412,7 @@ class _WorkerPageState extends State<WorkerPage> {
         state = 'connecting';
         await bridge.invokeMethod<bool>('start', {
           'mib': limit,
+          'automatic': automatic,
           'backend': backend,
           'charging': charging,
         });
@@ -519,16 +613,7 @@ class _WorkerPageState extends State<WorkerPage> {
                                         setState(() => backend = values.single),
                             ),
                             const SizedBox(height: 16),
-                            Text('Aktarım belleği · $limit MiB'),
-                            Slider(
-                              value: limit.toDouble(),
-                              min: 32,
-                              max: 512,
-                              divisions: 15,
-                              onChanged: locked
-                                  ? null
-                                  : (v) => setState(() => limit = v.round()),
-                            ),
+                            budgetControls(locked),
                             const Text(
                               'Worker arka planda da çalışır. Buradan veya bildirimden durdurabilirsiniz.',
                             ),

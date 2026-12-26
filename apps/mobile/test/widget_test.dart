@@ -43,6 +43,7 @@ void main() {
       'charging': true,
       'mib': 128,
       'backend': 'vulkan',
+      'automatic': true,
     });
     await tester.tap(find.text('Durdur'));
     await tester.pumpAndSettle();
@@ -63,7 +64,16 @@ void main() {
           'running': true,
           'state': 'ready',
           'charging': false,
-          'mib': 256,
+          'mib': 1024,
+          'automatic': false,
+          'memory': {
+            'maximum': 4096,
+            'effective': 768 << 20,
+            'recommended': 512 << 20,
+            'reason': 'system',
+            'model': 640 << 20,
+            'transfer': 32 << 20,
+          },
           'backend': 'auto',
           'selected': 'vulkan:0',
         };
@@ -74,7 +84,13 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Hazır'), findsOneWidget);
       expect(find.text('Hesaplama · Vulkan GPU'), findsOneWidget);
-      expect(find.text('Aktarım belleği · 256 MiB'), findsOneWidget);
+      expect(find.text('Theta bellek bütçesi · 1024 MiB'), findsOneWidget);
+      expect(find.text('Öneri 512 MiB · Etkin 768 MiB'), findsOneWidget);
+      expect(
+        find.text('Ayrılan · Model 640 MiB · Worker 32 MiB'),
+        findsOneWidget,
+      );
+      expect(tester.widget<Slider>(find.byType(Slider)).onChanged, isNull);
       expect(find.text('Durdur'), findsOneWidget);
       expect(
         tester.widget<SwitchListTile>(find.byType(SwitchListTile)).value,
