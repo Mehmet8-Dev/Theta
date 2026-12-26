@@ -109,7 +109,7 @@ impl Completion {
         mut encoder: wgpu::CommandEncoder,
         output: &Buffer,
         size: u64,
-        kv: Option<Arc<Lease>>,
+        kv: Vec<Arc<super::pages::Table>>,
     ) -> Result<infer_backend::Pending> {
         ensure!(size <= 65536 * 4, "oversized readback");
         // Same queue for all writes, kernels and copies. Only the mapped

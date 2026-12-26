@@ -1,5 +1,6 @@
 //! Hardware-only Vulkan compute, with explicit host readback.
 mod attention;
+mod pages;
 mod pool;
 use anyhow::{Context, Result};
 use infer_backend::Pending;
@@ -8,12 +9,14 @@ use std::{cell::Cell, time::Instant};
 use wgpu::BufferUsages as Usage;
 
 enum Tail<'a> {
-    Down(&'a wgpu::BindGroup),
+    Down(&'a wgpu::BindGroup, u32),
     Greedy(bool),
 }
 struct Vulkan {
     completion: std::cell::OnceCell<pool::Completion>,
     kv_pool: pool::Pool,
+    banks: pages::Banks,
+    batch_params: wgpu::Buffer,
     greedy: wgpu::ComputePipeline,
     read_logits: wgpu::BindGroup,
     attention: attention::Pipelines,
@@ -111,6 +114,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
     );
     let w = allocate(512 * 512 * 4, Usage::STORAGE | Usage::COPY_DST);
     let y = allocate(128 * 512 * 4, Usage::STORAGE | Usage::COPY_SRC);
+    let batch_params = allocate(4 * attention::PARAM_BYTES, Usage::STORAGE | Usage::COPY_DST);
     let shape = allocate(16, Usage::UNIFORM | Usage::COPY_DST);
     let timestamps = device
         .features()
@@ -159,6 +163,8 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
     }
     Ok(Box::new(Vulkan {
         completion: Default::default(),
+        banks: Default::default(),
+        batch_params,
         kv_pool: pool::Pool::new(128 << 20),
         greedy,
         read_logits,
@@ -198,6 +204,12 @@ impl Backend for Vulkan {
             worker.trim();
         }
     }
+    fn set_kv_context(&mut self, context: usize) {
+        self.banks.context = context;
+    }
+    fn page_stats(&self) -> infer_backend::PageStats {
+        self.banks.stats()
+    }
     fn set_kv_budget(&mut self, bytes: usize) {
         self.kv_pool = pool::Pool::new(bytes as u64);
     }
@@ -229,11 +241,61 @@ impl Backend for Vulkan {
         let n = infer_backend::quant_rows(b.len(), k, kind, gated)?;
         self.store(b, k, n, kind, gated)
     }
+    fn attention_limit(&self, qkv: usize, out: usize, width: usize, dim: usize) -> usize {
+        let Some((k, n, kind, false, _)) = self.weights.get(qkv) else {
+            return 1;
+        };
+        let Some((local, output, out_kind, false, _)) = self.weights.get(out) else {
+            return 1;
+        };
+        if *kind == 0
+            || *out_kind == 0
+            || k != output
+            || *n != local + 2 * width
+            || !matches!(dim, 64 | 128)
+            || !(1..=2048).contains(&self.banks.context)
+            || self.banks.context * width * 8
+                > self.device.limits().max_storage_buffer_binding_size as usize
+        {
+            return 1;
+        }
+        (65536 / k.max(n)).min(4)
+    }
+    fn submit_attention_rows(
+        &mut self,
+        ops: &[infer_backend::Attention<'_>],
+        caches: &mut [&mut Option<infer_backend::DeviceCache>],
+    ) -> Result<Pending> {
+        self.run_rows(ops, caches, true)?
+            .context("unsupported attention batch")
+    }
+    fn batch_limit(&self, gate: usize, down: usize) -> usize {
+        let Some((k, n, _, true, _)) = self.weights.get(gate) else {
+            return 1;
+        };
+        if !matches!(self.downstream.get(down), Some(Some(_))) {
+            return 1;
+        }
+        (65536 / k.max(n)).min(4)
+    }
+    fn submit_batch(
+        &mut self,
+        gate: usize,
+        down: usize,
+        x: &[f32],
+        rows: usize,
+    ) -> Result<Pending> {
+        anyhow::ensure!(
+            (2..=self.batch_limit(gate, down)).contains(&rows),
+            "unsupported Vulkan batch"
+        );
+        self.gated(gate, down, x, true, rows)
+    }
     fn gated_down(&mut self, gate: usize, down: usize, x: &[f32]) -> Result<Vec<f32>> {
-        self.gated(gate, down, x, false)?.immediate()
+        self.gated(gate, down, x, false, 1)?.immediate()
     }
     fn submit_gated_down(&mut self, gate: usize, down: usize, x: &[f32]) -> Result<Pending> {
-        self.gated(gate, down, x, true)
+        self.gated(gate, down, x, true, 1)
     }
     fn matvec(&mut self, slot: usize, x: &[f32]) -> Result<Vec<f32>> {
         let (k, n, kind, gated, group) = self.weights.get(slot).context("bad Vulkan handle")?;
@@ -323,7 +385,14 @@ impl Vulkan {
         anyhow::ensure!(value.is_finite(), "invalid greedy score");
         Ok(Some((id as usize, value)))
     }
-    fn gated(&mut self, gate: usize, down: usize, x: &[f32], defer: bool) -> Result<Pending> {
+    fn gated(
+        &mut self,
+        gate: usize,
+        down: usize,
+        x: &[f32],
+        defer: bool,
+        rows: usize,
+    ) -> Result<Pending> {
         let (k, n, kind, gated, group) = self.weights.get(gate).context("bad gate")?;
         let (width, out, _, other, _) = self.weights.get(down).context("bad down")?;
         anyhow::ensure!(
@@ -331,7 +400,7 @@ impl Vulkan {
                 && !other
                 && k == out
                 && n == width
-                && *k == x.len()
+                && *k * rows == x.len()
                 && x.iter().all(|v| v.is_finite()),
             "invalid Vulkan FFN"
         );
@@ -340,7 +409,7 @@ impl Vulkan {
                 x,
                 group,
                 [*n as u32, 1, *k as u32, *kind],
-                Some(Tail::Down(next)),
+                Some(Tail::Down(next, rows as u32)),
                 defer,
             )
         } else {
@@ -356,8 +425,13 @@ impl Vulkan {
         next: Option<Tail<'_>>,
         defer: bool,
     ) -> Result<Pending> {
+        let batch = if let Some(Tail::Down(_, rows)) = next {
+            rows
+        } else {
+            1
+        };
         let size = u64::from(match next {
-            Some(Tail::Down(_)) => args[2],
+            Some(Tail::Down(_, rows)) => args[2] * rows,
             Some(Tail::Greedy(score)) => {
                 if score {
                     2
@@ -396,7 +470,7 @@ impl Vulkan {
                 } else {
                     infer_backend::threads(args[0], args[3]).div_ceil(64)
                 },
-                1,
+                batch,
                 1,
             );
         }
@@ -406,16 +480,16 @@ impl Vulkan {
             pass.set_bind_group(0, &self.read_logits, &[]);
             pass.dispatch_workgroups(1, 1, 1);
         }
-        if let Some(Tail::Down(down)) = next {
+        if let Some(Tail::Down(down, _)) = next {
             let mut pass = encoder.begin_compute_pass(&pass_desc(false, true));
             pass.set_pipeline(&self.packed);
             pass.set_bind_group(0, down, &[]);
-            pass.dispatch_workgroups(args[2], 1, 1);
+            pass.dispatch_workgroups(args[2], batch, 1);
         }
         if defer && self.stats.get().is_none() {
             return self
                 .completion()?
-                .submit(self, encoder, &self.x, size, None);
+                .submit(self, encoder, &self.x, size, vec![]);
         }
         self.finish(
             encoder,

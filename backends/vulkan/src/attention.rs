@@ -5,6 +5,7 @@ use anyhow::{Context, Result, ensure};
 use infer_backend::{Attention, DeviceCache};
 use wgpu::{BufferUsages as Usage, util::DeviceExt};
 
+pub(super) const PARAM_BYTES: u64 = 32 + 2048 * 4;
 pub(super) struct Pipelines {
     rotate: wgpu::ComputePipeline,
     attend: wgpu::ComputePipeline,
@@ -40,7 +41,7 @@ struct State {
     projections: Vec<(wgpu::BindGroup, u32)>,
     rotate: wgpu::BindGroup,
     attend: wgpu::BindGroup,
-    kv: Arc<super::pool::Lease>,
+    kv: Arc<super::pages::Table>,
 }
 
 impl Vulkan {
@@ -52,13 +53,13 @@ impl Vulkan {
             bytes <= d.limits().max_storage_buffer_binding_size as u64,
             "KV binding exceeds device limit"
         );
-        let kv = Arc::new(self.kv_pool.acquire(d, bytes, Usage::STORAGE)?);
+        let kv = self.banks.open(self, op.output, width, op.capacity)?;
         d.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         d.push_error_scope(wgpu::ErrorFilter::Validation);
         let params = d.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Theta attention dimensions"),
-            size: 32,
-            usage: Usage::UNIFORM | Usage::COPY_DST,
+            size: PARAM_BYTES,
+            usage: Usage::COPY_SRC | Usage::COPY_DST,
             mapped_at_creation: false,
         });
         let group = |pipeline: &wgpu::ComputePipeline, buffers: [&wgpu::Buffer; 4]| {
@@ -95,7 +96,7 @@ impl Vulkan {
             ));
             offset += n as u32;
         }
-        let bindings = [&self.x, &self.y, &kv.buffer, &params];
+        let bindings = [&self.x, &self.y, kv.buffer(), &self.batch_params];
         let rotate = group(&self.attention.rotate, bindings);
         let attend = group(&self.attention.attend, bindings);
         let validation = pollster::block_on(d.pop_error_scope());
@@ -122,9 +123,12 @@ impl Vulkan {
         cache: &mut Option<DeviceCache>,
         defer: bool,
     ) -> Result<Option<Pending>> {
+        self.run_rows(&[op], &mut [cache], defer)
+    }
+    fn prepare(&self, op: &Attention<'_>, cache: &mut Option<DeviceCache>) -> Result<bool> {
         if !matches!(op.dim, 64 | 128) || op.capacity > 2048 {
             ensure!(cache.is_none(), "changed live KV geometry");
-            return Ok(None);
+            return Ok(false);
         }
         ensure!(
             op.pos < op.capacity
@@ -151,29 +155,29 @@ impl Vulkan {
             let sizes = match op.slots.len() {
                 1 => vec![n + 2 * width],
                 3 => vec![n, width, width],
-                _ => return Ok(None),
+                _ => return Ok(false),
             };
             ensure!(op.pos == 0, "missing KV history");
             if n + 2 * width > 65536
                 || op.capacity * width * 8
                     > self.device.limits().max_storage_buffer_binding_size as usize
             {
-                return Ok(None);
+                return Ok(false);
             }
             for (&slot, rows) in op.slots.iter().zip(sizes) {
                 let (k, m, kind, gated, _) = self.weights.get(slot).context("invalid QKV slot")?;
                 if *kind == 0 {
-                    return Ok(None);
+                    return Ok(false);
                 }
                 ensure!(*k == len && *m == rows && !gated, "invalid QKV shape");
             }
             let (k, m, kind, gated, _) =
                 self.weights.get(op.output).context("invalid output slot")?;
             if *kind == 0 {
-                return Ok(None);
+                return Ok(false);
             }
             ensure!(*k == n && *m == len && !gated, "invalid output shape");
-            *cache = Some(Box::new(self.attention_state(&op, geometry)?));
+            *cache = Some(Box::new(self.attention_state(op, geometry)?));
         }
         let state = cache
             .as_mut()
@@ -188,11 +192,13 @@ impl Vulkan {
                 && self.weights[op.output].1 == len,
             "stale attention state"
         );
-        let out = self.downstream[op.output]
-            .as_ref()
-            .context("missing output binding")?;
-        self.queue
-            .write_buffer(&self.x, 0, bytemuck::cast_slice(op.input));
+        if let Some(physical) = state.kv.map(op.pos)? {
+            self.queue.write_buffer(
+                &state.params,
+                32 + op.pos as u64 * 4,
+                bytemuck::bytes_of(&physical),
+            );
+        }
         let params = [
             op.heads as u32,
             op.kv as u32,
@@ -205,7 +211,76 @@ impl Vulkan {
         ];
         self.queue
             .write_buffer(&state.params, 0, bytemuck::cast_slice(&params));
+        Ok(true)
+    }
+    pub(super) fn run_rows(
+        &self,
+        ops: &[Attention<'_>],
+        caches: &mut [&mut Option<DeviceCache>],
+        defer: bool,
+    ) -> Result<Option<Pending>> {
+        let rows = ops.len();
+        ensure!(
+            (1..=4).contains(&rows) && caches.len() == rows,
+            "invalid attention batch size"
+        );
+        let op = &ops[0];
+        let len = op.input.len();
+        ensure!(
+            (1..=65536 / rows).contains(&len)
+                && op.kv <= op.heads
+                && op.heads <= 256
+                && op.dim <= 65536,
+            "invalid attention shape"
+        );
+        let n = op.heads * op.dim;
+        let width = op.kv * op.dim;
+        if rows > 1 {
+            ensure!(
+                op.slots.len() == 1 && (n + 2 * width) * rows <= 65536,
+                "batch exceeds GPU scratch"
+            );
+        }
+        for (item, cache) in ops.iter().zip(caches.iter_mut()) {
+            ensure!(
+                item.slots == op.slots
+                    && item.output == op.output
+                    && item.heads == op.heads
+                    && item.kv == op.kv
+                    && item.dim == op.dim
+                    && item.input.len() == len,
+                "mixed attention layer"
+            );
+            if !self.prepare(item, cache)? {
+                return Ok(None);
+            }
+        }
+        let out = self.downstream[op.output]
+            .as_ref()
+            .context("missing output binding")?;
+        let state = caches[0].as_ref().unwrap().downcast_ref::<State>().unwrap();
         let mut encoder = self.device.create_command_encoder(&Default::default());
+        let mut readers = Vec::with_capacity(rows);
+        for (row, (item, cache)) in ops.iter().zip(caches.iter()).enumerate() {
+            let current = cache.as_ref().unwrap().downcast_ref::<State>().unwrap();
+            ensure!(
+                current.kv.buffer() == state.kv.buffer(),
+                "separate KV banks"
+            );
+            readers.push(current.kv.clone());
+            self.queue.write_buffer(
+                &self.x,
+                (row * len * 4) as u64,
+                bytemuck::cast_slice(item.input),
+            );
+            encoder.copy_buffer_to_buffer(
+                &current.params,
+                0,
+                &self.batch_params,
+                row as u64 * PARAM_BYTES,
+                32 + (item.pos as u64 + 1) * 4,
+            );
+        }
         let mut dispatch = |pipe: &wgpu::ComputePipeline,
                             group: &wgpu::BindGroup,
                             count: u32,
@@ -226,7 +301,7 @@ impl Vulkan {
             });
             pass.set_pipeline(pipe);
             pass.set_bind_group(0, group, &[]);
-            pass.dispatch_workgroups(count, 1, 1);
+            pass.dispatch_workgroups(count, rows as u32, 1);
         };
         for (i, (group, count)) in state.projections.iter().enumerate() {
             dispatch(&self.packed, group, *count, i == 0, false);
@@ -247,22 +322,29 @@ impl Vulkan {
         );
         dispatch(&self.packed, out, len as u32, false, true);
         let result = if defer && self.stats.get().is_none() {
-            self.completion()?.submit(
-                self,
+            self.completion()?
+                .submit(self, encoder, &self.x, (rows * len * 4) as u64, readers)?
+        } else {
+            let result = self.finish(
                 encoder,
                 &self.x,
-                (len * 4) as u64,
-                Some(state.kv.clone()),
-            )?
-        } else {
-            let result = self.finish(encoder, &self.x, (len * 4) as u64, (len * 4 + 32) as u64)?;
+                (rows * len * 4) as u64,
+                (rows * (len * 4 + 32)) as u64,
+            )?;
             ensure!(
                 result.iter().all(|x| x.is_finite()),
                 "nonfinite GPU attention"
             );
             Pending::Ready(result)
         };
-        state.written = op.pos + 1;
+        for (cache, item) in caches.iter_mut().zip(ops) {
+            cache
+                .as_mut()
+                .unwrap()
+                .downcast_mut::<State>()
+                .unwrap()
+                .written = item.pos + 1;
+        }
         Ok(Some(result))
     }
 }
@@ -394,6 +476,107 @@ mod tests {
         let projection = dev.submit_gated_down(gate, out, &x)?;
         assert!(matches!(projection, Pending::Async(_)));
         assert_eq!(pollster::block_on(projection.complete())?, expected);
+        for rows in 2..=4 {
+            let input: Vec<_> = (0..rows * 128).map(|i| i as f32 / 127. - 1.).collect();
+            let mut reference = vec![];
+            for row in input.chunks_exact(128) {
+                reference.extend(dev.gated_down(gate, out, row)?);
+            }
+            let batch = dev.submit_batch(gate, out, &input, rows)?;
+            assert_eq!(pollster::block_on(batch.complete())?, reference);
+        }
+        assert!(dev.submit_batch(gate, out, &x, 2).is_err());
+        assert!(dev.submit_batch(gate, out, &x, 5).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a physical Vulkan adapter"]
+    fn interleaved_kv_pages_reuse_only_released_rows() -> Result<()> {
+        let mut dev = crate::open(0)?;
+        dev.set_kv_budget(4 * 64 * 8);
+        dev.set_kv_context(4);
+        let output = dev.pin_quant(&identity(128, 128), 128, 8, false)?;
+        let kv = dev.pin_quant(&identity(128, 64), 128, 8, false)?;
+        let slots = [output, kv, kv];
+        let step =
+            |dev: &mut dyn infer_backend::Backend, cache: &mut Option<DeviceCache>, pos, value| {
+                let mut input = [0.; 128];
+                input[0] = value;
+                dev.attention(
+                    Attention {
+                        slots: &slots,
+                        output,
+                        input: &input,
+                        heads: 2,
+                        kv: 1,
+                        dim: 64,
+                        pos,
+                        capacity: 4,
+                        base: 10000.,
+                    },
+                    cache,
+                )?
+                .context("no GPU result")
+            };
+        let (mut a, mut b, mut c) = (None, None, None);
+        step(dev.as_mut(), &mut a, 0, 2.)?;
+        step(dev.as_mut(), &mut b, 0, 8.)?;
+        assert_eq!(step(dev.as_mut(), &mut a, 1, 0.)?[0], 1.);
+        assert_eq!(dev.page_stats().live, 3);
+        drop(a);
+        assert_eq!(step(dev.as_mut(), &mut c, 0, 6.)?[0], 6.);
+        assert_eq!(step(dev.as_mut(), &mut b, 1, 0.)?[0], 4.);
+        assert_eq!(dev.page_stats().reused, 2);
+        drop((b, c));
+        assert_eq!(dev.page_stats().live, 0);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a physical Vulkan adapter"]
+    fn batch_matches_individual_rows_at_different_positions() -> Result<()> {
+        let mut dev = crate::open(0)?;
+        dev.set_kv_budget(16 * 64 * 8);
+        dev.set_kv_context(16);
+        let output = dev.pin_quant(&identity(128, 128), 128, 8, false)?;
+        let packed = [identity(128, 128), identity(128, 64), identity(128, 64)].concat();
+        let slots = [dev.pin_quant(&packed, 128, 8, false)?];
+        let mut caches: [Option<DeviceCache>; 4] = Default::default();
+        let inputs: Vec<Vec<f32>> = (0..4)
+            .map(|i| (0..128).map(|j| ((i * 128 + j) as f32).sin()).collect())
+            .collect();
+        let op = |i: usize, pos| Attention {
+            slots: &slots,
+            output,
+            input: inputs[i].as_slice(),
+            heads: 2,
+            kv: 1,
+            dim: 64,
+            pos,
+            capacity: 4,
+            base: 10000.,
+        };
+        for (i, cache) in caches.iter_mut().enumerate() {
+            for pos in 0..i {
+                dev.attention(op(pos, pos), cache)?;
+            }
+        }
+        let mut reference = Vec::new();
+        for (i, cache) in caches.iter_mut().enumerate() {
+            reference.extend(dev.attention(op(i, i), cache)?.unwrap());
+        }
+        let order = [3, 0, 2, 1];
+        let ops: Vec<_> = order.iter().map(|&i| op(i, i)).collect();
+        let [a, b, c, d] = &mut caches;
+        let batch = dev.submit_attention_rows(&ops, &mut [d, a, c, b])?;
+        drop(caches);
+        let result = pollster::block_on(batch.complete())?;
+        assert_eq!(result.len(), 512);
+        for (i, row) in order.into_iter().zip(result.chunks_exact(128)) {
+            assert_eq!(row, &reference[i * 128..(i + 1) * 128]);
+        }
+        assert_eq!(dev.page_stats().live, 0);
         Ok(())
     }
 }

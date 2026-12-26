@@ -61,11 +61,12 @@ var<workgroup> sums: array<vec2<f32>,64>;
 fn packed_rows(@builtin(workgroup_id) group:vec3<u32>, @builtin(local_invocation_index) lane:u32) {
     let row=group.x;
     let k=shape.z;
+    let input_start=group.y*k;
     var total=vec2<f32>(0.);
     if shape.w==12u || shape.w==14u {
         let blocks=k/256u;
         for(var j=0u;j<blocks;j++) {
-            let i=j*256u+lane;
+            let i=input_start+j*256u+lane;
             let inputs=vec4<f32>(x[i],x[i+64u],x[i+128u],x[i+192u]);
             total.x=accumulate(total.x,inputs,kblock(row*blocks+j,lane));
             if (shape.y&1u)!=0u {
@@ -74,8 +75,8 @@ fn packed_rows(@builtin(workgroup_id) group:vec3<u32>, @builtin(local_invocation
         }
     } else {
     for(var i=lane;i<k;i+=64u) {
-        total.x+=x[i]*weight(row*k+i);
-        if (shape.y&1u)!=0u {total.y+=x[i]*weight((row+shape.x)*k+i);}
+        total.x+=x[input_start+i]*weight(row*k+i);
+        if (shape.y&1u)!=0u {total.y+=x[input_start+i]*weight((row+shape.x)*k+i);}
     }
     }
     sums[lane]=total;
@@ -85,6 +86,6 @@ fn packed_rows(@builtin(workgroup_id) group:vec3<u32>, @builtin(local_invocation
     }
     if lane==0u {
         let v=sums[0];
-        y[row+(shape.y>>1u)]=select(v.x,v.x/(1.+exp(-v.x))*v.y,(shape.y&1u)!=0u);
+        y[group.y*shape.x+row+(shape.y>>1u)]=select(v.x,v.x/(1.+exp(-v.x))*v.y,(shape.y&1u)!=0u);
     }
 }
