@@ -1,4 +1,5 @@
 //! Hardware-only Vulkan compute, with explicit host readback.
+mod activation;
 #[cfg(target_os = "android")]
 mod android;
 mod attention;
@@ -16,6 +17,7 @@ enum Tail<'a> {
     Greedy(bool),
 }
 struct Vulkan {
+    decoder: Option<activation::Decoder>,
     completion: std::cell::OnceCell<pool::Completion>,
     kv_pool: pool::Pool,
     banks: pages::Banks,
@@ -168,6 +170,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         return Err(e.into());
     }
     Ok(Box::new(Vulkan {
+        decoder: None,
         completion: Default::default(),
         banks: Default::default(),
         batch_params,
@@ -195,6 +198,47 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
 }
 
 impl Backend for Vulkan {
+    fn configure_decoder(
+        &mut self,
+        layers: &[infer_backend::DecoderLayer<'_>],
+        heads: usize,
+        kv: usize,
+        base: f32,
+        eps: f32,
+        head: Option<(usize, &[f32])>,
+    ) -> Result<usize> {
+        self.configure_chain(layers, heads, kv, base, eps, head)
+    }
+    fn decoder_wait(
+        &self,
+    ) -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>> {
+        self.decoder.as_ref()?.ring.wait_for_space()
+    }
+    fn decoder_input(
+        &mut self,
+        rows: usize,
+    ) -> Result<Option<Box<dyn infer_backend::DecoderInput>>> {
+        self.acquire_input(rows)
+    }
+    fn submit_mapped(
+        &mut self,
+        rows: Vec<infer_backend::DecoderRow<'_>>,
+        predict: bool,
+        input: Box<dyn infer_backend::DecoderInput>,
+    ) -> Result<infer_backend::DecoderOutput> {
+        let input: Box<dyn std::any::Any + Send> = input;
+        let slot = input
+            .downcast::<ring::Slot>()
+            .map_err(|_| anyhow::anyhow!("foreign activation slot"))?;
+        self.run_chain(rows, predict, Some(*slot))
+    }
+    fn submit_decoder(
+        &mut self,
+        rows: Vec<infer_backend::DecoderRow<'_>>,
+        predict: bool,
+    ) -> Result<infer_backend::DecoderOutput> {
+        self.run_chain(rows, predict, None)
+    }
     fn attention(
         &mut self,
         op: infer_backend::Attention<'_>,
