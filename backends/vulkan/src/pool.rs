@@ -111,6 +111,16 @@ impl Completion {
         size: u64,
         kv: Vec<Arc<super::pages::Table>>,
     ) -> Result<infer_backend::Pending> {
+        if let Some(reduction) = &gpu.reduction {
+            let width = reduction.width;
+            let owner = reduction.owner.clone();
+            let ready = self.read_lease(gpu, encoder, output, size, kv, |data| data.to_vec())?;
+            return Ok(infer_backend::Pending::Tensor(Box::pin(async move {
+                let (values, lease) = ready.await?;
+                let rows = super::reduction::rows(owner, lease, width, values.len())?;
+                Ok((values, rows))
+            })));
+        }
         let ready = self.read_into(gpu, encoder, output, size, kv, |data| data.to_vec())?;
         Ok(infer_backend::Pending::Async(Box::pin(ready)))
     }
@@ -161,18 +171,33 @@ impl Completion {
     pub fn read_into<T: Send + 'static, F: FnOnce(&[f32]) -> T + Send + 'static>(
         &self,
         gpu: &super::Vulkan,
-        mut encoder: wgpu::CommandEncoder,
+        encoder: wgpu::CommandEncoder,
         output: &Buffer,
         size: u64,
         kv: Vec<Arc<super::pages::Table>>,
         consume: F,
     ) -> Result<impl std::future::Future<Output = Result<T>> + Send + use<T, F>> {
+        let ready = self.read_lease(gpu, encoder, output, size, kv, consume)?;
+        Ok(async move { Ok(ready.await?.0) })
+    }
+
+    fn read_lease<T: Send + 'static, F: FnOnce(&[f32]) -> T + Send + 'static>(
+        &self,
+        gpu: &super::Vulkan,
+        mut encoder: wgpu::CommandEncoder,
+        output: &Buffer,
+        size: u64,
+        kv: Vec<Arc<super::pages::Table>>,
+        consume: F,
+    ) -> Result<impl std::future::Future<Output = Result<(T, Lease)>> + Send + use<T, F>> {
         ensure!(size <= 65536 * 4, "oversized readback");
         // Same queue for all writes, kernels and copies. Only the mapped
         // destinations need distinct storage between consecutive submissions.
-        let mut lease =
-            self.read
-                .acquire(&gpu.device, 65536 * 4, Usage::MAP_READ | Usage::COPY_DST)?;
+        let mut usage = Usage::MAP_READ | Usage::COPY_DST;
+        if gpu.reduction.is_some() {
+            usage |= Usage::STORAGE;
+        }
+        let mut lease = self.read.acquire(&gpu.device, 65536 * 4, usage)?;
         lease.reusable = false;
         encoder.copy_buffer_to_buffer(output, 0, &lease.buffer, 0, size);
         let index = gpu.queue.submit([encoder.finish()]);
@@ -186,7 +211,7 @@ impl Completion {
         let (done, ready) = tokio::sync::oneshot::channel();
         let job: Job = Box::new(move |device| {
             device.poll(wgpu::Maintain::WaitForSubmissionIndex(index));
-            let result = (|| -> Result<T> {
+            let result = (|| -> Result<(T, Lease)> {
                 rx.recv()??;
                 let value = {
                     let view = lease.buffer.slice(..size).get_mapped_range();
@@ -199,9 +224,8 @@ impl Completion {
                 };
                 lease.buffer.unmap();
                 lease.reusable = true;
-                Ok(value)
+                Ok((value, lease))
             })();
-            drop(lease);
             drop(kv);
             let _ = done.send(result);
         });

@@ -390,6 +390,65 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a physical Vulkan adapter with mappable primary buffers"]
+    fn direct_reduction_pins_rows_and_adds_the_residual_once() -> Result<()> {
+        use infer_backend::DecoderResult;
+        let mut dev = crate::open(0)?;
+        let dim = 192; // partial final workgroup
+        assert!(!dev.configure_reduction(0)?);
+        assert!(dev.configure_reduction(dim)?);
+        let gate = dev.pin_quant(&identity(dim, 2 * dim), dim, 8, true)?;
+        let down = dev.pin_quant(&identity(dim, dim), dim, 8, false)?;
+        let x: Vec<_> = (0..4 * dim).map(|i| (i as f32 - 312.) / 256.).collect();
+        let Pending::Tensor(batch) = dev.submit_batch(gate, down, &x, 4)? else {
+            panic!("missing GPU contribution")
+        };
+        let (parts, rows) = pollster::block_on(batch)?;
+        // Overwrite projection scratch before reducing in reverse wire order.
+        let _ = dev.gated_down(gate, down, &vec![1.; dim])?;
+        let mut outputs = Vec::new();
+        for (lane, local) in rows.into_iter().enumerate().rev() {
+            let residual = vec![2.5 + lane as f32; dim];
+            let mut slot = dev.reduction_input()?;
+            let mut expected = Vec::new();
+            {
+                let mut view = slot.write();
+                for (i, remote) in view.as_mut().as_mut().iter_mut().enumerate() {
+                    *remote = i as f32 / 64. - 1.25;
+                    expected.push(residual[i] + (parts[lane * dim + i] + *remote));
+                }
+            }
+            outputs.push((
+                dev.submit_reduction(local, slot, &residual, None)?,
+                expected,
+            ));
+        }
+        assert!(dev.reduction_input().is_err());
+        for (pending, expected) in outputs.into_iter().rev() {
+            let DecoderResult::Mapped(result) = pollster::block_on(pending)? else {
+                panic!("missing mapped result")
+            };
+            assert_eq!(result.read().as_ref().as_ref(), expected);
+        }
+        // Dropping a partially written RX lease never schedules a sum.
+        for _ in 0..5 {
+            let mut partial = dev.reduction_input()?;
+            partial.write().as_mut().as_mut()[0] = f32::NAN;
+        }
+        let Pending::Tensor(next) = dev.submit_gated_down(gate, down, &x[..dim])? else {
+            panic!("missing GPU contribution")
+        };
+        let (_, mut rows) = pollster::block_on(next)?;
+        assert!(dev.configure_reduction(dim)?);
+        let slot = dev.reduction_input()?;
+        assert!(
+            dev.submit_reduction(rows.pop().unwrap(), slot, &x[..dim], None)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires a physical Vulkan adapter"]
     fn mixed_q4_k_q6_k_chain_matches_fused_gqa_across_positions() -> Result<()> {
         use infer_backend::{DecoderLayer, DecoderResult, DecoderRow};

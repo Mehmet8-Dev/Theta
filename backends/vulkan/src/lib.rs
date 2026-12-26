@@ -5,6 +5,7 @@ mod android;
 mod attention;
 mod pages;
 mod pool;
+mod reduction;
 mod ring;
 use anyhow::{Context, Result};
 use infer_backend::Pending;
@@ -18,6 +19,7 @@ enum Tail<'a> {
 }
 struct Vulkan {
     decoder: Option<activation::Decoder>,
+    reduction: Option<reduction::Reduction>,
     completion: std::cell::OnceCell<pool::Completion>,
     kv_pool: pool::Pool,
     banks: pages::Banks,
@@ -171,6 +173,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
     }
     Ok(Box::new(Vulkan {
         decoder: None,
+        reduction: None,
         completion: Default::default(),
         banks: Default::default(),
         batch_params,
@@ -198,6 +201,28 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
 }
 
 impl Backend for Vulkan {
+    fn configure_reduction(&mut self, width: usize) -> Result<bool> {
+        self.reduction = reduction::Reduction::new(self, width)?;
+        Ok(self.reduction.is_some())
+    }
+    fn reduction_input(&mut self) -> Result<Box<dyn infer_backend::DecoderInput>> {
+        self.reduction
+            .as_ref()
+            .context("missing GPU reduction")?
+            .input(self)
+    }
+    fn submit_reduction(
+        &mut self,
+        local: infer_backend::ReductionRow,
+        remote: Box<dyn infer_backend::DecoderInput>,
+        residual: &[f32],
+        mirror: Option<&[f32]>,
+    ) -> Result<infer_backend::DecoderOutput> {
+        self.reduction
+            .as_ref()
+            .context("missing GPU reduction")?
+            .submit(self, local, remote, residual, mirror)
+    }
     fn configure_decoder(
         &mut self,
         layers: &[infer_backend::DecoderLayer<'_>],
