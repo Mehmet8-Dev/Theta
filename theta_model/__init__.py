@@ -28,7 +28,11 @@ def configure(commands):
             p.add_argument("--ranks", type=int, default=1, help="same-host ranks")
             p.add_argument("--android", action="append", default=[], metavar="SERIAL")
             p.add_argument(
-                "--tensor", action="store_true", help="Shard every attention and FFN over two ranks"
+                "--tensor", action="store_true", help="Distribute transformer projections over two ranks"
+            )
+            p.add_argument(
+                "--tensor-sync", choices=("auto", "full", "ffn"), default="auto",
+                help="Replicate attention when memory allows, shard both stages, or shard only FFN",
             )
             p.add_argument(
                 "--tensor-percent", type=int, help="First tensor rank share in percent (default 50)"
@@ -43,6 +47,12 @@ def configure(commands):
                 type=int,
                 help="Override rank 0 FFN share in whole down-projection blocks per layer",
             )
+            p.add_argument(
+                "--activation", choices=("fp32", "auto", "fp16", "bf16", "int8"), default="fp32",
+                help="Wire format. Auto chooses a bounded-error encoding per activation block",
+            )
+            p.add_argument("--usb-tether", action="store_true",
+                           help="Require an active Linux to Android USB tether for QUIC")
             p.add_argument("--hub", default="127.0.0.1")
             p.add_argument("--backends", default="cpu")
             p.add_argument("--memory", default="2048", help="MiB per stage, comma-separated")

@@ -137,9 +137,11 @@ def fused_groups(group, gpu):
             yield [remaining.pop(name)], desc
 
 
-def tensor_layout(model, spec, percent, ffn_blocks=None):
+def tensor_layout(model, spec, percent, ffn_blocks=None, *, replicate=False):
     check(type(percent) is int and 0 < percent < 100, "Invalid tensor percentage")
-    check(spec["kv"] * percent % 100 == 0, "Need whole KV heads (even KV count for 50%)")
+    check(replicate or spec["kv"] * percent % 100 == 0, "Need whole KV heads (even KV count for 50%)")
+    flags = {"replicate_attention": True} if replicate else {}
+    kv_cut = 0 if replicate else spec["kv"] * percent // 100
     # Distribute fractional blocks across layers without requantizing weights.
     block = max(
         BLOCK[t][0] for k, (_, t, _) in model.tensors.items() if k.endswith(".ffn_down.weight")
@@ -150,7 +152,7 @@ def tensor_layout(model, spec, percent, ffn_blocks=None):
             "FFN split must leave at least one block on both ranks",
         )
         return dict(
-            kv_cut=spec["kv"] * percent // 100, ffn_cuts=[block * ffn_blocks] * spec["layers"]
+            kv_cut=kv_cut, ffn_cuts=[block * ffn_blocks] * spec["layers"], **flags
         )
     unit = spec["ffn"] * percent
     denom = 100 * block
@@ -159,7 +161,7 @@ def tensor_layout(model, spec, percent, ffn_blocks=None):
         block * (((l + 1) * unit) // denom - (l * unit) // denom) for l in range(spec["layers"])
     ]
     check(all(0 < c < spec["ffn"] for c in cuts), "Empty FFN shard")
-    return dict(kv_cut=spec["kv"] * percent // 100, ffn_cuts=cuts)
+    return dict(kv_cut=kv_cut, ffn_cuts=cuts, **flags)
 
 
 def tensor_parts(model, spec, profiles, layout=None, vocab_shards=None):
@@ -167,13 +169,14 @@ def tensor_parts(model, spec, profiles, layout=None, vocab_shards=None):
     check(len(profiles) == 2, "Need two ranks")
     layout = layout or tensor_layout(model, spec, 50)
     kv = layout["kv_cut"]
+    replicate = layout.get("replicate_attention", False)
     groups = [[], []]
     for i, profile in enumerate(profiles):
         used = (
             8
             * spec["context"]
             * (spec["dim"] // spec["heads"])
-            * (kv if i == 0 else spec["kv"] - kv)
+            * (spec["kv"] if replicate else (kv if i == 0 else spec["kv"] - kv))
             * spec["layers"]
         )
         for key, (shape, kind, _) in model.tensors.items():
@@ -189,7 +192,9 @@ def tensor_parts(model, spec, profiles, layout=None, vocab_shards=None):
                 cut = layout["ffn_cuts"][int(name.split(".")[1])]
             elif op in ("attn_q", "attn_k", "attn_v", "attn_output"):
                 cut = (k if op == "attn_output" else n) * kv // spec["kv"]
-            if op in ("attn_q", "attn_k", "attn_v", "ffn_gate", "ffn_up"):
+            if replicate and op.startswith("attn_"):
+                pass  # full Q/K/V, output and norm on both ranks
+            elif op in ("attn_q", "attn_k", "attn_v", "ffn_gate", "ffn_up"):
                 rows = (0, cut) if i == 0 else (cut, n)
             elif op in ("attn_output", "ffn_down"):
                 cols = (0, cut) if i == 0 else (cut, k)
@@ -210,14 +215,20 @@ def tensor_parts(model, spec, profiles, layout=None, vocab_shards=None):
                 groups[i].append((key, span, (0, k), head))
                 dense = profile["gpu"] and kind not in (6, 8, 12, 14)
                 used += count * (4 * k if dense else stride(kind, k))
-        check(used <= profile["budget"], f"Tensor rank {i} exceeds memory budget")
+        if used > profile["budget"]:
+            raise TensorBudgetError(f"Tensor rank {i} exceeds memory budget")
     return groups
+
+
+class TensorBudgetError(ValueError):
+    """An otherwise valid layout exceeds a rank's weight and KV budget."""
 
 
 def stage_files(
     model, spec, profiles, hybrid, root, pins, tensor=False, tensor_percent=None, ffn_blocks=None,
-    vocab_shards=None, reduce_block=None,
+    vocab_shards=None, reduce_block=None, tensor_sync="full",
 ):
+    check(tensor or tensor_sync in ("full", "auto"), "--tensor-sync ffn requires --tensor")
     check(tensor or not (vocab_shards or reduce_block), "Vocabulary and reduction options need --tensor")
     check(vocab_shards in (None, "rank0", "pc"), "Unknown vocabulary selection mode")
     check(reduce_block in (None, 512, 1024, 2048, 4096, 8192), "Invalid reduction block")
@@ -228,10 +239,20 @@ def stage_files(
     if tensor:
         check(not hybrid, "Choose either tensor or hybrid")
         cuts, split = [], []
-        layout = tensor_layout(
-            model, spec, 50 if tensor_percent is None else tensor_percent, ffn_blocks
-        )
-        groups = tensor_parts(model, spec, profiles, layout, vocab_shards)
+        check(tensor_sync in ("auto", "full", "ffn"), "Invalid tensor sync mode")
+        percent = 50 if tensor_percent is None else tensor_percent
+        # Explicit attention shares keep their original meaning in auto mode.
+        if tensor_sync == "ffn" or (tensor_sync == "auto" and tensor_percent is None):
+            layout = tensor_layout(model, spec, percent, ffn_blocks, replicate=True)
+            try:
+                groups = tensor_parts(model, spec, profiles, layout, vocab_shards)
+            except TensorBudgetError:
+                if tensor_sync == "ffn":
+                    raise
+                layout = None
+        if layout is None:
+            layout = tensor_layout(model, spec, percent, ffn_blocks)
+            groups = tensor_parts(model, spec, profiles, layout, vocab_shards)
     else:
         cuts, split = schedule(model, spec, profiles, hybrid)
         groups = parts(model, spec, cuts, split)

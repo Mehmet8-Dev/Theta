@@ -21,6 +21,7 @@ from .android import Application, model_allocation, probe_result
 from .gguf import check
 from .plan import stage_files
 from .tokens import Tokenizer
+from .usb import usb_route
 
 
 def stage_probe(cmd):
@@ -164,6 +165,12 @@ class Group:
         self.hub = str(ipaddress.IPv4Address(args.hub))
         check(all(s.strip() for s in args.android), "Empty Android serial")
         self.mobile_only = getattr(args, "android_only", False)
+        self.usb_peer = None
+        if getattr(args, "usb_tether", False):
+            check(len(args.android) == 1 and not self.mobile_only, "USB requires PC and one Android")
+            host, self.usb_peer = usb_route(args.android[0])
+            check(self.hub in ("127.0.0.1", host), "--hub conflicts with USB route")
+            self.hub = host
         self.tensor = getattr(args, "tensor", False)
         check(
             not self.mobile_only or (args.android and not args.apk),
@@ -264,7 +271,7 @@ class Group:
                 names[i] = probe["backend"].split()[0] if gpu else "cpu"
                 cost = probe["ns"] * max(1, (4 * self.spec["dim"] + 3 * self.spec["ffn"]) // 256)
             network = 0
-            if serial and i and not args.profile:
+            if serial and i and not args.profile and not self.usb_peer:
                 network = wireless_rtt(serial, self.hub)
 
             self.profiles.append(dict(gpu=gpu, ns=cost, network_ns=network, budget=mem[i]))
@@ -290,7 +297,15 @@ class Group:
             getattr(args, "ffn_blocks", None),
             getattr(args, "vocab_shards", None),
             getattr(args, "reduce_block", None),
+            getattr(args, "tensor_sync", "full"),
         )
+        if self.usb_peer:
+            self.plan["usb_peer"] = self.usb_peer
+        activation = getattr(args, "activation", "fp32")
+        check(activation in ("fp32", "auto", "fp16", "bf16", "int8"), "Invalid activation format")
+        if activation != "fp32":
+            check(self.n > 1 and not args.hybrid, "Compact activations require a pipeline or tensor group")
+            self.plan["activation"] = activation
         if hasattr(args, "group_id"):
             # Bind even identical replicas to different manifest digests.
             self.plan["group_id"] = args.group_id
@@ -348,6 +363,10 @@ class Group:
             self.jobs[i] = proc
         self.ready = read(self.jobs[0])["stages"]
         check(len(self.ready) == self.n, "Incomplete group")
+        if self.usb_peer:
+            check(all(s.get("usb_bound") for s in self.ready), "Update all USB workers")
+        if activation != "fp32":
+            check(all(s.get("activation") == activation for s in self.ready), "Update all activation workers")
         self.thermal.supported = all(s.get("thermal") == 1 for s in self.ready)
         self.scoped = all(stage.get("coord") == 1 for stage in self.ready)
         check(
