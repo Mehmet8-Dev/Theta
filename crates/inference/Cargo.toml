@@ -20,6 +20,7 @@ infer-collectives = { path = "../collectives" }
 infer-transport = { path = "../transport" }
 
 [dev-dependencies]
+futures-util = "0.3"
 infer-protocol.workspace = true
 prost.workspace = true
 infer-core.workspace = true

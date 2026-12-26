@@ -1262,6 +1262,7 @@ name = "infer-inference"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "futures-util",
  "hex",
  "infer-backend",
  "infer-collectives",
@@ -1367,6 +1368,7 @@ name = "infer-transport"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bytemuck",
  "futures-util",
  "infer-core",
  "quinn",
@@ -1384,6 +1386,7 @@ dependencies = [
  "bytemuck",
  "infer-backend",
  "pollster",
+ "tokio",
  "wgpu",
 ]
 
