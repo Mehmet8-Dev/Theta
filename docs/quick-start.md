@@ -150,4 +150,77 @@ Kaynak koddan ARM64 programını üretmek için NDK ve aarch64-linux-android hed
 
 `model serve` ve `up --parallel pipeline` yerel API’yi 127.0.0.1 üzerinde açar. Anahtar veri dizinindeki `api-token` dosyasındadır. Model adı dosyanın uzantısız adıdır. Bu mod düz metin ve greedy üretim içindir. Streaming, araç çağrıları ve modele özel sohbet şablonları henüz desteklenmez. Varsayılan `up --model` yolu eski Stories260K tensor akışıdır.
 
-Üç veya dört aşamada ara aktivasyonlar doğrudan aktarılır. Wi-Fi cihazları birbirine erişemiyorsa `--relay` kullan. `--apk` için paketteki sürümle uyumlu worker gerekir. `model run` için `--also "ikinci istem"` ve `--speculate`, `model serve` için `--continuous` seçenekleri vardır. Spekülatif doğrulama ve sürekli gruplama iki yuvalı pipeline ile çalışır.
+Üç veya dört aşamada ara aktivasyonlar doğrudan aktarılır. Wi-Fi cihazları birbirine erişemiyorsa `--relay` kullan. `--apk` için paketteki sürümle uyumlu worker gerekir. `model run` için `--also "ikinci istem"` ve `--speculate`, `model serve` için `--continuous` seçenekleri vardır. Spekülatif doğrulama ve sürekli gruplama iki veya dört yuvalı pipeline ile çalışır. Spekülatif doğrulama bir sonraki taslak tokenı sınar.
+
+### İki Android cihazla tensor paralelliği
+
+İki ARM64 Android cihazı aynı yerel ağa bağla. İkisinde de ADB erişimini doğrula. Kaynaktan çalıştırırken önce `apps/mobile/build-arm64.sh` ile güncel ARM64 stage ikilisini derle. Linux paketinde aynı sürümün `bin/android/stage` dosyası bulunmalıdır.
+
+```sh
+./theta model run tinyllama.gguf --tensor --android-only \
+  --android TELEFON_SERI --android TABLET_SERI --hub TELEFON_WIFI_IP \
+  --backends vulkan,vulkan --memory 512,512 --context 128 --tokens 100 \
+  --prompt "Once upon a time"
+```
+
+Bu komut geçici ADB süreçleri kullanır. `--hub` ilk Android cihazın yerel IPv4 adresidir. PC planı ve model dilimlerini hazırlar, token kimliklerini metne dönüştürür. İlk cihaz çıktı projeksiyonunu ve token seçimini yapar. Girdi tablosu ve katman normalizasyonları iki cihazda da tutulur. Varsayılan paylaşım %50/%50’dir. Kısmi çıktılar iki kez karşılıklı toplanır. Çıkış projeksiyonu ve FFN down dilimlerinin kuantizasyon bloklarına hizalanması gerekir.
+
+`--tensor` iki bağımsız süreç gerektirir. `--hybrid` ve `--apk` ile birlikte kullanılamaz. `--memory` sınırını her cihazın kullanılabilir belleğine göre seç. `--tokens` üst sınırdır, EOS daha erken durdurabilir. `all_reduce` her süreçte aynı mantıksal işlemleri sayar. İki sayacı birbirine ekleme.
+
+İlk cihaza %75, ikinciye %25 pay vermek için komuta `--tensor-percent 75` ekle. KV başlıkları tam sayıya bölünmelidir. Planlayıcı FFN bloklarını katmanlar arasında dengeleyerek toplam payı korur. Örneğin 22 katmanlı TinyLlama’da 256 kanallı bloklarla ilk cihaz sırayla 4.096 ve 4.352 kanal alır. Bu oran paylaşılan matrisler içindir. Çalışma süresi ve toplam bellek oranları farklı olabilir.
+
+### CPU ve Vulkan ile asenkron yürütme
+
+`model run` ve `model serve` varsayılan olarak `--window 2` kullanır. `--window 4` aynı anda en fazla dört işi kabul eder. Önce her aktif diziye bir yer ayrılır. Kalan yerler giriş metninin bilinen ardışık konumlarıyla doldurulur. Tek bir dizinin henüz üretilmemiş tokenları birbirini bekler.
+
+Dört iş için tüm ranklar `dag_window: 4` bildirmelidir. Tek rank, iki ranklı tensor veya pipeline ve doğrudan bağlı üç ya da dört ranklı pipeline desteklenir. Eski worker, hibrit plan veya üç ve üzeri ranklı merkez aktarmasıyla dört iş seçilirse denetleyici isteği göndermeden hata verir. İki iş seçildiğinde bu gruplar sıralı çalışır. Konum izi için `--window 1` kullan.
+
+Rank profilinde `peak_lanes` aynı anda yürütülmek üzere kuyruğa alınan veya sonucu beklenen en yüksek iş sayısıdır. Bir ara rank girdileri sırayla aldığında bu değer pencere genişliğinden küçük olabilir. `cpu_jobs` CPU kuyruğunda tamamlanan görevleri, `scheduled` projeksiyonları, `deferred` asenkron Vulkan projeksiyonlarını sayar. `gpu_wait_ns` sonuç beklemelerinin toplamıdır. Aynı zaman aralığı birden çok işte sayılabildiği için bu sayaçları toplayarak toplam istek süresi hesaplama.
+
+### Parçalı toplama ve token seçimi
+
+İki ranklı `--tensor` grubunda aşağıdaki seçenekler ayrı ayrı veya birlikte kullanılabilir. Her iki worker da güncel olmalıdır. Varsayılan seçim rank 0 üzerindeki tam çıktı başlığıyla yapılır.
+
+- `--reduce-block 512` gelen FP32 katkılarını 512 baytlık bloklar halinde toplar. Diğer boyutlar 1024, 2048, 4096 ve 8192 bayttır. Son blok kısa olabilir. Akış tamamlanıncaya kadar residual değişmez.
+- `--vocab-shards rank0` her ranka sözlüğün yarısını verir. Giriş embedding'i her iki rankta tamdır. Bağlı ağırlıklarda yerel çıktı satırları ek bellek kullanır.
+- `--vocab-shards pc` aynı adayları Python denetleyicisine gönderir. Rank 0 seçimi doğrular. Greedy seçiminde eşit skorda küçük global token kimliği kazanır.
+
+`--prefill-chunk 1` her turda dizi başına en fazla bir giriş konumu işler. Sınır 1 ile pencere genişliği arasında seçilebilir. Bu seçenek için pencere 2 veya 4 olmalıdır. Hibrit mod ve spekülatif doğrulama kapalı olmalıdır.
+
+`model serve --continuous` güncel worker grubunda tamamlanan kısa yanıtı uzun isteği beklemeden teslim eder. Biten dizinin KV kapasitesi aynı grup çağrısında tekrar kullanılabilir. Tek grup çağrısında en fazla 32 dizi kabul edilir.
+
+## AHTP ölçümleri
+
+Depo kökünde NDK ve Rust Android hedefi ayarlandıktan sonra iki örneği üret. CUDA veya Vulkan destekli yerel bilgisayar gerekmez. ADB cihazları yetkilendirilmiş olmalı. Ham JSONL dosyalarını depo dışında tut.
+
+```bash
+cargo build --locked --release -p infer-inference --target aarch64-linux-android --example stage --example ahtp_net
+cargo build --locked --release -p infer-inference --example ahtp_net
+./theta model run tinyllama.gguf --android-only --android TELEFON_SERI \
+  --context 128 --tokens 100 --window 1 --backends vulkan --memory 1536 --trace-position 5
+python3 -m benchmarks.inference.ahtp tinyllama.gguf TELEFON_SERI TABLET_SERI \
+  --hub TELEFON_WIFI_IP --repeat 5 --tokens 100 > /tmp/theta-rows.jsonl
+python3 -m benchmarks.inference.ahtp_path /tmp/theta-rows.jsonl
+python3 -m benchmarks.inference.ahtp_net --samples 10
+python3 -m benchmarks.inference.ahtp_net --samples 10 --android TELEFON_SERI TABLET_SERI --hub TELEFON_WIFI_IP
+```
+
+Tek telefon için LAN adresi gerekmez. İkinci komut grubunda telefon, tablet, pipeline ve iki tensor dağılımı denenir. Sırayı değiştirmek için örneğin `--cases tablet tp50 phone pipeline tp75` ekle. Her grupta ısınma dışarıda kalır, tekrarlar sırayla izsiz ve izli çalışır. Referans ilk grubun ısınma çıktısıdır. Model özeti, gerçek çıktı sayısı ve tokenlar eşleşmeden hız kıyaslama. Kısa koşularda p95 ve p99 en büyük aralığa denk gelebilir. `--cases independent --repeat 4` dört bağımsız isteği önce tek telefonla, sonra iki ayrı model kopyasıyla işler. Bu deneyde her iki cihaz da tam modeli taşıyabilmeli. Toplam hız ilk görevden son tamamlanmaya kadar ölçülür.
+
+`--tensor --tensor-percent 75 --ffn-blocks 19` ilk rank için attention payını %75'te tutar ve FFN down matrisinin sütunlarını her katmanda 19 tam blok olarak ayırır. Gate ve up satırları bu aralığı izler. TinyLlama Q4_K_M için diğer rank'a üç blok kalır. Blok sayısı verilmezse eski yüzdelik dağılım korunur.
+
+**İzi okuma**
+
+- `--trace-position` tek dizide sıfırdan başlayan bir giriş konumudur. Pencere 1 olmalı. Tek rank, iki rank pipeline ve iki rank tensor desteklenir. Beş giriş tokenında konum 4 ilk çıktıyı, 5 ikinci çıktıyı seçer. Erken EOS nedeniyle erişilmeyen konumda olay olmaz. Kapasite 310 olay ve yaklaşık 68 kB'tır. `dropped` sıfırdan büyükse kritik yol aracı izi reddeder.
+- `prefill_ns` ilk seçime kadar rank üzerinde geçen süreyi, `first_selection_ns` logits ve seçimi, `first_sync_ns` ilk uzlaşmayı ölçer. `stage_first_token_ns` ve `stage_decode_ns` rank 0 saatindedir. `ttft_s` ve `interval_s` PC'deki teslimi ölçer. Tek istek deneyinde API kuyruğu yoktur.
+- GPU çağrıları üst operatörün içindedir. Vulkan'da `kernel_ns` desteklenen donanımda GPU zaman damgalarından hesaplanır. Desteksiz yolda null döner. `write_bytes` aktivasyon ve şekil yazımlarını, `readback_bytes` sonuç kopyasını sayar. Ağırlık yüklemesi ve ölçüm sorguları hariçtir. `wait_ns` CPU'nun submit sonrası eşleme beklemesidir. Bu süreler toplanmaz.
+- `receive_offsets_ns` alım çağrısının başlangıcından uygulamanın ilk başlık baytını ve son veri baytını okumasına kadar geçen sürelerdir. `token_sync` ACK dahil uzlaşmayı kapsar. Ağ deneyi 104 B token turu, 1–32 KiB FP32 ping-pong, karşılıklı gönderim ve 44 ardışık değişim içerir. 8 KiB'da 1/3/5 ms gecikme ikinci rank'ta karşılıklı gönderim öncesinde veya ping yanıtı öncesinde uygulanır.
+- Kritik yol aracı rank içi sıra ve karşılıklı gönderim bağımlılıklarını izler. İki rank aynı anda başlamış ve taşıma anlık kabul edilir. `service_ns` bu modeldeki en uzun işlem zinciridir. `residual_ns` rank 0 süresinden bu tahmin ve token uzlaşması çıkarılınca kalır. Başlama farkı, ağ, bekleme ve iz dışı işler sonucu etkileyebilir. Negatif fark model uyumsuzluğunu gösterir.
+
+### Vulkan'da yerleşik attention ve greedy seçim
+
+Stage, paketli Q/K/V ve çıktı matrisleri tekil GPU yuvalarına sığdığında, başlık boyutu 64 veya 128 ve dizi kapasitesi en fazla 2.048 konum olduğunda Vulkan attention yolunu otomatik kullanır. Üç matrisin kuantizasyon türleri farklı olabilir. Q/K/V, RoPE, causal GQA, softmax ve çıktı projeksiyonu aynı komut tamponunda çalışır. Dizi başına KV kapasitesi giriş uzunluğu ve çıktı sınırının toplamıdır. Dizi bırakılınca tamponlar da bırakılır. Taslak reddinde geri alınan konum bir sonraki yazımda yenilenir.
+
+Bu yolda `gpu_attention_host` bir attention zincirini gösterir. Tek parçalı paketli sözcük projeksiyonunda `gpu_greedy_host` yalnızca seçilen kimliği geri okur. Eşit skorda küçük token kimliği seçilir. Parçalı sözcük tablosunda seçim host üzerinde devam eder. Desteklenmeyen attention şekillerinde ilk konumdan itibaren eski yol kullanılır. Aktif KV geçmişi hata durumunda sessizce değiştirilemez. RMSNorm, residual ve cihazlar arası toplama hâlâ CPU sınırındadır.
+
+Fiziksel Vulkan adaptöründe `cargo test --locked -p infer-vulkan --lib -- --ignored` komutu GQA, taslak geri alma ve eşit skorda seçim davranışını sınar.
