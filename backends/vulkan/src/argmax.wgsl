@@ -9,9 +9,10 @@ fn best(a:u32,b:u32)->u32 {
     return select(a,b,logits[b]>logits[a] || (logits[b]==logits[a] && b<a));
 }
 @compute @workgroup_size(64)
-fn greedy(@builtin(local_invocation_index) lane:u32) {
-    var id=0u;
-    for(var i=lane;i<shape.x;i+=64u) {
+fn greedy(@builtin(local_invocation_index) lane:u32, @builtin(workgroup_id) row:vec3<u32>) {
+    let start=row.y*shape.x;
+    var id=start;
+    for(var i=start+lane;i<start+shape.x;i+=64u) {
         if (bitcast<u32>(logits[i])&0x7f800000u)==0x7f800000u {atomicOr(&invalid,1u);}
         id=best(id,i);
     }
@@ -21,7 +22,7 @@ fn greedy(@builtin(local_invocation_index) lane:u32) {
         if lane<d {ids[lane]=best(ids[lane],ids[lane+d]);}
     }
     if lane==0u {
-        result[1]=logits[ids[0]];
-        result[0]=select(f32(ids[0]),-1.0,atomicLoad(&invalid)!=0u);
+        result[2u*row.y+1u]=logits[ids[0]];
+        result[2u*row.y]=select(f32(ids[0]-start),-1.0,atomicLoad(&invalid)!=0u);
     }
 }

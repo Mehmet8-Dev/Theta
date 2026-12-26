@@ -125,7 +125,12 @@ impl Vulkan {
     ) -> Result<Option<Pending>> {
         self.run_rows(&[op], &mut [cache], defer)
     }
-    fn prepare(&self, op: &Attention<'_>, cache: &mut Option<DeviceCache>) -> Result<bool> {
+    fn prepare(
+        &self,
+        op: &Attention<'_>,
+        cache: &mut Option<DeviceCache>,
+        len: usize,
+    ) -> Result<bool> {
         if !matches!(op.dim, 64 | 128) || op.capacity > 2048 {
             ensure!(cache.is_none(), "changed live KV geometry");
             return Ok(false);
@@ -142,7 +147,6 @@ impl Vulkan {
         );
         let n = op.heads * op.dim;
         let width = op.kv * op.dim;
-        let len = op.input.len();
         let geometry = [
             op.heads,
             op.kv,
@@ -219,13 +223,48 @@ impl Vulkan {
         caches: &mut [&mut Option<DeviceCache>],
         defer: bool,
     ) -> Result<Option<Pending>> {
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let Some(readers) = self.encode_rows(ops, caches, &mut encoder, true)? else {
+            return Ok(None);
+        };
+        let rows = ops.len();
+        let len = ops[0].input.len();
+        let result = if defer && self.stats.get().is_none() {
+            self.completion()?
+                .submit(self, encoder, &self.x, (rows * len * 4) as u64, readers)?
+        } else {
+            let result = self.finish(
+                encoder,
+                &self.x,
+                (rows * len * 4) as u64,
+                (rows * (len * 4 + 32)) as u64,
+            )?;
+            ensure!(
+                result.iter().all(|x| x.is_finite()),
+                "nonfinite GPU attention"
+            );
+            Pending::Ready(result)
+        };
+        Ok(Some(result))
+    }
+    pub(super) fn encode_rows(
+        &self,
+        ops: &[Attention<'_>],
+        caches: &mut [&mut Option<DeviceCache>],
+        encoder: &mut wgpu::CommandEncoder,
+        upload: bool,
+    ) -> Result<Option<Vec<Arc<super::pages::Table>>>> {
         let rows = ops.len();
         ensure!(
             (1..=4).contains(&rows) && caches.len() == rows,
             "invalid attention batch size"
         );
         let op = &ops[0];
-        let len = op.input.len();
+        let len = if upload {
+            op.input.len()
+        } else {
+            op.heads * op.dim
+        };
         ensure!(
             (1..=65536 / rows).contains(&len)
                 && op.kv <= op.heads
@@ -248,10 +287,10 @@ impl Vulkan {
                     && item.heads == op.heads
                     && item.kv == op.kv
                     && item.dim == op.dim
-                    && item.input.len() == len,
+                    && (!upload || item.input.len() == len),
                 "mixed attention layer"
             );
-            if !self.prepare(item, cache)? {
+            if !self.prepare(item, cache, len)? {
                 return Ok(None);
             }
         }
@@ -259,7 +298,7 @@ impl Vulkan {
             .as_ref()
             .context("missing output binding")?;
         let state = caches[0].as_ref().unwrap().downcast_ref::<State>().unwrap();
-        let mut encoder = self.device.create_command_encoder(&Default::default());
+
         let mut readers = Vec::with_capacity(rows);
         for (row, (item, cache)) in ops.iter().zip(caches.iter()).enumerate() {
             let current = cache.as_ref().unwrap().downcast_ref::<State>().unwrap();
@@ -268,11 +307,13 @@ impl Vulkan {
                 "separate KV banks"
             );
             readers.push(current.kv.clone());
-            self.queue.write_buffer(
-                &self.x,
-                (row * len * 4) as u64,
-                bytemuck::cast_slice(item.input),
-            );
+            if upload {
+                self.queue.write_buffer(
+                    &self.x,
+                    (row * len * 4) as u64,
+                    bytemuck::cast_slice(item.input),
+                );
+            }
             encoder.copy_buffer_to_buffer(
                 &current.params,
                 0,
@@ -321,22 +362,6 @@ impl Vulkan {
             false,
         );
         dispatch(&self.packed, out, len as u32, false, true);
-        let result = if defer && self.stats.get().is_none() {
-            self.completion()?
-                .submit(self, encoder, &self.x, (rows * len * 4) as u64, readers)?
-        } else {
-            let result = self.finish(
-                encoder,
-                &self.x,
-                (rows * len * 4) as u64,
-                (rows * (len * 4 + 32)) as u64,
-            )?;
-            ensure!(
-                result.iter().all(|x| x.is_finite()),
-                "nonfinite GPU attention"
-            );
-            Pending::Ready(result)
-        };
         for (cache, item) in caches.iter_mut().zip(ops) {
             cache
                 .as_mut()
@@ -345,7 +370,7 @@ impl Vulkan {
                 .unwrap()
                 .written = item.pos + 1;
         }
-        Ok(Some(result))
+        Ok(Some(readers))
     }
 }
 
