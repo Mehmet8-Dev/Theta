@@ -265,6 +265,7 @@ pub struct Stage {
     pub host_pool: super::pages::Pool,
     pub resident_limit: usize,
     pub gpu_reduction: bool,
+    pub tensor_chain: bool,
     pub batch_limits: Arc<Vec<(usize, usize)>>,
     pub graphs: Arc<[Graph; 4]>,
     pub resident_graphs: Arc<[Vec<Graph>; 4]>,
@@ -381,12 +382,28 @@ impl Stage {
                 .collect(),
         );
         let mut resident_limit = 0;
-        if !plan.tensor && plan.split.is_empty() && device.name().starts_with("vulkan:") {
-            let range = plan.cuts[rank]..plan.cuts[rank + 1];
+        let tensor_candidate =
+            plan.replicated_attention() && plan.reduce_block.is_none() && a.dim <= 4096;
+        if (!plan.tensor || tensor_candidate)
+            && plan.split.is_empty()
+            && device.name().starts_with("vulkan:")
+        {
+            let range = if tensor_candidate {
+                0..a.layers
+            } else {
+                plan.cuts[rank]..plan.cuts[rank + 1]
+            };
             // Keep the host path available for traces and shared-sequence prefill.
             // Charge the duplicate scales and four slots of up to four rows each.
             let extra = (2 * range.len() + 16) * a.dim * 4 + 16 * (1 + range.len());
-            if extra <= budget.saturating_sub(used) {
+            if extra
+                + if tensor_candidate {
+                    4 * a.dim * 4 + 64
+                } else {
+                    0
+                }
+                <= budget.saturating_sub(used)
+            {
                 let layers = range
                     .map(|l| {
                         let matrix = |suffix: &str| weights.get(&format!("blk.{l}.{suffix}"));
@@ -446,11 +463,19 @@ impl Stage {
             && plan.reduce_block.is_none()
             && 4 * a.dim * 4 <= budget.saturating_sub(used)
             && device.configure_reduction(a.dim)?;
+        let tensor_chain = tensor_candidate
+            && gpu_reduction
+            && resident_limit > 0
+            && device.configure_tensor_chain(plan.activation.as_deref().unwrap_or("fp32"))?;
+        if plan.tensor {
+            resident_limit = 0;
+        }
         let graphs = Arc::new(std::array::from_fn(|i| Graph::compile(&plan, rank, i + 1)));
         Ok(Self {
             host_pool,
             resident_limit,
             gpu_reduction,
+            tensor_chain,
             batch_limits,
             graphs,
             resident_graphs: Arc::new(std::array::from_fn(|i| {
@@ -482,6 +507,7 @@ impl Stage {
             host_pool: self.host_pool.clone(),
             resident_limit: self.resident_limit,
             gpu_reduction: self.gpu_reduction,
+            tensor_chain: self.tensor_chain,
             batch_limits: self.batch_limits.clone(),
             graphs: self.graphs.clone(),
             resident_graphs: self.resident_graphs.clone(),
@@ -504,6 +530,28 @@ impl Stage {
             return Ok(Activation::Wait(wait));
         }
         Ok(Activation::Ready(device.decoder_input(rows)?))
+    }
+    pub(super) fn tensor_step(
+        &self,
+        layer: usize,
+        pos: usize,
+        cache: &mut Cache,
+        input: infer_backend::TensorInput,
+    ) -> Result<infer_backend::TensorOutput> {
+        ensure!(
+            cache.cursor == pos && pos < cache.capacity,
+            "stale tensor KV"
+        );
+        self.device
+            .lock()
+            .unwrap()
+            .tensor_step(infer_backend::TensorStep {
+                layer,
+                pos,
+                capacity: cache.capacity,
+                cache: &mut cache.device,
+                input,
+            })
     }
     pub(super) fn reduction_input(&self) -> Result<Box<dyn infer_backend::DecoderInput>> {
         self.device.lock().unwrap().reduction_input()

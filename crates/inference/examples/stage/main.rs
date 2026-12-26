@@ -131,6 +131,7 @@ struct Profile {
     reduce: u64,
     all_reduce: u64,
     gpu_reductions: u64,
+    tensor_layers: u64,
     ahb_reductions: u64,
     rx: Option<infer_tensor::Arena>,
 }
@@ -361,7 +362,19 @@ impl Stage {
             );
             // A single Vulkan tensor lane also needs the deferred projection
             // handles produced by the DAG. Preserve the serial trace reference.
-            let serial = if scheduled
+            let serial = if self.tensor_chain && micro.len() == 1 && req.trace_position.is_none() {
+                self.select_trace(micro[0].pos, begin, false);
+                let work = &mut micro[0];
+                self.tensor_window(
+                    work,
+                    &mut jobs[work.seq].caches,
+                    tick,
+                    link.context("missing tensor peer")?,
+                    &mut timing,
+                )
+                .await?;
+                &mut micro[..0]
+            } else if scheduled
                 || resident
                 || (self.gpu_reduction && req.trace_position.is_none() && micro.len() == 1)
             {
@@ -754,6 +767,7 @@ impl Stage {
             report["activation_tx"] = json!({"fp32":fp32,"fp16":fp16,"bf16":bf16,"int8":int8,"bytes":bytes,"fp32_bytes":raw});
         }
         report["replicated_attention"] = json!(self.plan.replicated_attention());
+        report["tensor_resident_layers"] = json!(timing.tensor_layers);
         report["gpu_reductions"] = json!(timing.gpu_reductions);
         report["gpu_ahb_reductions"] = json!(timing.ahb_reductions);
         Ok(report)
@@ -952,7 +966,7 @@ async fn main() -> Result<()> {
             link.as_ref(),
             rank,
             1,
-            json!({"thermal":1,"coord":1,"dag_window":4,"pipeline_rows":stage.resident_limit,"paired":true,"ready":stage.name(),"usb_bound":stage.plan.usb_peer.is_some(),"activation":stage.plan.activation,"tensor":stage.plan.tensor,"rank":rank,"resident_bytes":stage.uploads,"direct":stage.plan.direct && n>=3}),
+            json!({"thermal":1,"coord":1,"dag_window":4,"pipeline_rows":stage.resident_limit,"paired":true,"ready":stage.name(),"tensor_chain":stage.tensor_chain,"usb_bound":stage.plan.usb_peer.is_some(),"activation":stage.plan.activation,"tensor":stage.plan.tensor,"rank":rank,"resident_bytes":stage.uploads,"direct":stage.plan.direct && n>=3}),
         ),
     )
     .await??;

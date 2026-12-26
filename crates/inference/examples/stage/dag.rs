@@ -757,6 +757,78 @@ impl Stage {
                 .all(|(i, w)| micro[..i].iter().all(|prev| prev.seq != w.seq))
     }
 
+    // Single-lane specialization of the DAG. Merge the previous verified
+    // exchange into the next decoder submission, without mapping the residual.
+    pub(super) async fn tensor_window(
+        &mut self,
+        work: &mut Work,
+        caches: &mut [Cache],
+        tick: usize,
+        link: &MatrixLink,
+        timing: &mut Profile,
+    ) -> Result<()> {
+        use infer_backend::{TensorInput, TensorResult};
+        let peer = 1 - self.rank;
+        let width = self.plan.spec.dim;
+        let layers = self.plan.spec.layers;
+        ensure!(caches.len() == layers, "invalid tensor cache count");
+        let mut input = TensorInput::Start(self.embedding(work.token)?);
+        timing.peak_lanes = timing.peak_lanes.max(1);
+        for layer in 0..=layers {
+            let start = Instant::now();
+            let pending =
+                self.tensor_step(layer, work.pos, &mut caches[layer.min(layers - 1)], input)?;
+            let elapsed = start.elapsed().as_nanos();
+            timing.compute += elapsed;
+            self.gpu_ns += elapsed;
+            let wait = Instant::now();
+            let result = pending.await?;
+            timing.gpu_wait += wait.elapsed().as_nanos();
+            match result {
+                TensorResult::Complete(x) => {
+                    ensure!(
+                        layer == layers && x.len() == width,
+                        "incomplete tensor sequence"
+                    );
+                    for cache in caches {
+                        cache.cursor += 1;
+                    }
+                    work.activation = x;
+                    timing.resident_readbacks += 1;
+                    return Ok(());
+                }
+                TensorResult::Contribution { state, tag, data } => {
+                    ensure!(layer < layers, "extra tensor contribution");
+                    let step = 1 + (tick * layers + layer) as u32;
+                    let start = Instant::now();
+                    link.send_encoded(peer, step, width, tag, data).await?;
+                    let mut rx = self.reduction_input()?;
+                    let tag = {
+                        let mut view = rx.write();
+                        link.receive_encoded(peer, step, view.as_mut().as_mut())
+                            .await?
+                    };
+                    timing.network += start.elapsed().as_nanos();
+                    timing.ahb_reductions += u64::from(rx.hardware_buffer());
+                    timing.gpu_reductions += 1;
+                    timing.all_reduce += 1;
+                    timing.tensor_layers += 1;
+                    timing.steps += 1;
+                    timing.resident_layers += 1;
+                    timing.resident_nodes += 1;
+                    timing.scheduled += 2;
+                    timing.deferred += 2;
+                    input = TensorInput::Continue {
+                        state,
+                        peer: rx,
+                        tag,
+                    };
+                }
+            }
+        }
+        anyhow::bail!("missing tensor output")
+    }
+
     pub(super) async fn run_window(
         &mut self,
         micro: &mut [Work],
