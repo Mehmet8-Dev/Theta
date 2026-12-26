@@ -81,7 +81,10 @@ impl Vulkan {
         let mut projections = vec![];
         for &slot in op.slots {
             let (k, n, kind, _, _) = self.weights[slot];
-            let args = [n as u32, offset << 1, k as u32, kind];
+            // Each dispatch writes its own columns into the same [batch, Q|K|V]
+            // scratch matrix. shape.x is the row stride, not this slot's size.
+            let stride = op.heads * op.dim + 2 * width;
+            let args = [stride as u32, offset << 1, k as u32, kind];
             let shape = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("Theta QKV shape"),
                 contents: bytemuck::cast_slice(&args),
@@ -275,10 +278,7 @@ impl Vulkan {
         let n = op.heads * op.dim;
         let width = op.kv * op.dim;
         if rows > 1 {
-            ensure!(
-                op.slots.len() == 1 && (n + 2 * width) * rows <= 65536,
-                "batch exceeds GPU scratch"
-            );
+            ensure!((n + 2 * width) * rows <= 65536, "batch exceeds GPU scratch");
         }
         for (item, cache) in ops.iter().zip(caches.iter_mut()) {
             ensure!(
@@ -397,7 +397,7 @@ mod tests {
         dev.set_kv_context(16);
         let output = dev.pin_quant(&identity(128, 128), 128, 8, false)?;
         let layer = DecoderLayer {
-            qkv: dev.pin_quant(&identity(128, 384), 128, 8, false)?,
+            qkv: vec![dev.pin_quant(&identity(128, 384), 128, 8, false)?],
             output,
             gate: dev.pin_quant(&identity(128, 256), 128, 8, true)?,
             down: output,
@@ -473,7 +473,7 @@ mod tests {
         for pair in scales.chunks_exact(2) {
             let output = dev.pin_quant(&identity(128, 128), 128, 8, false)?;
             layers.push(DecoderLayer {
-                qkv: dev.pin_quant(&identity(128, 384), 128, 8, false)?,
+                qkv: vec![dev.pin_quant(&identity(128, 384), 128, 8, false)?],
                 output,
                 gate: dev.pin_quant(&identity(128, 256), 128, 8, true)?,
                 down: output,

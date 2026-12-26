@@ -90,7 +90,8 @@ pub struct PageStats {
 }
 /// Immutable packed projection handles and the two host RMSNorm scales.
 pub struct DecoderLayer<'a> {
-    pub qkv: usize,
+    /// One fused slot or three independent Q, K and V slots, in that order.
+    pub qkv: Vec<usize>,
     pub output: usize,
     pub gate: usize,
     pub down: usize,
@@ -169,7 +170,7 @@ pub trait Backend: Send {
     fn page_stats(&self) -> PageStats {
         PageStats::default()
     }
-    fn attention_limit(&self, _qkv: usize, _out: usize, _width: usize, _dim: usize) -> usize {
+    fn attention_limit(&self, _qkv: &[usize], _out: usize, _width: usize, _dim: usize) -> usize {
         1
     }
     fn submit_attention_rows(

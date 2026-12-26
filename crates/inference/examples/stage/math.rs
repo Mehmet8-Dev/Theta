@@ -225,6 +225,22 @@ pub enum Phase {
     Ffn(usize),
 }
 
+fn packed_slot(weights: &BTreeMap<String, Matrix>, name: &str) -> Option<usize> {
+    match &weights.get(name)?.w {
+        Weights::Resident(ids) if ids.len() == 1 => Some(ids[0]),
+        _ => None,
+    }
+}
+
+fn qkv_slots(weights: &BTreeMap<String, Matrix>, layer: usize) -> Option<Vec<usize>> {
+    let slot = |suffix| packed_slot(weights, &format!("blk.{layer}.attn_{suffix}"));
+    if let Some(id) = slot("qkv") {
+        Some(vec![id])
+    } else {
+        Some(vec![slot("q")?, slot("k")?, slot("v")?])
+    }
+}
+
 pub struct Stage {
     pub host_pool: super::pages::Pool,
     pub resident_limit: usize,
@@ -318,16 +334,13 @@ impl Stage {
         let batch_limits = Arc::new(
             (0..a.layers)
                 .map(|l| {
-                    let slot = |name: &str| match &weights.get(name)?.w {
-                        Weights::Resident(ids) if ids.len() == 1 => Some(ids[0]),
-                        _ => None,
-                    };
+                    let slot = |name: &str| packed_slot(&weights, name);
                     let attention = match (
-                        slot(&format!("blk.{l}.attn_qkv")),
+                        qkv_slots(&weights, l),
                         slot(&format!("blk.{l}.attn_output")),
                     ) {
                         (Some(q), Some(out)) => device.attention_limit(
-                            q,
+                            &q,
                             out,
                             plan.local_kv(rank) * (a.dim / a.heads),
                             a.dim / a.heads,
@@ -366,7 +379,7 @@ impl Stage {
                             _ => None,
                         };
                         Some(infer_backend::DecoderLayer {
-                            qkv: slot("attn_qkv")?,
+                            qkv: qkv_slots(&weights, l)?,
                             output: slot("attn_output")?,
                             gate: slot("ffn_swiglu")?,
                             down: slot("ffn_down")?,
@@ -742,14 +755,9 @@ impl Stage {
     ) -> Result<Pending> {
         let spec = &self.plan.spec;
         let kv = self.plan.local_kv(self.rank);
-        let slot = |name: &str| -> Result<usize> {
-            match &self.matrix(name)?.w {
-                Weights::Resident(ids) if ids.len() == 1 => Ok(ids[0]),
-                _ => anyhow::bail!("missing batch weights"),
-            }
-        };
-        let slots = [slot(&format!("blk.{l}.attn_qkv"))?];
-        let output = slot(&format!("blk.{l}.attn_output"))?;
+        let slots = qkv_slots(&self.weights, l).context("missing batch QKV")?;
+        let output = packed_slot(&self.weights, &format!("blk.{l}.attn_output"))
+            .context("missing batch output")?;
         let mut ops = Vec::with_capacity(rows.len());
         let mut devices = Vec::with_capacity(rows.len());
         for (input, cache) in &mut rows {
@@ -805,19 +813,10 @@ impl Stage {
 
         let fused = format!("blk.{l}.attn_qkv");
         if pos == 0 || cache.device.is_some() {
-            let slot = |name: &str| match &self.weights.get(name)?.w {
-                Weights::Resident(slots) if slots.len() == 1 => Some(slots[0]),
-                _ => None,
-            };
-            let qkv = if let Some(id) = slot(&fused) {
-                Some(vec![id])
-            } else {
-                ["q", "k", "v"]
-                    .iter()
-                    .map(|op| slot(&format!("blk.{l}.attn_{op}")))
-                    .collect::<Option<Vec<_>>>()
-            };
-            if let (Some(slots), Some(output)) = (qkv, slot(&format!("blk.{l}.attn_output"))) {
+            if let (Some(slots), Some(output)) = (
+                qkv_slots(&self.weights, l),
+                packed_slot(&self.weights, &format!("blk.{l}.attn_output")),
+            ) {
                 let start = Instant::now();
                 let op = infer_backend::Attention {
                     slots: &slots,

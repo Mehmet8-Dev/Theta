@@ -9,7 +9,7 @@ use infer_backend::{Attention, Backend, DecoderLayer, DecoderOutput, DecoderResu
 use wgpu::{BindGroup, Buffer, ComputePipeline, util::DeviceExt};
 
 struct Layer {
-    qkv: usize,
+    qkv: Vec<usize>,
     output: usize,
     gate: BindGroup,
     hidden: usize,
@@ -95,7 +95,7 @@ impl Vulkan {
                 return Ok(0);
             }
             limit = limit
-                .min(self.attention_limit(layer.qkv, layer.output, kv * dim, dim))
+                .min(self.attention_limit(&layer.qkv, layer.output, kv * dim, dim))
                 .min(self.batch_limit(layer.gate, layer.down));
         }
         // Existing projection limits use one as the unsupported sentinel.
@@ -195,7 +195,7 @@ impl Vulkan {
                 );
                 let norms = layer.norms.map(norm);
                 Layer {
-                    qkv: layer.qkv,
+                    qkv: layer.qkv.clone(),
                     output: layer.output,
                     gate,
                     hidden: n,
@@ -289,12 +289,11 @@ impl Vulkan {
         let mut readers = Vec::with_capacity(count * c.layers.len());
         for (i, l) in c.layers.iter().enumerate() {
             dispatch(&mut encoder, &c.rms, &l.norms[0][index], count, 1);
-            let slots = [l.qkv];
             let mut ops = Vec::with_capacity(count);
             let mut caches = Vec::with_capacity(count);
             for row in &mut rows {
                 ops.push(Attention {
-                    slots: &slots,
+                    slots: &l.qkv,
                     output: l.output,
                     input: &row.input,
                     heads: c.heads,

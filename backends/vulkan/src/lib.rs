@@ -291,25 +291,33 @@ impl Backend for Vulkan {
         let n = infer_backend::quant_rows(b.len(), k, kind, gated)?;
         self.store(b, k, n, kind, gated)
     }
-    fn attention_limit(&self, qkv: usize, out: usize, width: usize, dim: usize) -> usize {
-        let Some((k, n, kind, false, _)) = self.weights.get(qkv) else {
+    fn attention_limit(&self, qkv: &[usize], out: usize, width: usize, dim: usize) -> usize {
+        let Some(&(local, output, out_kind, false, _)) = self.weights.get(out) else {
             return 1;
         };
-        let Some((local, output, out_kind, false, _)) = self.weights.get(out) else {
-            return 1;
-        };
-        if *kind == 0
-            || *out_kind == 0
-            || k != output
-            || *n != local + 2 * width
+        if out_kind == 0
             || !matches!(dim, 64 | 128)
+            || !(1..=65536).contains(&width)
             || !(1..=2048).contains(&self.banks.context)
             || self.banks.context * width * 8
                 > self.device.limits().max_storage_buffer_binding_size as usize
         {
             return 1;
         }
-        (65536 / k.max(n)).min(4)
+        let stride = local + 2 * width;
+        let valid = |slot: usize, rows: usize| {
+            matches!(self.weights.get(slot), Some(&(k, n, kind, false, _))
+                if k == output && n == rows && kind != 0)
+        };
+        let supported = match qkv {
+            [all] => valid(*all, stride),
+            [q, k, v] => valid(*q, local) && valid(*k, width) && valid(*v, width),
+            _ => false,
+        };
+        if !supported {
+            return 1;
+        }
+        (65536 / output.max(stride)).min(4)
     }
     fn submit_attention_rows(
         &mut self,
