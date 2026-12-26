@@ -229,7 +229,11 @@ Pipeline'da son worker gizli aktivasyonu rank 0'a döndürür. Tensor modunda ar
 
 [API scheduler](../../theta_model/server.py) güncel worker grubunda EOS veya limit ile biten diziyi doğrulanmış token özetinden sonra teslim eder. Her dizi KV rezervasyonunu bir kez iade eder. Grubun son raporunda her rankın özetleri denetlenir. Kuyruk başındaki sığmayan istek en fazla üç kez geçilebilir. Aktif bir HTTP isteğini ayrı iptal etme yolu açık kaldı.
 
-**E3 uygulaması** — `--prefill-chunk` dizi başına giriş konumunu sınırlar. Pencereden büyük gruplar dönüşümlü çalışır. Hazır decode varsa en az bir yuva ayrılır. Konumlar aynı KV bağımlılıklarını izler. Bu yol tek GPU çağrısında toplu hesaplama yapmaz.
+**E2 uygulaması** — [CPU sayfaları](../../crates/inference/examples/stage/pages.rs) ve [Vulkan sayfaları](../../backends/vulkan/src/pages.rs) her katmanda bir tokenın K ve V satırlarını birlikte tutar. Sayfa boyutu bayt olarak `8 × yerel KV başlığı × başlık genişliği` değeridir. Tek tokenlık sayfada kullanılmayan kuyruk elemanı yoktur. Sayfa tablosu ve boş alan maliyeti ayrıca hesaba katılır. GPU katman havuzu tam bağlam için yer ayırır ve mantıksal konumları gerektikçe fiziksel satırlara bağlar. Son okuyucu tamamlanıncaya kadar tabloya ait sayfalar iade edilmez. Reddedilen taslağın satırı bir sonraki yazmada yeniden kullanılır.
+
+**E3 uygulaması** — `--prefill-chunk` dizi başına giriş konumunu sınırlar. Pencereden büyük gruplar dönüşümlü çalışır. Hazır decode varsa en az bir yuva ayrılır. Konumlar aynı KV bağımlılıklarını izler. Uygun projeksiyonlar E4 üzerinden birleştirilir.
+
+**E4 uygulaması** — [DAG](../../crates/inference/examples/stage/dag.rs) iki ila dört uyumlu satırı aynı katmanda toplar. Vulkan çalışma gruplarının ikinci boyutu dizi satırını seçer. Birleşik QKV, RoPE, attention ve çıktı projeksiyonu tek gönderimde çalışır. Her satırın konumu ile KV tablosu ayrıdır. Aynı dizinin ardışık konumları attention için sıralı kalır. Paketli SwiGLU ve down projeksiyonları ayrı bir toplu gönderimde çalışabilir. Desteklenmeyen katmanlar tekil yolu kullanır. Doğruluk testleri farklı konum ve sıradaki satırları tekil sonuçlarla karşılaştırır. GEMM ve hız karşılaştırmaları açık kaldı.
 
 - **E1** — Dizi başına doğrulanmış tamamlanma olayı yayınla. EOS, limit, iptal ve hata durumunda rezervasyonu tam bir kez iade et. Dolu kuyrukta sığan isteği seçerken eski isteğe bekleme sınırı koy. Yavaş istemci diğerlerini durdurmasın.
 - **E2** — Mantıksal KV konumlarını sahip ve nesil taşıyan sabit boyutlu sayfalara eşle. Son GPU okuyucusu bitmeden sayfayı iade etme. Kısmi son sayfa israfı, tepe bellek ve tahsis maliyetini ölç.
@@ -239,6 +243,14 @@ Pipeline'da son worker gizli aktivasyonu rank 0'a döndürür. Tensor modunda ar
 **Zorunlu test** — Uzun A sürerken kısa B katılır ve A bitmeden yanıt alır. C, B'nin bıraktığı alanı kullanır. B'nin tekil ve toplu çıktıları karşılaştırılır. Aynı testi B iptal edildiğinde, erken EOS aldığında ve istemci bağlantısı kapandığında tekrarla. 1/2/4/8 istemcide ortak bağlam bütçesini aşmadan kuyruk süresi, adalet, tepe bellek ve toplam token/s kaydet.
 
 ## 8. F — Isı, ölçek ve speculative decoding
+
+**F1 uygulaması** — Termal izleme varsayılan olarak kapalıdır. Etkinleştirildiğinde [rank izleyicisi](../../crates/inference/examples/stage/thermal.rs) sensör okumalarını ayrı bir iş parçacığında yapar. Okumalar arasında en az iki saniye vardır. Android uygulaması beş saniyelik servis döngüsünde güncellenir. Aynı zaman damgalı örnek ikinci kez sayılmaz. Eksik gözlem ısının düştüğü anlamına gelmez.
+
+Her rank aynı etkin satır sayısı, konum aralığı ve üretim evresi için son beş yerel hesap maliyetinin medyanını ilk beş örneğin medyanıyla karşılaştırır. Üç ardışık taze okumada Android sistem durumu en az 3 ise veya ısınmaya en az %25 maliyet artışı eşlik ediyorsa baskı bildirir. Isınma sinyalleri sistem durumunun en az 2, GPU sıcaklığının en az 85 °C veya batarya sıcaklığının en az 42 °C olmasıdır. Üç toparlanma örneğinde erişilebilen değerlerin üst sınırları sırasıyla 1, 75 °C ve 38 °C'dir. Baskıyı tetikleyen sensör tekrar okunabilmelidir. Karşılaştırılabilir maliyet varsa artış en fazla %10 olmalıdır. Bu eşikler zamanlayıcının başlangıç ayarlarıdır.
+
+[Grup denetleyicisi](../../theta_model/runtime.py) tüm rank raporlarını doğruladıktan sonra yalnızca bir sonraki isteğin eşzamanlılığını değiştirir. Mevcut ağırlık yerleşimi ve KV sahipliği sabittir. Uzun yükte geçiş kazancı, otomatik ağırlık taşıma ve kalıcı hız karşılaştırması açık kalır. [Kullanım ve rapor alanları](../quick-start.md#termal-adaptasyon).
+
+**F2 uygulaması** — [Grup yönlendiricisi](../../theta_model/groups.py) iki ila dört bağımsız model kopyasını yönetir. Her grubun plan kimliği, epoch sayacı, bellek kotası, KV sayfaları ve istek kuyruğu ayrıdır. Bir grubun süreç kaybı veya iptali diğer grupları sıfırlamaz. [Kullanım](../quick-start.md#bağımsız-hesaplama-grupları). Tek büyük grupla performans karşılaştırması ertelendi.
 
 | Aşama | Deney tasarımı | Karar |
 | --- | --- | --- |

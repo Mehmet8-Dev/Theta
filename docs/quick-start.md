@@ -177,6 +177,12 @@ Dört iş için tüm ranklar `dag_window: 4` bildirmelidir. Tek rank, iki rankl�
 
 Rank profilinde `peak_lanes` aynı anda yürütülmek üzere kuyruğa alınan veya sonucu beklenen en yüksek iş sayısıdır. Bir ara rank girdileri sırayla aldığında bu değer pencere genişliğinden küçük olabilir. `cpu_jobs` CPU kuyruğunda tamamlanan görevleri, `scheduled` projeksiyonları, `deferred` asenkron Vulkan projeksiyonlarını sayar. `gpu_wait_ns` sonuç beklemelerinin toplamıdır. Aynı zaman aralığı birden çok işte sayılabildiği için bu sayaçları toplayarak toplam istek süresi hesaplama.
 
+### Sayfalı KV ve toplu Vulkan hesaplaması
+
+`--window 2` veya `--window 4` seçildiğinde uyumlu Vulkan projeksiyonları otomatik olarak birleştirilir. Birleşik paketli QKV için pencerenin tamamında bağımsız diziler, 64 veya 128 elemanlı başlıklar, en fazla 2048 konumlu bağlam ve tek GPU tamponuna sığan yerel KV gerekir. Her satır kendi konumuna kadar okur. Aynı dizinin art arda gelen konumlarında FFN yine toplu çalışabilir. Girdi ya da ara sonuç toplamı 65.536 FP32 eleman sınırını aşan projeksiyonlar tek tek çalışır.
+
+Rank profilindeki `gpu_attention_batches` ve `gpu_ffn_batches` toplu gönderimleri, `gpu_attention_rows` ve `gpu_ffn_rows` bu gönderimlerdeki satırları sayar. `kv_host_pages` ve `kv_gpu_pages` içindeki `live` istek sonundaki aktif sayfa sayısıdır. `peak_live_bytes` oturum boyunca kullanılan en yüksek aktif KV yükünü gösterir. Boş havuz, sayfa tablosu, sürücü ve diğer tamponlar bu sayıya dahil değildir. `alloc_ns` uygulamanın sayfa edinme süresidir.
+
 ### Parçalı toplama ve token seçimi
 
 İki ranklı `--tensor` grubunda aşağıdaki seçenekler ayrı ayrı veya birlikte kullanılabilir. Her iki worker da güncel olmalıdır. Varsayılan seçim rank 0 üzerindeki tam çıktı başlığıyla yapılır.
@@ -188,6 +194,29 @@ Rank profilinde `peak_lanes` aynı anda yürütülmek üzere kuyruğa alınan ve
 `--prefill-chunk 1` her turda dizi başına en fazla bir giriş konumu işler. Sınır 1 ile pencere genişliği arasında seçilebilir. Bu seçenek için pencere 2 veya 4 olmalıdır. Hibrit mod ve spekülatif doğrulama kapalı olmalıdır.
 
 `model serve --continuous` güncel worker grubunda tamamlanan kısa yanıtı uzun isteği beklemeden teslim eder. Biten dizinin KV kapasitesi aynı grup çağrısında tekrar kullanılabilir. Tek grup çağrısında en fazla 32 dizi kabul edilir.
+
+### Bağımsız hesaplama grupları
+
+Varsayılan tek gruptur. `--groups 2`, `3` veya `4` her grup için modelin ayrı bir kopyasını yükler. Her kopya kendi grubunun belleğine sığmalıdır. Aşağıdaki örnekte ilk istek PC'ye, ikincisi telefona gider.
+
+```sh
+./theta model run tinyllama.gguf --groups 2 --android TELEFON_SERI \
+  --backends vulkan:0,vulkan:0 --memory 2048,2048 --prompt "Merhaba" --also "Hello"
+```
+
+`--ranks` yerel süreçlerin toplam sayısıdır. Önce yerel süreçler, ardından `--android` sırasındaki telefonlar gruplara dönüşümlü dağıtılır. `--memory` (MiB), `--backends` ve profil girdileri bu dağıtımdan önceki sırayı izler. Tek başına grup yöneten telefon ADB kabuğunu kullanır. `--apk` ile her grubun yöneticisi PC'de olmalıdır.
+
+`model serve` aynı seçenekleri kabul eder. Yeni istek en az işi olan açık gruba gider. Eşitlikte sıra dönüşümlüdür. Yanıttaki `theta_group` sıfırdan başlayan grup numarasıdır. API anahtarıyla `GET /v1/groups` kuyrukları, epoch değerlerini ve bayt cinsinden kotaları gösterir. `DELETE /v1/groups/0` yalnızca ilk grubu kapatır ve o grubun bekleyen ve çalışan isteklerini iptal eder. Yarım kalan istekler başka grupta otomatik tekrar edilmez.
+
+### Termal adaptasyon
+
+`model run` ve `model serve` için `--thermal off` varsayılandır ve sensörler okunmaz. `--thermal auto` uyarlamayı etkinleştirir. `--thermal observe` yalnızca gözlem ve karar kaydı üretir. Eski worker içeren gruplar istenen pencereyi korur.
+
+Bir rank kalıcı ısınma bildirirse denetleyici **sonraki istek** için tüm ranklarda pencereyi 4'ten 2'ye veya 2'den 1'e indirir. Zaten tek yuvalı plan değişmez. Pencere 1 olduğunda yeni canlı kabul, taslak doğrulama ve çok konumlu prefill o istekte devre dışıdır. Diğer durumlarda prefill sınırı etkin pencereyi geçmez. Tüm ranklar toparlandığında istenen genişlik geri gelir. Tek seferlik bir çalıştırma sonraki istek olmadan yeni pencereye geçmez.
+
+Üst düzey `thermal` alanında `requested`, `effective`, kararı veren `limited_ranks`, sıradaki karar için `next_limited_ranks` ve karar süresi `decision_ns` bulunur. `decode_quarters` ana dizide ilk token sonrasındaki aralıkların ilk ve son çeyreğini karşılaştırır. Dört aralıktan kısa yanıtta değer boştur. Bu süreler eşzamanlı diğer işlerin beklemesini içerebilir.
+
+Rank başına `profile[].thermal` içindeki `first` ve `last` sensör örnekleridir. `gpu_mc` ve `battery_mc` milisantigrat derece, `gpu_hz` hertz cinsindendir. `missing` okunamayan alanları belirtir. `first_quarter_ns` ve `last_quarter_ns` yerel hesap ve GPU bekleme sayaçlarının konum başına ortalamasıdır. Aktarım ve token onayı bu karara dahil edilmez. Linux üzerinde tek bir AMD GPU sensör dizini bulunursa `amdgpu` okunur. Android uygulaması özel bir dosyadan sistem durumunu ve batarya verilerini, bağımsız Android stage ise yerel sistem servislerinden erişebildiği bilgileri alır.
 
 ## AHTP ölçümleri
 
