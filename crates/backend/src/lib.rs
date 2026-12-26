@@ -139,7 +139,40 @@ pub enum DecoderResult {
 pub type DecoderOutput =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<DecoderResult>> + Send>>;
 
+/// A single sequence owns its residual and rounded FFN contribution across QUIC.
+pub enum TensorInput {
+    Start(Vec<f32>),
+    Continue {
+        state: ReductionRow,
+        peer: Box<dyn DecoderInput>,
+        tag: u8,
+    },
+}
+pub struct TensorStep<'a> {
+    pub layer: usize,
+    pub pos: usize,
+    pub capacity: usize,
+    pub cache: &'a mut Option<DeviceCache>,
+    pub input: TensorInput,
+}
+pub enum TensorResult {
+    Contribution {
+        state: ReductionRow,
+        tag: u8,
+        data: Bytes,
+    },
+    Complete(Vec<f32>),
+}
+pub type TensorOutput =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<TensorResult>> + Send>>;
 pub trait Backend: Send {
+    fn configure_tensor_chain(&mut self, _format: &str) -> Result<bool> {
+        Ok(false)
+    }
+    fn tensor_step(&mut self, _step: TensorStep<'_>) -> Result<TensorOutput> {
+        anyhow::bail!("unsupported resident tensor execution")
+    }
+
     /// Only enabled for two-rank tensor stages with full-vector exchanges.
     fn configure_reduction(&mut self, _width: usize) -> Result<bool> {
         Ok(false)
