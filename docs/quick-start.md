@@ -171,15 +171,23 @@ Bu komut geçici ADB süreçleri kullanır. `--hub` ilk Android cihazın yerel I
 
 ### CPU ve Vulkan ile asenkron yürütme
 
-`model run` ve `model serve` varsayılan olarak `--window 2` kullanır. `--window 4` aynı anda en fazla dört işi kabul eder. Önce her aktif diziye bir yer ayrılır. Kalan yerler giriş metninin bilinen ardışık konumlarıyla doldurulur. Tek bir dizinin henüz üretilmemiş tokenları birbirini bekler.
+`model run` ve `model serve` varsayılan olarak `--window 2` kullanır. `--window 4` tek bir GPU penceresine en fazla dört satır yerleştirir. Tek dizinin henüz üretilmemiş tokenları birbirini bekler.
 
 Dört iş için tüm ranklar `dag_window: 4` bildirmelidir. Tek rank, iki ranklı tensor veya pipeline ve doğrudan bağlı üç ya da dört ranklı pipeline desteklenir. Eski worker, hibrit plan veya üç ve üzeri ranklı merkez aktarmasıyla dört iş seçilirse denetleyici isteği göndermeden hata verir. İki iş seçildiğinde bu gruplar sıralı çalışır. Konum izi için `--window 1` kullan.
 
 Rank profilinde `peak_lanes` aynı anda yürütülmek üzere kuyruğa alınan veya sonucu beklenen en yüksek iş sayısıdır. Bir ara rank girdileri sırayla aldığında bu değer pencere genişliğinden küçük olabilir. `cpu_jobs` CPU kuyruğunda tamamlanan görevleri, `scheduled` projeksiyonları, `deferred` asenkron Vulkan projeksiyonlarını sayar. `gpu_wait_ns` sonuç beklemelerinin toplamıdır. Aynı zaman aralığı birden çok işte sayılabildiği için bu sayaçları toplayarak toplam istek süresi hesaplama.
 
+### Bağımsız Vulkan pipeline pencereleri
+
+`--pipeline-depth` aynı turdaki bağımsız pencere sayısını 1–4 arasında sınırlar. Uyumlu Vulkan pipeline grubunda varsayılan 4'tür. `--pipeline-depth 1` tek pencereye döner. `--window 2 --pipeline-depth 3` ile altı, `--window 4 --pipeline-depth 4` ile en fazla 16 bağımsız dizi aynı tura girebilir. Ortak bağlam bütçesi geçerlidir. Az sayıda dizi varsa pencere başına satır sayısı azalır. Derinliği düşürmek daha fazla satırı tek GPU gönderiminde toplayabilir.
+
+İki rank veya doğrudan bağlı üç ya da dört rank gerekir. Tüm ranklar istenen genişliği `pipeline_rows` ile bildirmelidir. Eski worker, tensor, hibrit, taslak doğrulama, tek satırlık pencere veya termal kısıt durumunda tek pencere kullanılır. Aynı dizinin ardışık prefill konumları birden çok pencereye dağıtılmaz. Açıkça seçilen `--prefill-chunk` korunur.
+
+`profile[].pipeline` içinde `depth` grup için seçilen sınırı, `rounds` birden fazla pencere kullanılan tur sayısını, `peak_windows` aynı anda başlatılmış ve henüz tamamlanmamış en yüksek pencere sayısını verir. `peak_phases` çok pencereli turlarda aynı anda zamanlanmış veya bekleyen aşamaların en yüksek sayısıdır. Sayaçlar donanımın eşzamanlı çalıştığı süreyi ölçmez.
+
 ### Sayfalı KV ve toplu Vulkan hesaplaması
 
-`--window 2` veya `--window 4` seçildiğinde uyumlu Vulkan projeksiyonları otomatik olarak birleştirilir. Birleşik paketli QKV için pencerenin tamamında bağımsız diziler, 64 veya 128 elemanlı başlıklar, en fazla 2048 konumlu bağlam ve tek GPU tamponuna sığan yerel KV gerekir. Her satır kendi konumuna kadar okur. Aynı dizinin art arda gelen konumlarında FFN yine toplu çalışabilir. Girdi ya da ara sonuç toplamı 65.536 FP32 eleman sınırını aşan projeksiyonlar tek tek çalışır.
+`--window 2` veya `--window 4` seçildiğinde uyumlu Vulkan projeksiyonları otomatik olarak birleştirilir. Birleşik veya ayrı paketli Q/K/V için pencerenin tamamında bağımsız diziler, 64 veya 128 elemanlı başlıklar, en fazla 2048 konumlu bağlam ve tek GPU tamponuna sığan yerel KV gerekir. Her satır kendi konumuna kadar okur. Aynı dizinin art arda gelen konumlarında FFN yine toplu çalışabilir. Girdi ya da ara sonuç toplamı 65.536 FP32 eleman sınırını aşan projeksiyonlar tek tek çalışır.
 
 Rank profilindeki `gpu_attention_batches` ve `gpu_ffn_batches` toplu gönderimleri, `gpu_attention_rows` ve `gpu_ffn_rows` bu gönderimlerdeki satırları sayar. `kv_host_pages` ve `kv_gpu_pages` içindeki `live` istek sonundaki aktif sayfa sayısıdır. `peak_live_bytes` oturum boyunca kullanılan en yüksek aktif KV yükünü gösterir. Boş havuz, sayfa tablosu, sürücü ve diğer tamponlar bu sayıya dahil değildir. `alloc_ns` uygulamanın sayfa edinme süresidir.
 
@@ -198,6 +206,8 @@ Rank profilindeki `gpu_attention_batches` ve `gpu_ffn_batches` toplu gönderimle
 ### Vulkan üzerinde kalıcı aktivasyonlar
 
 Uygun paketlenmiş Vulkan katmanlarında Theta, her bağımsız satırı bir kez yükler. RMSNorm, attention, ilk residual toplamı, RMSNorm, FFN ve ikinci residual toplamı aynı komut tamponunda çalışır. Yerel katmanlar arasında aktivasyon CPU'ya dönmez. Pipeline sınırında sonuç giriş satırlarının belleğine geri yazılır. Tek GPU'da tüm satırlar token bekliyorsa ve tek parçalı çıktı ağırlıkları ile logitler tamponlara sığıyorsa son RMSNorm ve token seçimi de GPU'da çalışır. CPU'ya satır başına yalnızca kimlik ve skor döner.
+
+DAG zamanlayıcısı bu zinciri tek bir GPU işi olarak gönderir. Q ve K matrisleri Q4_K, V matrisi Q6_K olduğunda üç matrisin her biri tek yuvaya sığıyorsa özgün biçimleri korunur. Birleşik ve ayrı QKV kullanan katmanlar aynı pencerede çalışabilir. `profile[].dag_resident_nodes` bu yolda tamamlanan pencere sayısını verir. İki ranklı pipeline içinde rank 0 bir satırın dönüşünü beklerken sonraki satırı gönderebilir.
 
 Bu yol otomatik seçilir. Bir dizinin birden fazla konumunu içeren pencereler, tensor ve hibrit kipler, konum izi alınan istekler ve desteklenmeyen katmanlar önceki yolu kullanır. `profile[].gpu_resident_layers` bu yoldaki satır ve katman çiftlerini, `gpu_resident_readbacks` yerel katman zincirinin sonundaki geri okumaları, `gpu_resident_tokens` aynı zincirde seçilen tokenları sayar. Diğer yollardaki GPU işlemleri bu üç sayaca dahil değildir.
 
@@ -275,6 +285,6 @@ Tek telefon için LAN adresi gerekmez. İkinci komut grubunda telefon, tablet, p
 
 Stage, paketli Q/K/V ve çıktı matrisleri tekil GPU yuvalarına sığdığında, başlık boyutu 64 veya 128 ve dizi kapasitesi en fazla 2.048 konum olduğunda Vulkan attention yolunu otomatik kullanır. Üç matrisin kuantizasyon türleri farklı olabilir. Q/K/V, RoPE, causal GQA, softmax ve çıktı projeksiyonu aynı komut tamponunda çalışır. Dizi başına KV kapasitesi giriş uzunluğu ve çıktı sınırının toplamıdır. Dizi bırakılınca tamponlar da bırakılır. Taslak reddinde geri alınan konum bir sonraki yazımda yenilenir.
 
-Bu yolda `gpu_attention_host` bir attention zincirini gösterir. Tek parçalı paketli sözcük projeksiyonunda `gpu_greedy_host` yalnızca seçilen kimliği geri okur. Eşit skorda küçük token kimliği seçilir. Parçalı sözcük tablosunda seçim host üzerinde devam eder. Desteklenmeyen attention şekillerinde ilk konumdan itibaren eski yol kullanılır. Aktif KV geçmişi hata durumunda sessizce değiştirilemez. RMSNorm, residual ve cihazlar arası toplama hâlâ CPU sınırındadır.
+Bu yolda `gpu_attention_host` bir attention zincirini gösterir. Tek parçalı paketli sözcük projeksiyonunda `gpu_greedy_host` yalnızca seçilen kimliği geri okur. Eşit skorda küçük token kimliği seçilir. Parçalı sözcük tablosunda seçim host üzerinde devam eder. Desteklenmeyen attention şekillerinde ilk konumdan itibaren eski yol kullanılır. Aktif KV geçmişi hata durumunda sessizce değiştirilemez. Kalıcı zincir dışında RMSNorm ve residual CPU tarafında kalır. Tensor paralelliğinde cihazlar arası toplama CPU üzerinde yapılır.
 
 Fiziksel Vulkan adaptöründe `cargo test --locked -p infer-vulkan --lib -- --ignored` komutu GQA, taslak geri alma ve eşit skorda seçim davranışını sınar.
