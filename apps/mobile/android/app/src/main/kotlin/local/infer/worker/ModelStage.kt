@@ -1,6 +1,11 @@
 package local.infer.worker
 
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.BatteryManager
+import android.os.Build
+import android.os.PowerManager
 import android.os.FileObserver
 import android.os.Handler
 import android.os.Looper
@@ -13,8 +18,10 @@ import java.io.File
  * There is no exported intent, shell command or executable path in the ticket.
  */
 @Suppress("DEPRECATION")
-internal class ModelStage(ctx: Context, private val ledger: MemoryLedger, private val preference: String) {
+internal class ModelStage(private val ctx: Context, private val ledger: MemoryLedger, private val preference: String) {
     private val root = File(ctx.cacheDir, "stages").apply { mkdirs() }
+    private val thermal = File(root, "thermal.json")
+    private var sampling = false
     private val pressure = File(root, "memory.pressure")
     private val binary = File(ctx.applicationInfo.nativeLibraryDir, "libtheta_stage.so")
     private val main = Handler(Looper.getMainLooper())
@@ -34,6 +41,31 @@ internal class ModelStage(ctx: Context, private val ledger: MemoryLedger, privat
         refresh(ledger.view())
     }
 
+    // Use the existing service monitor cadence. The native process ignores
+    // duplicate timestamps and never needs privileged shell access.
+    private fun sampleThermal() {
+        if (!sampling || closed) return
+        runCatching {
+            val sample = JSONObject().put("timestamp_ms", System.currentTimeMillis())
+            if (Build.VERSION.SDK_INT >= 29) {
+                runCatching { ctx.getSystemService(PowerManager::class.java).currentThermalStatus }
+                    .onSuccess { sample.put("status", it) }
+            }
+            val battery = ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            battery?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
+                ?.takeIf { it in -400..1000 }?.let { sample.put("battery_mc", it * 100) }
+            when (battery?.getIntExtra(BatteryManager.EXTRA_STATUS, -1)) {
+                BatteryManager.BATTERY_STATUS_CHARGING, BatteryManager.BATTERY_STATUS_FULL ->
+                    sample.put("charging", true)
+                BatteryManager.BATTERY_STATUS_DISCHARGING, BatteryManager.BATTERY_STATUS_NOT_CHARGING ->
+                    sample.put("charging", false)
+            }
+            val temp = File(root, "thermal.tmp")
+            temp.writeText(sample.toString())
+            temp.renameTo(thermal)
+        }
+    }
+
     private var published = -1L
     fun refresh(view: MemoryLedger.View) {
         if (closed || !binary.canExecute()) return
@@ -43,6 +75,12 @@ internal class ModelStage(ctx: Context, private val ledger: MemoryLedger, privat
             } else if (pressure.exists()) {
                 pressure.delete()
             }
+        }
+        if (child == null) {
+            sampling = false
+            thermal.delete()
+        } else {
+            sampleThermal()
         }
         val free = if (child == null) view.free / MIB else 0L
         if (published == free) return
@@ -80,10 +118,15 @@ internal class ModelStage(ctx: Context, private val ledger: MemoryLedger, privat
             lease = ledger.reserve(allocation)
             check(lease > 0)
             result = "launch"
+            sampling = job.optBoolean("thermal", false)
+            sampleThermal()
             val process = ProcessBuilder(binary.absolutePath, "serve", dir.absolutePath,
                 rank.toString(), hash, backend, bytes.toString())
                 .redirectErrorStream(true)
-                .apply { environment()["THETA_PRESSURE_FILE"] = pressure.absolutePath }.start()
+                .apply {
+                    environment()["THETA_PRESSURE_FILE"] = pressure.absolutePath
+                    environment()["THETA_THERMAL_FILE"] = thermal.absolutePath
+                }.start()
             child = process
             val handle = lease
             Thread {
@@ -125,6 +168,7 @@ internal class ModelStage(ctx: Context, private val ledger: MemoryLedger, privat
 
     fun stop() {
         closed = true
+        thermal.delete()
         watcher.stopWatching()
         File(root, "active").delete()
         child?.destroy()
