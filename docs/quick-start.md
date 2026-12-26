@@ -195,6 +195,31 @@ Rank profilindeki `gpu_attention_batches` ve `gpu_ffn_batches` toplu gönderimle
 
 `model serve --continuous` güncel worker grubunda tamamlanan kısa yanıtı uzun isteği beklemeden teslim eder. Biten dizinin KV kapasitesi aynı grup çağrısında tekrar kullanılabilir. Tek grup çağrısında en fazla 32 dizi kabul edilir.
 
+### Vulkan üzerinde kalıcı aktivasyonlar
+
+Uygun paketlenmiş Vulkan katmanlarında Theta, her bağımsız satırı bir kez yükler. RMSNorm, attention, ilk residual toplamı, RMSNorm, FFN ve ikinci residual toplamı aynı komut tamponunda çalışır. Yerel katmanlar arasında aktivasyon CPU'ya dönmez. Pipeline sınırında sonuç giriş satırlarının belleğine geri yazılır. Tek GPU'da tüm satırlar token bekliyorsa ve tek parçalı çıktı ağırlıkları ile logitler tamponlara sığıyorsa son RMSNorm ve token seçimi de GPU'da çalışır. CPU'ya satır başına yalnızca kimlik ve skor döner.
+
+Bu yol otomatik seçilir. Bir dizinin birden fazla konumunu içeren pencereler, tensor ve hibrit kipler, konum izi alınan istekler ve desteklenmeyen katmanlar önceki yolu kullanır. `profile[].gpu_resident_layers` bu yoldaki satır ve katman çiftlerini, `gpu_resident_readbacks` yerel katman zincirinin sonundaki geri okumaları, `gpu_resident_tokens` aynı zincirde seçilen tokenları sayar. Diğer yollardaki GPU işlemleri bu üç sayaca dahil değildir.
+
+### Paylaşımlı Vulkan tamponları
+
+Vulkan sürücüsü `MAPPABLE_PRIMARY_BUFFERS` desteklediğinde, kalıcı aktivasyon yolu dört yuvalı bir havuz kullanır. Her yuva bir pencereyi taşır. Bir pencere en fazla dört bağımsız satır içerir. Bu sayılar ayrı sınırları gösterir. Zamanlayıcı, token ve KV bağımlılıklarını korur.
+
+İlk rank giriş vektörlerini doğrudan eşlenen belleğe açar. Sonraki ranklar `receive_into()` ile aynı tamponu doldurur. Tüm parçalar ve akış sonu doğrulanınca CPU eşlemesi kapatılır. GPU işi tamamlandıktan sonra gönderici, çıktıyı ayrı bir CPU vektörüne kopyalamadan okur. Son gönderim ve yeniden iletim referansı bırakılana kadar yuva yeniden verilmez. Havuz, dört yuvanın tümü için bellek bütçesi gerektirir. Eşleme desteği yoksa aktarım için mevcut kopyalı yol kullanılır.
+
+`profile[].gpu_shared_slots` sırasıyla dört yuvanın kaç defa ayrıldığını gösterir. `gpu_shared_rx` ve `gpu_shared_tx`, doğrudan eşlenmiş tamponlardan geçen aktivasyon satırlarını sayar. İlk rankın son token seçimi için CPU'ya aldığı satırlar bu sayaçlara girmez. QUIC ve işletim sistemi ağ tamponları ayrı kalır. Bu özellik RDMA sağlamaz.
+
+### Android donanım tamponları ve Quinn
+
+Android'de dört yuva için önce `AHardwareBuffer` BLOB içe aktarımı denenir. Sürücü Vulkan 1.1, Android harici bellek uzantısı, CPU erişimli GPU veri tamponu ve tutarlı, CPU'ya eşlenebilir bir bellek türü sağlamalıdır. İşletim sisteminde `AHardwareBuffer_isSupported` bulunmalı ve istenen kullanım birleşimini kabul etmelidir. Dört içe aktarımdan biri başarısız olursa havuz standart Vulkan tamponlarına döner. Donanım tamponu stage işlemi içinde kalır. GPU yazımlarını CPU'ya görünür kılan bariyer ve GPU tamamlanma bildirimi okumadan önce uygulanır. [Vulkan bellek kuralları](https://docs.vulkan.org/spec/latest/chapters/memory.html#memory-external-android-hardware-buffer)
+
+Little-endian cihazlarda eşlenen pipeline çıktısının sahibi `Bytes` nesnesine aktarılır. Satırlar ve bloklar aynı belleğe referans verir. Quinn'in son referansı bırakması yuvayı serbest bırakır. Dört yuva doluysa stage boş yuva için en fazla 30 saniye bekler. İleti başlıkları, parça boyutları ve alıcı doğrulaması değişmez. Bu yol şifreleme ve ağ yığını içindeki kopyaları kapsamaz.
+
+- `profile[].gpu_ahb_windows` Android donanım tamponu kullanan pencere sayısıdır. Standart Vulkan yolunda sıfırdır.
+- `profile[].quinn_owned_tx` sahipliği Quinn'e aktarılan aktivasyon satırlarını sayar. Tek cihazda ranklar arası gönderim yoksa sıfırdır.
+
+Gerçek cihaz testi için `THETA_STAGE_BIN`, `THETA_ARM_STAGE`, `THETA_AHB_SERIAL` ve `THETA_AHB_HUB` değişkenlerini yerel olarak tanımla. Son değer PC'nin LAN IPv4 adresidir. `PYTHONPATH=tests python3 -m unittest test_native_model.Native.test_android_hardware_buffer_pipeline` sabit yerleşimli küçük bir modelle çalışır. AHB yerine standart Vulkan kullanılırsa test bunu bildirir.
+
 ### Bağımsız hesaplama grupları
 
 Varsayılan tek gruptur. `--groups 2`, `3` veya `4` her grup için modelin ayrı bir kopyasını yükler. Her kopya kendi grubunun belleğine sığmalıdır. Aşağıdaki örnekte ilk istek PC'ye, ikincisi telefona gider.
