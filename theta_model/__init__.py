@@ -21,6 +21,10 @@ def configure(commands):
             p.add_argument("target", type=Path)
             p.add_argument("scheme", choices=["Q4_K_M", "Q8_0"])
         if op in ("run", "serve"):
+            p.add_argument(
+                "--groups", type=int, choices=range(1, 5), default=1,
+                help="Partition ranks into independent model replicas",
+            )
             p.add_argument("--ranks", type=int, default=1, help="same-host ranks")
             p.add_argument("--android", action="append", default=[], metavar="SERIAL")
             p.add_argument(
@@ -56,14 +60,14 @@ def configure(commands):
             p.add_argument("--reduce-block", type=int, choices=(512, 1024, 2048, 4096, 8192))
             p.add_argument("--vocab-shards", choices=("rank0", "pc"))
             p.add_argument("--prefill-chunk", type=int, choices=(1, 2, 3, 4))
-            p.add_argument("--window", type=int, choices=(1, 2, 4), default=2)
-            if op == "run":
-                p.add_argument(
-                    "--also",
             p.add_argument(
                 "--thermal", choices=("auto", "observe", "off"), default="off",
                 help="Adapt at request boundaries, report only, or disable thermal sampling",
             )
+            p.add_argument("--window", type=int, choices=(1, 2, 4), default=2)
+            if op == "run":
+                p.add_argument(
+                    "--also",
                     action="append",
                     default=[],
                     metavar="PROMPT",
@@ -128,6 +132,10 @@ def main(args, root, data, kit):
     if args.op == "quantize":
         print(json.dumps(quantize(model, args.target, args.scheme, binary)))
         return
+    if getattr(args, "groups", 1) > 1:
+        from .groups import run_groups
+
+        return run_groups(root, binary, arm, model, args, data)
     with Group(root, binary, arm, model, args) as g:
         print(
             json.dumps(

@@ -248,23 +248,30 @@ class Group:
             kind = self.model.tensors["blk.0.attn_q.weight"][1]
             if kind == 6:
                 kind = 8
-            cmd = self.command(serial, d, ["probe", names[i], str(self.spec["dim"]), str(kind)])
-            probe = (
-                apps[i].probe(names[i], self.spec["dim"], kind)
-                if i in apps
-                else stage_probe(cmd)
-            )
-            gpu = not probe["backend"].startswith("cpu:")
-            names[i] = probe["backend"].split()[0] if gpu else "cpu"
-            # Sample a bounded RTT on the actual worker WLAN route.
+            # A fixed single-rank placement has no cuts to calibrate.
+            fixed = self.n == 1 and names[i] != "auto" and not apps
+            if fixed:
+                gpu = names[i] != "cpu"
+                cost = 1
+            else:
+                cmd = self.command(serial, d, ["probe", names[i], str(self.spec["dim"]), str(kind)])
+                probe = (
+                    apps[i].probe(names[i], self.spec["dim"], kind)
+                    if i in apps
+                    else stage_probe(cmd)
+                )
+                gpu = not probe["backend"].startswith("cpu:")
+                names[i] = probe["backend"].split()[0] if gpu else "cpu"
+                cost = probe["ns"] * max(1, (4 * self.spec["dim"] + 3 * self.spec["ffn"]) // 256)
             network = 0
             if serial and i and not args.profile:
                 network = wireless_rtt(serial, self.hub)
 
-            cost = probe["ns"] * max(1, (4 * self.spec["dim"] + 3 * self.spec["ffn"]) // 256)
             self.profiles.append(dict(gpu=gpu, ns=cost, network_ns=network, budget=mem[i]))
         if args.profile:
-            overrides = json.loads(args.profile.read_text())
+            overrides = getattr(args, "group_profile", None)
+            if overrides is None:
+                overrides = json.loads(args.profile.read_text())
             check(len(overrides) == self.n, "Profile count mismatch")
             for p, entry in zip(self.profiles, overrides):
                 for k in ("ns", "network_ns", "budget"):
@@ -284,6 +291,10 @@ class Group:
             getattr(args, "vocab_shards", None),
             getattr(args, "reduce_block", None),
         )
+        if hasattr(args, "group_id"):
+            # Bind even identical replicas to different manifest digests.
+            self.plan["group_id"] = args.group_id
+        self.plan["thermal"] = self.thermal.mode != "off"
         for i in apps:
             profile = self.profiles[i]
             profile["allocation"] = model_allocation(self.plan, i, profile["gpu"], profile["budget"])
@@ -291,7 +302,6 @@ class Group:
             self.plan["hub"] = f"{self.hub}:{secrets.randbelow(15000) + 49000}"
         else:
             with socket.socket(type=socket.SOCK_DGRAM) as s:
-        self.plan["thermal"] = self.thermal.mode != "off"
                 s.bind((self.hub, 0))
                 self.plan["hub"] = f"{self.hub}:{s.getsockname()[1]}"
         self.plan["direct"] = self.n >= 3 and not getattr(args, "relay", False)
@@ -338,6 +348,7 @@ class Group:
             self.jobs[i] = proc
         self.ready = read(self.jobs[0])["stages"]
         check(len(self.ready) == self.n, "Incomplete group")
+        self.thermal.supported = all(s.get("thermal") == 1 for s in self.ready)
         self.scoped = all(stage.get("coord") == 1 for stage in self.ready)
         check(
             self.scoped or not (self.plan["vocab_shards"] or self.plan["reduce_block"]),
@@ -348,7 +359,6 @@ class Group:
             check(ready.get("rank") == i and ready.get("ready"), "Rank unavailable")
 
     def cleanup_pending(self, app):
-        self.thermal.supported = all(s.get("thermal") == 1 for s in self.ready)
         if not self.ready:
             app.discard()
 
@@ -414,6 +424,11 @@ class Group:
                 and 0 <= position < len(ids) + count - 1,
                 "Trace requires one or two ranks, one sequence, window 1 and a valid zero-based position",
             )
+        window, decision = self.thermal.select(self.args.window, self.args.hybrid)
+        if window == 1:
+            chunk, speculate = None, False
+        elif chunk is not None:
+            chunk = min(chunk, window)
         self.epoch += 1
         frame = dict(
             epoch=self.epoch,
@@ -424,11 +439,6 @@ class Group:
             scoped=self.scoped,
             prefill_chunk=chunk,
             paired=all(stage.get("paired", False) for stage in self.ready),
-        window, decision = self.thermal.select(self.args.window, self.args.hybrid)
-        if window == 1:
-            chunk, speculate = None, False
-        elif chunk is not None:
-            chunk = min(chunk, window)
             batch=extra,
             speculate=speculate,
             live=admit is not None,
@@ -530,6 +540,9 @@ class Group:
                 and row["epoch"] == self.epoch,
                 "Stale stage or divergent output",
             )
+        self.thermal.update(profiles, decision)
+        if self.thermal.mode != "off":
+            decision["decode_quarters"] = self.thermal.decode_quarters(stage_times)
         wall = time.monotonic() - start
         intervals = sorted(b - a for a, b in itertools.pairwise(times))
         self.valid = True
@@ -540,9 +553,6 @@ class Group:
             else None,
             interval_s={
                 f"p{p}": intervals[(len(intervals) * p - 1) // 100] if intervals else None
-        self.thermal.update(profiles, decision)
-        if self.thermal.mode != "off":
-            decision["decode_quarters"] = self.thermal.decode_quarters(stage_times)
                 for p in (50, 95, 99)
             },
             tokens=output,
@@ -553,7 +563,7 @@ class Group:
             total_s=wall,
             tps=len(times) / wall,
             profile=profiles,
+            thermal=decision,
             batch=[dict(tokens=v, text=self.tokens.decode(v)) for v in others],
             aggregate_tps=(len(output) + sum(map(len, others))) / wall,
         )
-            thermal=decision,
