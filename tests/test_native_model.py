@@ -99,11 +99,30 @@ class Native(unittest.TestCase):
         with patch("theta_model.runtime.stage_probe", return_value=dict(backend="vulkan:0", ns=1)):
             with Group(Path(__file__).resolve().parents[1], binary, None, Model(dest), args) as g:
                 batch = [("aa", 1), ("a", 3), ("aaa", 2)]
+                aligned = g.generate("a", 2, [("a", 2)] * 3)
+                self.assertEqual(aligned["profile"][0]["gpu_resident_tokens"], 8)
+                self.assertTrue(all(row["tokens"] == [4, 4] for row in aligned["batch"]))
                 four = g.generate("a", 2, batch)
                 prefill = g.generate("aaaaa", 2)
+                for row in (four, prefill):
+                    stats = row["profile"][0]
+                    self.assertGreater(stats["gpu_resident_readbacks"], 0)
+                    self.assertGreaterEqual(
+                        stats["gpu_resident_layers"], 4 * stats["gpu_resident_readbacks"]
+                    )
                 self.assertGreater(four["profile"][0]["gpu_attention_batches"], 0)
                 self.assertEqual(prefill["profile"][0]["gpu_attention_batches"], 0)
                 args.window = 1
+                serial = g.generate("a", 2)
+                stats = serial["profile"][0]
+                self.assertEqual(stats["gpu_resident_tokens"], 2)
+                self.assertEqual(stats["gpu_resident_layers"], stats["layers"])
+                self.assertEqual(4 * stats["gpu_resident_readbacks"], stats["layers"])
+                args.trace_position = 0
+                traced = g.generate("a", 2)
+                self.assertEqual(traced["profile"][0]["gpu_resident_layers"], 0)
+                self.assertEqual(serial["tokens"], traced["tokens"])
+                args.trace_position = None
                 for row, reference in (
                     (four, g.generate("a", 2, batch)),
                     (prefill, g.generate("aaaaa", 2)),
@@ -120,6 +139,22 @@ class Native(unittest.TestCase):
                     self.assertEqual(row["batch"], reference["batch"])
 
         args.ranks = 2
+        with patch("theta_model.runtime.stage_probe", return_value=dict(backend="vulkan:0", ns=1)):
+            with Group(Path(__file__).resolve().parents[1], binary, None, Model(dest), args) as g:
+                pipeline = g.generate("a", 2, batch)
+                self.assertEqual(pipeline["tokens"], four["tokens"])
+                self.assertEqual(pipeline["batch"], four["batch"])
+                sender, receiver = pipeline["profile"]
+                self.assertGreater(sender["gpu_shared_tx"], 0)
+                self.assertEqual(sender["gpu_shared_tx"], receiver["gpu_shared_rx"])
+                self.assertEqual(receiver["gpu_shared_tx"], receiver["gpu_shared_rx"])
+                for stats in pipeline["profile"]:
+                    self.assertTrue(all(stats["gpu_shared_slots"]))
+                    self.assertEqual(stats["quinn_owned_tx"], stats["gpu_shared_tx"])
+                    self.assertEqual(stats["gpu_ahb_windows"], 0)
+                    self.assertGreater(stats["gpu_resident_layers"], 0)
+                    self.assertEqual(stats["gpu_resident_tokens"], 0)
+                    self.assertEqual(stats["kv_gpu_pages"]["live"], 0)
         args.tensor = True
         args.window = 4
         args.vocab_shards = "pc"
@@ -131,6 +166,40 @@ class Native(unittest.TestCase):
                 self.assertTrue(all(r["gpu_attention_batches"] for r in split["profile"]))
                 self.assertEqual(split["tokens"], four["tokens"])
                 self.assertEqual(split["batch"], four["batch"])
+
+    @unittest.skipUnless(
+        all(os.getenv(key) for key in (
+            "THETA_STAGE_BIN", "THETA_ARM_STAGE", "THETA_AHB_SERIAL", "THETA_AHB_HUB",
+        )), "requires a paired AHB-capable Android Vulkan device and host Vulkan",
+    )
+    def test_android_hardware_buffer_pipeline(self):
+        from unittest.mock import patch
+
+        host = Path(os.environ["THETA_STAGE_BIN"]).resolve()
+        arm = Path(os.environ["THETA_ARM_STAGE"]).resolve()
+        fixture(self.path, dim=256, ffn=768)
+        packed = self.path.with_name("android.gguf")
+        quantize(Model(self.path), packed, "Q8_0", host)
+        args = argparse.Namespace(
+            ranks=1, android=[os.environ["THETA_AHB_SERIAL"]], android_only=False,
+            hub=os.environ["THETA_AHB_HUB"], context=32, backends="vulkan:0",
+            profile=None, memory="128", hybrid=False, window=4, apk=False,
+        )
+        with (
+            patch("theta_model.runtime.stage_probe", return_value=dict(backend="vulkan:0", ns=1)),
+            patch("theta_model.runtime.wireless_rtt", return_value=1),
+            Group(Path(__file__).resolve().parents[1], host, arm, Model(packed), args) as group,
+        ):
+            result = group.generate("a", 3, [("a", 3)] * 3)
+            self.assertTrue(all(r["tokens"] == [4] * 3 for r in [result, *result["batch"]]))
+            pc, phone = result["profile"]
+            self.assertTrue(all(phone["gpu_shared_slots"]))
+            self.assertEqual(phone["gpu_ahb_windows"], sum(phone["gpu_shared_slots"]))
+            self.assertEqual(phone["gpu_shared_rx"], pc["quinn_owned_tx"])
+            for stats in (pc, phone):
+                self.assertGreater(stats["quinn_owned_tx"], 0)
+                self.assertEqual(stats["gpu_shared_tx"], stats["quinn_owned_tx"])
+                self.assertEqual(stats["kv_gpu_pages"]["live"], 0)
 
     @unittest.skipUnless(os.getenv("THETA_STAGE_BIN"), "requires stage executable")
     def test_sharded_selection_and_live_capacity(self):
