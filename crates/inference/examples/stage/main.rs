@@ -1,5 +1,8 @@
 //! Persistent Theta decoder. One request uses one fresh cache and authenticated group.
+mod dag;
 mod math;
+mod selection;
+mod trace;
 use anyhow::{Context, Result, ensure};
 use infer_core::{Epoch, NodeId, RunId, TransferPlan};
 use infer_cpu::packed;
@@ -17,10 +20,17 @@ use std::{
 #[derive(Deserialize)]
 struct Request {
     epoch: u64,
+    trace_position: Option<usize>,
 
     input: Vec<usize>,
     count: usize,
     window: usize,
+    #[serde(default)]
+    paired: bool,
+    #[serde(default)]
+    scoped: bool,
+    #[serde(default)]
+    prefill_chunk: Option<usize>,
     #[serde(default)]
     batch: Vec<Job>,
     #[serde(default)]
@@ -38,6 +48,8 @@ struct Job {
 struct Sequence {
     tokens: Vec<usize>,
     limit: usize,
+    reserved: usize,
+    receipt: Option<String>,
     pos: usize,
     output: Vec<usize>,
     caches: Vec<Cache>,
@@ -47,10 +59,14 @@ impl Sequence {
     fn new(input: &[usize], limit: usize, layers: usize) -> Self {
         Self {
             tokens: input.to_vec(),
+            reserved: input.len() + limit,
+            receipt: None,
             limit,
             pos: 0,
             output: vec![],
-            caches: (0..layers).map(|_| Cache::default()).collect(),
+            caches: (0..layers)
+                .map(|_| Cache::new(input.len() + limit))
+                .collect(),
             done: false,
         }
     }
@@ -77,12 +93,81 @@ struct Work {
 }
 #[derive(Default)]
 struct Profile {
+    scheduled: u64,
+    cpu_jobs: u64,
+    peak_lanes: usize,
+    deferred: u64,
+    gpu_wait: u128,
     network: u128,
     sync: u128,
     compute: u128,
     steps: u64,
     reduce: u64,
+    all_reduce: u64,
+    rx: Option<infer_tensor::Arena>,
 }
+impl Profile {
+    // Both ranks send their local contribution before reading the other half.
+    // Sum the projections first so the replicated residual is added exactly once.
+    async fn exchange(
+        &mut self,
+        link: &MatrixLink,
+        trace: &mut trace::Trace,
+        step: u32,
+        x: &mut [f32],
+        mut part: Vec<f32>,
+    ) -> Result<()> {
+        let start = Instant::now();
+        let peer = 1 - link.transfer_plan().rank as usize;
+        let shape = [1, x.len()];
+        let bytes = std::mem::size_of_val(x);
+        link.send_to(peer, step, shape, &part).await?;
+        trace.record("send", start, bytes);
+        let arena = self.rx.as_mut().context("tensor receive arena missing")?;
+        let handle = arena.reserve(infer_tensor::Layout::contiguous(&shape)?, 64)?;
+        let verified = trace
+            .receive_into(
+                link,
+                peer,
+                step,
+                shape,
+                arena.writer(handle)?,
+                link.incremental().then_some(&mut part[..]),
+            )
+            .await?
+            .publish();
+        self.network += start.elapsed().as_nanos();
+        let start = Instant::now();
+        if !link.incremental() {
+            add(&mut part, arena.read(verified)?)?;
+        }
+        arena.release(verified)?;
+        add(x, &part)?;
+        self.compute += start.elapsed().as_nanos();
+        trace.record("reduce", start, 0);
+        self.all_reduce += 1;
+        Ok(())
+    }
+}
+// The APK owns this private marker. Only gate new cache allocations.
+// A running sequence retains all of its pages until completion or cancellation.
+async fn wait_for_admission(stage: &mut Stage) -> Result<()> {
+    if let Some(path) = env::var_os("THETA_PRESSURE_FILE") {
+        if Path::new(&path).try_exists()? {
+            stage.trim_idle();
+        }
+        tokio::time::timeout(Duration::from_secs(22), async {
+            while Path::new(&path).try_exists()? {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            Ok::<(), std::io::Error>(())
+        })
+        .await
+        .context("persistent Android memory pressure")??;
+    }
+    Ok(())
+}
+
 impl Stage {
     async fn generate(
         &mut self,
@@ -92,6 +177,14 @@ impl Stage {
     ) -> Result<serde_json::Value> {
         let before = link.map(MatrixLink::udp_bytes).unwrap_or_default();
         let mut timing = Profile::default();
+        if self.plan.tensor {
+            // One outstanding exchange per rank. Allow 15 floats of alignment slack.
+            let elements = self.plan.spec.dim + 15;
+            timing.rx = Some(infer_tensor::Arena::new(
+                &infer_tensor::Pool::new(elements * 4),
+                elements,
+            )?);
+        }
         let layers = self.plan.spec.layers;
         let mut jobs = vec![Sequence::new(&req.input, req.count, layers)];
         jobs.extend(
@@ -108,14 +201,27 @@ impl Stage {
         let dim = self.plan.spec.dim;
         let shape = [1, dim];
         let hybrid = !self.plan.split.is_empty();
+        ensure!(
+            req.trace_position.is_none()
+                || (req.window == 1 && req.batch.is_empty() && !req.live && !hybrid && peers <= 2),
+            "trace requires single sequence window 1"
+        );
+        self.trace = trace::Trace::new(req.trace_position);
         self.gpu_ns = 0;
         let begin = Instant::now();
+        let mut prefill = None;
+        let mut first_selection = None;
+        let mut first_sync = None;
         let window = if hybrid { 1 } else { req.window };
         let mut queue: std::collections::VecDeque<_> = (0..jobs.len()).collect();
         let mut capacity =
             self.plan.spec.context - jobs.iter().map(|j| j.tokens.len() + j.limit).sum::<usize>();
         while !queue.is_empty() {
-            if req.live && queue.len() < window && tick % 4 == 0 && jobs.len() < 32 && capacity >= 2
+            while req.live
+                && queue.len() < window
+                && (req.scoped || window == 4 || tick % 4 == 0)
+                && jobs.len() < 32
+                && capacity >= 2
             {
                 let raw = if rank == 0 {
                     println!("{}", json!({"admit":capacity}));
@@ -140,29 +246,36 @@ impl Stage {
                             && j.input.iter().all(|&id| id < self.plan.spec.vocab),
                         "invalid admission"
                     );
+                    wait_for_admission(self).await?;
                     capacity -= j.count + j.input.len();
                     queue.push_back(jobs.len());
                     jobs.push(Sequence::new(&j.input, j.count, layers));
+                } else {
+                    break;
                 }
             }
             // Refill free slots at each token boundary. Keep one cache per sequence.
             let mut micro = Vec::new();
+            // Reserve a lane per active sequence first. Fill spare slots with
+            // adjacent prefill positions, keeping each KV chain contiguous.
+            let chunk = req.prefill_chunk.unwrap_or(window);
+            if req.prefill_chunk.is_some() && queue.len() > window {
+                // Reserve one decode lane when the ready prefix is all prefill.
+                if let Some(at) = queue
+                    .iter()
+                    .position(|&i| jobs[i].pos + 1 == jobs[i].tokens.len())
+                {
+                    if at >= window {
+                        queue.swap(window - 1, at);
+                    }
+                }
+            }
+            let mut spare = window.saturating_sub(queue.len());
             for &i in queue.iter().take(window) {
                 let job = &jobs[i];
-                micro.push(Work {
-                    seq: i,
-                    token: job.tokens[job.pos],
-                    pos: job.pos,
-                    predict: job.pos + 1 == job.tokens.len(),
-                    draft: false,
-                    activation: vec![],
-                });
-            }
-            if window == 2 && micro.len() == 1 {
-                let i = micro[0].seq;
-                let job = &jobs[i];
-                let pos = job.pos + 1;
-                if pos < job.tokens.len() {
+                let extra = spare.min(chunk - 1).min(job.tokens.len() - job.pos - 1);
+                spare -= extra;
+                for pos in job.pos..=job.pos + extra {
                     micro.push(Work {
                         seq: i,
                         token: job.tokens[pos],
@@ -171,13 +284,18 @@ impl Stage {
                         draft: false,
                         activation: vec![],
                     });
-                } else if req.speculate && job.output.len() + 1 < job.limit {
+                }
+            }
+            if req.speculate && micro.len() == 1 {
+                let i = micro[0].seq;
+                let job = &jobs[i];
+                if job.output.len() + 1 < job.limit {
                     if let Some(token) = job.draft() {
                         proposed += 1;
                         micro.push(Work {
                             seq: i,
                             token,
-                            pos,
+                            pos: job.pos + 1,
                             predict: true,
                             draft: true,
                             activation: vec![],
@@ -185,18 +303,58 @@ impl Stage {
                     }
                 }
             }
-            for (j, work) in micro.iter_mut().enumerate() {
+            // Hub relays with 3+ ranks forward one token at a time. Waiting for
+            // the next lane at a downstream rank would stall that relay.
+            let scheduled = req.paired && window > 1 && (direct || peers <= 2) && !hybrid;
+            let serial = if scheduled {
+                self.select_trace(micro[0].pos, begin, false);
+                self.run_window(&mut micro, &mut jobs, tick, link, &mut timing)
+                    .await?;
+                &mut micro[..0]
+            } else {
+                &mut micro[..]
+            };
+            for (j, work) in serial.iter_mut().enumerate() {
                 let caches = &mut jobs[work.seq].caches;
                 let id = work.token;
                 let pos = work.pos;
+                self.select_trace(pos, begin, req.trace_position == Some(pos));
                 let base = ((tick + j) * 16) as u32;
                 let t = Instant::now();
-                let mut x = if rank == 0 {
+                let mut x = if rank == 0 || self.plan.tensor {
                     self.embedding(id)?
                 } else {
                     vec![]
                 };
                 timing.compute += t.elapsed().as_nanos();
+                if rank == 0 || self.plan.tensor {
+                    self.trace.record("embedding", t, 0);
+                }
+                if self.plan.tensor {
+                    let conn = link.context("tensor parallelism requires two ranks")?;
+
+                    for (l, cache) in caches.iter_mut().enumerate() {
+                        self.trace.layer = Some(l);
+                        let step = 1 + 2 * ((tick + j) * layers + l) as u32;
+                        let t = Instant::now();
+                        let part = self.attention_part(l, &x, cache, pos)?;
+                        timing.compute += t.elapsed().as_nanos();
+                        self.trace.record("attention", t, 0);
+                        timing
+                            .exchange(conn, &mut self.trace, step, &mut x, part)
+                            .await?;
+                        let t = Instant::now();
+                        let part = self.ffn(l, &x)?;
+                        timing.compute += t.elapsed().as_nanos();
+                        self.trace.record("ffn", t, 0);
+                        timing
+                            .exchange(conn, &mut self.trace, step + 1, &mut x, part)
+                            .await?;
+                        timing.steps += 1;
+                    }
+                    work.activation = x;
+                    continue;
+                }
                 if hybrid {
                     let conn = link.as_ref().context("hybrid needs peers")?;
                     if rank == 0 {
@@ -228,10 +386,14 @@ impl Stage {
                 }
                 if rank != 0 {
                     let t = Instant::now();
-                    x = link
-                        .as_ref()
-                        .unwrap()
-                        .receive_from(if direct { rank - 1 } else { 0 }, base + 3, shape)
+                    x = self
+                        .trace
+                        .receive(
+                            link.unwrap(),
+                            if direct { rank - 1 } else { 0 },
+                            base + 3,
+                            shape,
+                        )
                         .await?;
                     timing.network += t.elapsed().as_nanos();
                 }
@@ -239,9 +401,18 @@ impl Stage {
                 let start = self.plan.cuts[rank].max(usize::from(hybrid));
                 let end = self.plan.cuts[rank + 1];
                 for (l, cache) in caches.iter_mut().enumerate().take(end).skip(start) {
+                    self.trace.layer = Some(l);
+                    let attn = self.trace.start();
                     self.attention(l, &mut x, cache, pos)?;
+                    if let Some(t) = attn {
+                        self.trace.record("attention", t, 0);
+                    }
+                    let ffn = self.trace.start();
                     let part = self.ffn(l, &x)?;
                     add(&mut x, &part)?;
+                    if let Some(t) = ffn {
+                        self.trace.record("ffn", t, 0);
+                    }
                 }
                 timing.steps += (end - start) as u64;
                 timing.compute += t.elapsed().as_nanos();
@@ -254,18 +425,20 @@ impl Stage {
                     } else {
                         conn.send_to(0, base + 4, shape, &x).await?
                     }
+                    self.trace.layer = None;
+                    self.trace.record("send", t, dim * 4);
                     timing.network += t.elapsed().as_nanos();
                 } else {
                     work.activation = x;
                 }
             }
-            if rank == 0 {
+            if rank == 0 && !self.plan.tensor {
                 if let Some(conn) = &link {
                     let t = Instant::now();
                     for (j, work) in micro.iter_mut().enumerate() {
                         let base = ((tick + j) * 16) as u32;
                         for r in (if direct { peers - 1 } else { 1 })..peers {
-                            work.activation = conn.receive_from(r, base + 4, shape).await?;
+                            work.activation = self.trace.receive(conn, r, base + 4, shape).await?;
                             if r + 1 < peers {
                                 conn.send_to(r + 1, base + 3, shape, &work.activation)
                                     .await?;
@@ -275,14 +448,19 @@ impl Stage {
                     timing.network += t.elapsed().as_nanos();
                 }
             }
-            for work in micro {
+            let mut micro = micro.into_iter().peekable();
+            let mut prefetched = None;
+            while let Some(work) = micro.next() {
                 tick += 1;
                 let job = &mut jobs[work.seq];
                 if work.draft {
                     if job.done || job.tokens.get(work.pos) != Some(&work.token) {
                         // Discard a rejected lookahead on every rank before the next step.
                         for cache in &mut job.caches {
-                            cache.truncate(job.pos, self.plan.spec.kv * dim / self.plan.spec.heads);
+                            cache.truncate(
+                                job.pos,
+                                self.plan.local_kv(rank) * dim / self.plan.spec.heads,
+                            );
                         }
                         continue;
                     }
@@ -294,24 +472,87 @@ impl Stage {
                 }
 
                 let t = Instant::now();
-                let choice = if rank == 0 {
-                    let logits = self.logits(&work.activation)?;
-                    Some(
-                        (1..logits.len()).fold(0, |a, b| if logits[b] > logits[a] { b } else { a })
-                            as u32,
-                    )
+                let first =
+                    work.seq == 0 && job.output.is_empty() && req.batch.is_empty() && !req.live;
+                if first {
+                    prefill = Some(t.duration_since(begin).as_nanos());
+                }
+                self.trace.layer = None;
+                let shard = self.plan.vocab_shards.as_deref();
+                let selects = rank == 0 || shard.is_some();
+                let candidate = if let Some((value, ns, elapsed)) = prefetched.take() {
+                    self.gpu_ns += ns;
+                    timing.compute += elapsed;
+                    Some(value)
+                } else if selects {
+                    Some(self.select_token(&work.activation)?)
                 } else {
                     None
                 };
-                timing.compute += t.elapsed().as_nanos();
+                let scope = [work.seq as u32, work.pos as u32];
+                let choice = if let Some(mode) = self.plan.vocab_shards.as_deref() {
+                    selection::choose(
+                        link.context("missing tensor peer")?,
+                        source,
+                        mode,
+                        [tick as u32, scope[0], scope[1]],
+                        self.plan.spec.vocab as u32,
+                        candidate.context("missing candidate")?,
+                    )
+                    .await?
+                } else {
+                    candidate.map(|(id, _)| id)
+                };
+                let selection = t.elapsed().as_nanos();
+                if first && rank == 0 {
+                    first_selection = Some(selection);
+                }
+                timing.compute += selection;
                 let t = Instant::now();
                 let id = if let Some(conn) = &link {
-                    conn.agree_token(tick as u32, choice, self.plan.spec.vocab as u32)
-                        .await? as usize
+                    let agreement = tokio::time::timeout(
+                        Duration::from_secs(30),
+                        conn.agree_scoped(
+                            tick as u32,
+                            choice,
+                            self.plan.spec.vocab as u32,
+                            req.scoped.then_some(scope),
+                        ),
+                    );
+                    // Only immutable independent logits can pass the ACK barrier.
+                    // KV mutation, publication and admission stay behind it.
+                    if let Some(next) = micro.peek_mut().filter(|w| {
+                        req.scoped && selects && w.seq != work.seq && w.predict && !w.draft
+                    }) {
+                        let mut worker = self.worker();
+                        let input = std::mem::take(&mut next.activation);
+                        let compute = tokio::task::spawn_blocking(move || {
+                            let start = Instant::now();
+                            let value = worker.select_token(&input)?;
+                            Ok::<_, anyhow::Error>((
+                                value,
+                                worker.gpu_ns,
+                                start.elapsed().as_nanos(),
+                            ))
+                        });
+                        let (ack, result) = tokio::join!(agreement, compute);
+                        let id = ack.context("token ACK timeout")??;
+                        prefetched = Some(result??);
+                        id as usize
+                    } else {
+                        agreement.await.context("token ACK timeout")?? as usize
+                    }
                 } else {
                     choice.unwrap() as usize
                 };
-                timing.sync += t.elapsed().as_nanos();
+                if link.is_some() {
+                    self.trace.record("token_sync", t, 0);
+                }
+                let sync = t.elapsed().as_nanos();
+                if first {
+                    first_sync = Some(if link.is_some() { sync } else { 0 });
+                }
+                timing.sync += sync;
                 if id != self.plan.spec.eos {
                     job.tokens.push(id);
                     job.output.push(id);
@@ -325,11 +566,34 @@ impl Stage {
                 job.done = id == self.plan.spec.eos || job.output.len() == job.limit;
                 if job.done {
                     job.caches.clear();
+                    if req.live && req.scoped {
+                        capacity += std::mem::take(&mut job.reserved);
+                        // A live epoch may recycle its context many times. Keep the
+                        // final control frame bounded independently of token count.
+                        let digest = hex::encode(Sha256::digest(serde_json::to_vec(&job.output)?));
+                        job.tokens = Vec::new();
+                        let count = job.output.len();
+                        job.output = Vec::new();
+                        job.receipt = Some(digest.clone());
+                        if rank == 0 {
+                            println!(
+                                "{}",
+                                json!({"finished":work.seq,"epoch":req.epoch,"count":count,"receipt":digest,"eos":id==self.plan.spec.eos})
+                            );
+                        }
+                    }
                 }
+            }
+            if req.prefill_chunk.is_some() && queue.len() > window {
+                queue.rotate_left(window);
             }
             queue.retain(|&i| !jobs[i].done);
         }
-        let mut generated = jobs.into_iter().map(|job| job.output);
+        self.trace.fit_report()?;
+        let mut generated = jobs.into_iter().map(|job| match job.receipt {
+            Some(digest) => json!(digest),
+            None => json!(job.output),
+        });
         let first = generated.next().unwrap();
         let rest = generated.collect::<Vec<_>>();
         let mut udp = (0, 0);
@@ -340,8 +604,10 @@ impl Stage {
         }
         Ok(
             json!({"complete":first,"batch":rest,"proposed":proposed,"accepted":accepted,"epoch":req.epoch,"rank":rank,"forward_ns":timing.compute,
-            "gpu_dispatch_ns":self.gpu_ns,"transfer_wait_ns":timing.network,"token_sync_ns":timing.sync,
-            "udp_bytes":udp,"layers":timing.steps,"reduce":timing.reduce,"all_reduce":0}),
+            "prefill_ns":prefill,"first_selection_ns":first_selection,"first_sync_ns":first_sync,
+            "cpu_jobs":timing.cpu_jobs,"peak_lanes":timing.peak_lanes,"scheduled":timing.scheduled,"deferred":timing.deferred,"gpu_wait_ns":timing.gpu_wait,
+            "trace":self.trace,"gpu_dispatch_ns":self.gpu_ns,"transfer_wait_ns":timing.network,"token_sync_ns":timing.sync,
+            "udp_bytes":udp,"layers":timing.steps,"reduce":timing.reduce,"all_reduce":timing.all_reduce}),
         )
     }
 }
@@ -498,6 +764,11 @@ async fn main() -> Result<()> {
     } else {
         None
     };
+    if let Some(bytes) = stage.plan.reduce_block {
+        link.as_mut()
+            .context("missing reduction link")?
+            .set_reduction_block(bytes)?;
+    }
     if stage.plan.direct && n >= 3 {
         tokio::time::timeout(
             Duration::from_secs(20),
@@ -511,7 +782,7 @@ async fn main() -> Result<()> {
             link.as_ref(),
             rank,
             1,
-            json!({"ready":stage.name(),"rank":rank,"resident_bytes":stage.uploads,"direct":stage.plan.direct && n>=3}),
+            json!({"coord":1,"dag_window":4,"paired":true,"ready":stage.name(),"tensor":stage.plan.tensor,"rank":rank,"resident_bytes":stage.uploads,"direct":stage.plan.direct && n>=3}),
         ),
     )
     .await??;
@@ -562,19 +833,33 @@ async fn main() -> Result<()> {
                         .map(|j| j.input.len() + j.count)
                         .sum::<usize>()
                     <= spec.context
-                && (!req.speculate || (req.window == 2 && stage.plan.split.is_empty()))
+                && req.prefill_chunk.is_none_or(|c| req.scoped
+                    && !req.speculate
+                    && stage.plan.split.is_empty()
+                    && req.window > 1
+                    && (1..=req.window).contains(&c))
+                && (stage.plan.vocab_shards.is_none() || req.scoped)
+                && (!req.speculate || (req.window > 1 && stage.plan.split.is_empty()))
                 && req.input.iter().all(|&i| i < spec.vocab)
-                && (1..=2).contains(&req.window),
+                && matches!(req.window, 1 | 2 | 4)
+                && (req.window != 4
+                    || (req.paired
+                        && stage.plan.split.is_empty()
+                        && (n <= 2 || stage.plan.direct))),
             "invalid stage request"
         );
         epoch = req.epoch;
         if let Some(conn) = link.as_mut() {
             conn.advance(epoch + 1)?;
         }
-        tokio::time::timeout(Duration::from_secs(300), async {
-            let row = stage.generate(&req, &mut source, link.as_ref()).await?;
-            reports(link.as_ref(), rank, 3, row).await
-        })
+        tokio::time::timeout(
+            Duration::from_secs(if stage.plan.tensor { 1200 } else { 300 }),
+            async {
+                wait_for_admission(&mut stage).await?;
+                let row = stage.generate(&req, &mut source, link.as_ref()).await?;
+                reports(link.as_ref(), rank, 3, row).await
+            },
+        )
         .await??;
     }
     if let Some(conn) = link {

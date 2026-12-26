@@ -28,9 +28,19 @@ pub struct Tensor {
     pub rows: usize,
 }
 #[derive(Deserialize)]
+pub struct TensorLayout {
+    pub kv_cut: usize,
+    pub ffn_cuts: Vec<usize>,
+}
+#[derive(Deserialize)]
 pub struct Plan {
+    pub reduce_block: Option<usize>,
+    pub vocab_shards: Option<String>,
+    pub tensor_layout: Option<TensorLayout>,
     #[serde(default)]
     pub direct: bool,
+    #[serde(default)]
+    pub tensor: bool,
     pub hub: std::net::SocketAddr,
     pub spec: Spec,
     pub cuts: Vec<usize>,
@@ -40,6 +50,16 @@ pub struct Plan {
     pub pins: Vec<String>,
 }
 impl Plan {
+    pub fn local_kv(&self, rank: usize) -> usize {
+        if !self.tensor {
+            return self.spec.kv;
+        }
+        let cut = self
+            .tensor_layout
+            .as_ref()
+            .map_or(self.spec.kv / 2, |t| t.kv_cut);
+        if rank == 0 { cut } else { self.spec.kv - cut }
+    }
     pub fn check(&self, rank: usize) -> Result<()> {
         let a = &self.spec;
         let n = self.weights.len();
@@ -65,6 +85,33 @@ impl Plan {
                 && a.eps.is_finite(),
             "unsupported decoder geometry"
         );
+        ensure!(
+            self.tensor || (self.reduce_block.is_none() && self.vocab_shards.is_none()),
+            "tensor features without tensor plan"
+        );
+        if let Some(mode) = &self.vocab_shards {
+            ensure!(
+                matches!(mode.as_str(), "pc" | "rank0") && a.vocab >= 2,
+                "invalid vocabulary split"
+            );
+        }
+        if self.tensor {
+            ensure!(
+                n == 2
+                    && !self.direct
+                    && match &self.tensor_layout {
+                        Some(t) =>
+                            (1..a.kv).contains(&t.kv_cut)
+                                && t.ffn_cuts.len() == a.layers
+                                && t.ffn_cuts.iter().all(|v| (1..a.ffn).contains(v)),
+                        None => a.kv % 2 == 0 && a.ffn % 2 == 0,
+                    }
+                    && self.cuts.is_empty()
+                    && self.split.is_empty(),
+                "invalid two-rank tensor plan"
+            );
+            return Ok(());
+        }
         for (i, (cuts, end)) in [(&self.cuts, a.layers), (&self.split, a.ffn)]
             .into_iter()
             .enumerate()
@@ -147,20 +194,43 @@ impl Matrix {
 }
 #[derive(Default)]
 pub struct Cache {
+    device: Option<infer_backend::DeviceCache>,
+    capacity: usize,
+    cursor: usize,
     keys: Vec<f32>,
     values: Vec<f32>,
 }
 impl Cache {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            ..Default::default()
+        }
+    }
     pub fn truncate(&mut self, pos: usize, width: usize) {
+        self.cursor = self.cursor.min(pos);
         self.keys.truncate(pos * width);
         self.values.truncate(pos * width);
     }
 }
+use super::dag::{Graph, Workers};
+use infer_backend::Pending;
+use std::sync::{Arc, Mutex};
+#[derive(Clone, Copy)]
+pub enum Phase {
+    Attention(usize),
+    Ffn(usize),
+}
+
 pub struct Stage {
-    pub plan: Plan,
+    pub graphs: Arc<[Graph; 4]>,
+    pub workers: Option<Workers>,
+    pub gpu: bool,
+    pub plan: Arc<Plan>,
     pub rank: usize,
-    weights: BTreeMap<String, Matrix>,
-    device: Box<dyn Backend>,
+    weights: Arc<BTreeMap<String, Matrix>>,
+    device: Arc<Mutex<Box<dyn Backend>>>,
+    pub trace: super::trace::Trace,
     pub gpu_ns: u128,
     pub uploads: usize,
 }
@@ -178,8 +248,15 @@ impl Stage {
         let mut hash = Sha256::new();
         let mut weights = BTreeMap::new();
         let a = &plan.spec;
-        let mut used =
-            8 * a.context * (a.dim / a.heads) * a.kv * (plan.cuts[rank + 1] - plan.cuts[rank]);
+        let mut used = 8
+            * a.context
+            * (a.dim / a.heads)
+            * if plan.tensor {
+                plan.local_kv(rank) * a.layers
+            } else {
+                a.kv * (plan.cuts[rank + 1] - plan.cuts[rank])
+            };
+        device.set_kv_budget(used);
         let mut uploads = 0;
         for t in &plan.weights[rank] {
             ensure!(
@@ -204,7 +281,13 @@ impl Stage {
             let mut b = vec![0; bytes];
             input.read_exact(&mut b)?;
             hash.update(&b);
-            if gpu && a.tied && t.name == "token_embd" && matches!(t.kind, 6 | 8 | 12 | 14) {
+            if rank == 0
+                && plan.vocab_shards.is_none()
+                && gpu
+                && a.tied
+                && t.name == "token_embd"
+                && matches!(t.kind, 6 | 8 | 12 | 14)
+            {
                 used = used.checked_add(bytes).context("overflow")?;
                 ensure!(used <= budget, "tied output budget exceeded");
                 uploads += bytes;
@@ -224,17 +307,49 @@ impl Stage {
             input.read(&mut [0])? == 0 && hex::encode(hash.finalize()) == plan.hashes[rank],
             "weight integrity failure"
         );
+        let graphs = Arc::new(std::array::from_fn(|i| Graph::compile(&plan, rank, i + 1)));
         Ok(Self {
-            plan,
+            graphs,
+            workers: None,
+            gpu,
+            plan: Arc::new(plan),
             rank,
-            weights,
-            device,
+            weights: Arc::new(weights),
+            device: Arc::new(Mutex::new(device)),
+            trace: Default::default(),
             gpu_ns: 0,
             uploads,
         })
     }
-    pub fn name(&self) -> &str {
-        self.device.name()
+    pub fn worker(&self) -> Self {
+        Self {
+            graphs: self.graphs.clone(),
+            workers: None,
+            gpu: self.gpu,
+            plan: self.plan.clone(),
+            rank: self.rank,
+            weights: self.weights.clone(),
+            device: self.device.clone(),
+            trace: Default::default(),
+            gpu_ns: 0,
+            uploads: 0,
+        }
+    }
+    pub fn normalize(&self, phase: Phase, x: &[f32]) -> Result<Vec<f32>> {
+        match phase {
+            Phase::Attention(l) => self.norm(&format!("blk.{l}.attn_norm"), x),
+            Phase::Ffn(l) => self.norm(&format!("blk.{l}.ffn_norm"), x),
+        }
+    }
+    pub fn trim_idle(&mut self) {
+        self.device.lock().unwrap().trim_idle();
+    }
+    pub fn select_trace(&mut self, pos: usize, begin: Instant, enabled: bool) {
+        self.trace.select(pos, begin);
+        self.device.lock().unwrap().trace_dispatch(enabled);
+    }
+    pub fn name(&self) -> String {
+        self.device.lock().unwrap().name().to_owned()
     }
     fn matrix(&self, name: &str) -> Result<&Matrix> {
         self.weights
@@ -259,9 +374,14 @@ impl Stage {
                 let start = Instant::now();
                 let mut y = Vec::with_capacity(m.n);
                 for &slot in slots {
-                    y.extend(self.device.matvec(slot, x)?);
+                    y.extend(self.device.lock().unwrap().matvec(slot, x)?);
                 }
                 self.gpu_ns += start.elapsed().as_nanos();
+                self.trace.gpu(
+                    "gpu_matvec_host",
+                    start,
+                    self.device.lock().unwrap().take_dispatch(),
+                );
                 y
             }
         };
@@ -282,21 +402,78 @@ impl Stage {
         }
         Ok(w)
     }
-    pub fn logits(&mut self, x: &[f32]) -> Result<Vec<f32>> {
+    pub fn select_token(&mut self, x: &[f32]) -> Result<(u32, f32)> {
+        let begin = Instant::now();
         let a = self.norm("output_norm", x)?;
-        self.project(
-            if self.plan.spec.tied && !self.weights.contains_key("output") {
-                "token_embd"
-            } else {
-                "output"
-            },
-            &a,
-            self.plan.spec.vocab,
-        )
+        let name = if self.plan.spec.tied && !self.weights.contains_key("output") {
+            "token_embd"
+        } else {
+            "output"
+        };
+        let head = self.matrix(name)?;
+        let total = self.plan.spec.vocab;
+        let split = self.plan.vocab_shards.is_some();
+        let (offset, rows) = match (split, self.rank) {
+            (false, _) => (0, total),
+            (true, 0) => (0, total / 2),
+            _ => (total / 2, total - total / 2),
+        };
+        ensure!(
+            head.n == rows && head.k == a.len(),
+            "invalid vocabulary shape"
+        );
+        if let Weights::Resident(slots) = &head.w {
+            if slots.len() == 1 {
+                let slot = slots[0];
+                let start = Instant::now();
+                let greedy = if split {
+                    self.device.lock().unwrap().greedy_score(slot, &a)?
+                } else {
+                    self.device
+                        .lock()
+                        .unwrap()
+                        .greedy(slot, &a)?
+                        .map(|id| (id, 0.))
+                };
+                if let Some((id, value)) = greedy {
+                    ensure!(id < rows && value.is_finite(), "bad local candidate");
+                    self.gpu_ns += start.elapsed().as_nanos();
+                    self.trace.gpu(
+                        "gpu_greedy_host",
+                        start,
+                        self.device.lock().unwrap().take_dispatch(),
+                    );
+                    self.trace.record("logits_argmax", begin, 0);
+                    return Ok(((id + offset) as u32, value));
+                }
+            }
+        }
+        let logits = self.project(name, &a, rows)?;
+        self.trace.record("logits", begin, 0);
+        let select = self.trace.start();
+        let id = (1..logits.len()).fold(0, |a, b| if logits[b] > logits[a] { b } else { a });
+        if let Some(t) = select {
+            self.trace.record("argmax", t, 0);
+        }
+        Ok(((id + offset) as u32, logits[id]))
     }
     pub fn ffn(&mut self, l: usize, x: &[f32]) -> Result<Vec<f32>> {
-        let a = self.norm(&format!("blk.{l}.ffn_norm"), x)?;
-        let width = if l == 0 && !self.plan.split.is_empty() {
+        let normalized = self.normalize(Phase::Ffn(l), x)?;
+        self.ffn_projection(l, &normalized, false)?.immediate()
+    }
+    pub fn ffn_projection(&mut self, l: usize, x: &[f32], defer: bool) -> Result<Pending> {
+        let width = if self.plan.tensor {
+            let cut = self
+                .plan
+                .tensor_layout
+                .as_ref()
+                .map_or(self.plan.spec.ffn / 2, |t| t.ffn_cuts[l]);
+            if self.rank == 0 {
+                cut
+            } else {
+                self.plan.spec.ffn - cut
+            }
+        } else if l == 0 && !self.plan.split.is_empty() {
             self.plan.split[self.rank + 1] - self.plan.split[self.rank]
         } else {
             self.plan.spec.ffn
@@ -313,24 +490,41 @@ impl Stage {
                 if u.len() == 1 && d.len() == 1 {
                     let pair = (u[0], d[0]);
                     let start = Instant::now();
-                    let y = self.device.gated_down(pair.0, pair.1, &a)?;
+                    if defer {
+                        let result = self
+                            .device
+                            .lock()
+                            .unwrap()
+                            .submit_gated_down(pair.0, pair.1, x)?;
+                        self.gpu_ns += start.elapsed().as_nanos();
+                        return Ok(result);
+                    }
+                    let y = self.device.lock().unwrap().gated_down(pair.0, pair.1, x)?;
                     self.gpu_ns += start.elapsed().as_nanos();
+                    self.trace.gpu(
+                        "gpu_gated_down_host",
+                        start,
+                        self.device.lock().unwrap().take_dispatch(),
+                    );
                     ensure!(
                         y.len() == x.len() && y.iter().all(|v| v.is_finite()),
                         "invalid FFN result"
                     );
-                    return Ok(y);
+                    return Ok(Pending::Ready(y));
                 }
             }
-            let gate = self.project(&fused, &a, width)?;
-            return self.project(&format!("blk.{l}.ffn_down"), &gate, x.len());
+            let gate = self.project(&fused, x, width)?;
+            return self
+                .project(&format!("blk.{l}.ffn_down"), &gate, x.len())
+                .map(Pending::Ready);
         }
-        let mut gate = self.project(&format!("blk.{l}.ffn_gate"), &a, width)?;
-        let up = self.project(&format!("blk.{l}.ffn_up"), &a, width)?;
+        let mut gate = self.project(&format!("blk.{l}.ffn_gate"), x, width)?;
+        let up = self.project(&format!("blk.{l}.ffn_up"), x, width)?;
         for (g, v) in gate.iter_mut().zip(up) {
             *g = (*g / (1. + (-*g).exp())) * v;
         }
         self.project(&format!("blk.{l}.ffn_down"), &gate, x.len())
+            .map(Pending::Ready)
     }
     pub fn attention(
         &mut self,
@@ -339,26 +533,104 @@ impl Stage {
         cache: &mut Cache,
         pos: usize,
     ) -> Result<()> {
+        let y = self.attention_part(l, x, cache, pos)?;
+        add(x, &y)
+    }
+    pub fn attention_part(
+        &mut self,
+        l: usize,
+        x: &[f32],
+        cache: &mut Cache,
+        pos: usize,
+    ) -> Result<Vec<f32>> {
+        let normalized = self.normalize(Phase::Attention(l), x)?;
+        self.attention_projection(l, &normalized, cache, pos, false)?
+            .immediate()
+    }
+    pub fn attention_projection(
+        &mut self,
+        l: usize,
+        x: &[f32],
+        cache: &mut Cache,
+        pos: usize,
+        defer: bool,
+    ) -> Result<Pending> {
         let s = &self.plan.spec;
-        let (n, h, kv, base) = (s.dim, s.heads, s.kv, s.base);
-        let d = n / h;
+        let kv = self.plan.local_kv(self.rank);
+        let h = kv * (s.heads / s.kv);
+        let d = s.dim / s.heads;
+        let (n, base) = (h * d, s.base);
         let width = d * kv;
         ensure!(
-            x.len() == n && cache.keys.len() == pos * width && pos < s.context,
+            x.len() == s.dim && cache.cursor == pos && pos < cache.capacity && pos < s.context,
             "stale cache"
         );
-        let a = self.norm(&format!("blk.{l}.attn_norm"), x)?;
+
         let fused = format!("blk.{l}.attn_qkv");
+        if pos == 0 || cache.device.is_some() {
+            let slot = |name: &str| match &self.weights.get(name)?.w {
+                Weights::Resident(slots) if slots.len() == 1 => Some(slots[0]),
+                _ => None,
+            };
+            let qkv = if let Some(id) = slot(&fused) {
+                Some(vec![id])
+            } else {
+                ["q", "k", "v"]
+                    .iter()
+                    .map(|op| slot(&format!("blk.{l}.attn_{op}")))
+                    .collect::<Option<Vec<_>>>()
+            };
+            if let (Some(slots), Some(output)) = (qkv, slot(&format!("blk.{l}.attn_output"))) {
+                let start = Instant::now();
+                let op = infer_backend::Attention {
+                    slots: &slots,
+                    output,
+                    input: x,
+                    heads: h,
+                    kv,
+                    dim: d,
+                    pos,
+                    capacity: cache.capacity,
+                    base,
+                };
+                let result = if defer {
+                    self.device
+                        .lock()
+                        .unwrap()
+                        .submit_attention(op, &mut cache.device)?
+                } else {
+                    self.device
+                        .lock()
+                        .unwrap()
+                        .attention(op, &mut cache.device)?
+                        .map(Pending::Ready)
+                };
+                if let Some(y) = result {
+                    self.gpu_ns += start.elapsed().as_nanos();
+                    self.trace.gpu(
+                        "gpu_attention_host",
+                        start,
+                        self.device.lock().unwrap().take_dispatch(),
+                    );
+                    cache.cursor += 1;
+                    return Ok(y);
+                }
+            }
+        }
+        ensure!(
+            cache.device.is_none() && cache.keys.len() == pos * width,
+            "missing host KV history"
+        );
         let (mut q, mut k, v) = if self.weights.contains_key(&fused) {
-            let mut q = self.project(&fused, &a, n + 2 * width)?;
+            let mut q = self.project(&fused, x, n + 2 * width)?;
             let v = q.split_off(n + width);
             let k = q.split_off(n);
             (q, k, v)
         } else {
             (
-                self.project(&format!("blk.{l}.attn_q"), &a, n)?,
-                self.project(&format!("blk.{l}.attn_k"), &a, width)?,
-                self.project(&format!("blk.{l}.attn_v"), &a, width)?,
+                self.project(&format!("blk.{l}.attn_q"), x, n)?,
+                self.project(&format!("blk.{l}.attn_k"), x, width)?,
+                self.project(&format!("blk.{l}.attn_v"), x, width)?,
             )
         };
         for j in (0..d).step_by(2) {
@@ -367,6 +639,7 @@ impl Stage {
                 (row[j], row[j + 1]) = (row[j] * c - row[j + 1] * s, row[j] * s + row[j + 1] * c);
             }
         }
+        cache.cursor += 1;
         cache.keys.extend(k);
         cache.values.extend(v);
         let mut merged = vec![0.; n];
@@ -392,8 +665,8 @@ impl Stage {
                 }
             }
         }
-        let y = self.project(&format!("blk.{l}.attn_output"), &merged, n)?;
-        add(x, &y)
+        self.project(&format!("blk.{l}.attn_output"), &merged, x.len())
+            .map(Pending::Ready)
     }
 }
 pub fn add(x: &mut [f32], y: &[f32]) -> Result<()> {
