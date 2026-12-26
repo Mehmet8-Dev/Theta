@@ -324,10 +324,10 @@ impl Window<'_> {
         match op {
             Op::Receive => {
                 let peer = if self.peers >= 3 { self.rank - 1 } else { 0 };
-                out.lane.x = self
-                    .link
+                out.lane.x.resize(self.dim, 0.);
+                self.link
                     .context("missing pipeline")?
-                    .receive_from(peer, base + 3, shape)
+                    .receive_into(peer, base + 3, shape, &mut out.lane.x, None)
                     .await?;
                 out.timing.network = start.elapsed().as_nanos();
             }
@@ -429,6 +429,11 @@ impl Stage {
         }
         let mut run = Run::new(graph, shared);
         let mut lanes: [Lane; 4] = Default::default();
+        if self.rank != 0 && !self.plan.tensor {
+            for (lane, buf) in lanes.iter_mut().zip(&mut timing.host_rows).take(width) {
+                lane.x = std::mem::take(buf);
+            }
+        }
         let mut events = FuturesUnordered::new();
         // A join spans the entire window. Never wait on a later token
         // that depends on this phase's own KV write.

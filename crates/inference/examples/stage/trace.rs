@@ -72,26 +72,6 @@ impl Trace {
     pub fn record(&mut self, op: &'static str, start: Instant, bytes: usize) {
         self.push(op, start, bytes, None);
     }
-    pub async fn receive(
-        &mut self,
-        link: &infer_transport::MatrixLink,
-        peer: usize,
-        step: u32,
-        shape: [usize; 2],
-    ) -> anyhow::Result<Vec<f32>> {
-        if self.origin.is_none() {
-            return link.receive_from(peer, step, shape).await;
-        }
-        let len = shape[0]
-            .checked_mul(shape[1])
-            .ok_or_else(|| anyhow::anyhow!("invalid receive shape"))?;
-        anyhow::ensure!(
-            len <= link.transfer_plan().payload_bytes as usize / 4,
-            "oversize receive"
-        );
-        self.receive_into(link, peer, step, shape, vec![0.; len], None)
-            .await
-    }
     pub async fn receive_into<B: AsMut<[f32]>>(
         &mut self,
         link: &infer_transport::MatrixLink,

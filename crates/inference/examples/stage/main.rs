@@ -92,10 +92,20 @@ struct Work {
     predict: bool,
     draft: bool,
     activation: Vec<f32>,
+    selected: Option<u32>,
 }
 #[derive(Default)]
 struct Profile {
     scheduled: u64,
+    resident_layers: u64,
+    resident_readbacks: u64,
+    resident_tokens: u64,
+    shared_slots: [u64; 4],
+    shared_rx: u64,
+    host_rows: [Vec<f32>; 4],
+    shared_tx: u64,
+    ahb_windows: u64,
+    quinn_owned_tx: u64,
     gpu_batches: u64,
     attention_batches: u64,
     attention_rows: u64,
@@ -175,6 +185,177 @@ async fn wait_for_admission(stage: &mut Stage) -> Result<()> {
 }
 
 impl Stage {
+    async fn resident_window(
+        &mut self,
+        micro: &mut [Work],
+        jobs: &mut [Sequence],
+        tick: usize,
+        link: Option<&MatrixLink>,
+        timing: &mut Profile,
+    ) -> Result<()> {
+        let rank = self.rank;
+        let peers = self.plan.weights.len();
+        let direct = self.plan.direct && peers >= 3;
+        let shape = [1, self.plan.spec.dim];
+        let start = Instant::now();
+        let mut input = self.activation_input(micro.len()).await?;
+        let peer = if direct { rank.saturating_sub(1) } else { 0 };
+        if let Some(slot) = input.as_mut() {
+            timing.shared_slots[slot.index()] += 1;
+            timing.ahb_windows += u64::from(slot.hardware_buffer());
+            let mut mapping = slot.write();
+            let rows: &mut [f32] = mapping.as_mut().as_mut();
+            ensure!(
+                rows.len() == micro.len() * shape[1],
+                "invalid mapped window"
+            );
+            for (lane, (work, row)) in micro
+                .iter()
+                .zip(rows.chunks_exact_mut(shape[1]))
+                .enumerate()
+            {
+                if rank == 0 {
+                    self.embed_into(work.token, row)?;
+                } else {
+                    link.context("missing pipeline")?
+                        .receive_into(peer, ((tick + lane) * 16 + 3) as u32, shape, row, None)
+                        .await?;
+                    timing.shared_rx += 1;
+                }
+            }
+        } else {
+            for (lane, work) in micro.iter_mut().enumerate() {
+                if rank == 0 {
+                    work.activation = self.embedding(work.token)?;
+                } else {
+                    work.activation = std::mem::take(&mut timing.host_rows[lane]);
+                    work.activation.resize(shape[1], 0.);
+                    link.context("missing pipeline")?
+                        .receive_into(
+                            peer,
+                            ((tick + lane) * 16 + 3) as u32,
+                            shape,
+                            &mut work.activation,
+                            None,
+                        )
+                        .await?;
+                }
+            }
+        }
+        if rank == 0 {
+            timing.compute += start.elapsed().as_nanos()
+        } else {
+            timing.network += start.elapsed().as_nanos()
+        }
+        let start = Instant::now();
+        let pending = self.submit_resident(micro, jobs, input)?;
+        let elapsed = start.elapsed().as_nanos();
+        self.gpu_ns += elapsed;
+        timing.compute += elapsed;
+        let wait = Instant::now();
+        let outputs = pending.await?;
+        timing.gpu_wait += wait.elapsed().as_nanos();
+        let lease = match outputs {
+            infer_backend::DecoderResult::Mapped(slot) => Some(slot),
+            infer_backend::DecoderResult::Activations(rows) => {
+                ensure!(rows.len() == micro.len(), "incomplete resident window");
+                for (work, x) in micro.iter_mut().zip(rows) {
+                    work.activation = x;
+                }
+                None
+            }
+            infer_backend::DecoderResult::Tokens(ids) => {
+                ensure!(
+                    link.is_none() && ids.len() == micro.len(),
+                    "unexpected resident tokens"
+                );
+                timing.resident_tokens += ids.len() as u64;
+                for (work, id) in micro.iter_mut().zip(ids) {
+                    work.selected = Some(id);
+                }
+                None
+            }
+        };
+        #[cfg(target_endian = "little")]
+        let (owned, lease) = if link.is_some() {
+            (lease.map(|slot| slot.into_bytes()), None)
+        } else {
+            (None, lease)
+        };
+        let mapped = lease.as_ref().map(|slot| slot.read());
+        let data = mapped.as_ref().map(|view| view.as_ref().as_ref());
+        if let Some(values) = data {
+            ensure!(
+                values.len() == micro.len() * shape[1] && values.iter().all(|v| v.is_finite()),
+                "invalid mapped output"
+            );
+            // Keep the view alive until ordered QUIC sends complete. A local
+            // head that did not fit the GPU still needs its predicted rows.
+            if link.is_none() {
+                for (work, row) in micro.iter_mut().zip(values.chunks_exact(shape[1])) {
+                    if work.predict {
+                        work.activation.extend_from_slice(row);
+                    }
+                }
+            }
+        }
+        let layers = self.plan.cuts[rank]..self.plan.cuts[rank + 1];
+        let steps = (layers.len() * micro.len()) as u64;
+        timing.steps += steps;
+        timing.resident_layers += steps;
+        timing.resident_readbacks += 1;
+        timing.peak_lanes = timing.peak_lanes.max(micro.len());
+        timing.scheduled += 2 * steps;
+        timing.deferred += 2 * steps;
+        if micro.len() > 1 {
+            timing.attention_batches += layers.len() as u64;
+            timing.attention_rows += steps;
+            timing.gpu_batches += layers.len() as u64;
+            timing.batched_rows += steps;
+        }
+        for work in micro.iter() {
+            for cache in &mut jobs[work.seq].caches[layers.clone()] {
+                cache.cursor += 1;
+            }
+        }
+        if let Some(conn) = link {
+            let start = Instant::now();
+            let next = rank == 0 || (direct && rank + 1 < peers);
+            for (lane, work) in micro.iter().enumerate() {
+                let base = ((tick + lane) * 16) as u32;
+                let (peer, step) = if next {
+                    (rank + 1, base + 3)
+                } else {
+                    (0, base + 4)
+                };
+                #[cfg(target_endian = "little")]
+                if let Some(batch) = &owned {
+                    let stride = shape[1] * 4;
+                    ensure!(batch.len() == micro.len() * stride, "invalid mapped batch");
+                    conn.send_owned(
+                        peer,
+                        step,
+                        shape,
+                        batch.slice(lane * stride..(lane + 1) * stride),
+                    )
+                    .await?;
+                    timing.shared_tx += 1;
+                    timing.quinn_owned_tx += 1;
+                    continue;
+                }
+                let row = if let Some(values) = data {
+                    timing.shared_tx += 1;
+                    &values[lane * shape[1]..(lane + 1) * shape[1]]
+                } else {
+                    &work.activation
+                };
+                conn.send_to(peer, step, shape, row).await?;
+            }
+            timing.network += start.elapsed().as_nanos();
+        }
+        Ok(())
+    }
+
     async fn generate(
         &mut self,
         req: &Request,
@@ -293,6 +474,7 @@ impl Stage {
                         predict: pos + 1 == job.tokens.len(),
                         draft: false,
                         activation: vec![],
+                        selected: None,
                     });
                 }
             }
@@ -309,6 +491,7 @@ impl Stage {
                             predict: true,
                             draft: true,
                             activation: vec![],
+                            selected: None,
                         });
                     }
                 }
@@ -317,7 +500,16 @@ impl Stage {
             // the next lane at a downstream rank would stall that relay.
             let local_start = timing.compute + timing.gpu_wait;
             let scheduled = req.paired && window > 1 && (direct || peers <= 2) && !hybrid;
-            let serial = if scheduled {
+            let resident = micro.len() <= self.resident_limit
+                && req.trace_position.is_none()
+                && (scheduled || micro.len() == 1)
+                && micro.windows(2).all(|w| w[0].seq != w[1].seq);
+            let serial = if resident {
+                self.select_trace(micro[0].pos, begin, false);
+                self.resident_window(&mut micro, &mut jobs, tick, link, &mut timing)
+                    .await?;
+                &mut micro[..0]
+            } else if scheduled {
                 self.select_trace(micro[0].pos, begin, false);
                 self.run_window(&mut micro, &mut jobs, tick, link, &mut timing)
                     .await?;
@@ -397,13 +589,17 @@ impl Stage {
                 }
                 if rank != 0 {
                     let t = Instant::now();
+                    let mut row = std::mem::take(&mut timing.host_rows[j]);
+                    row.resize(dim, 0.);
                     x = self
                         .trace
-                        .receive(
+                        .receive_into(
                             link.unwrap(),
                             if direct { rank - 1 } else { 0 },
                             base + 3,
                             shape,
+                            row,
+                            None,
                         )
                         .await?;
                     timing.network += t.elapsed().as_nanos();
@@ -439,9 +635,8 @@ impl Stage {
                     self.trace.layer = None;
                     self.trace.record("send", t, dim * 4);
                     timing.network += t.elapsed().as_nanos();
-                } else {
-                    work.activation = x;
                 }
+                work.activation = x;
             }
             if rank == 0 && !self.plan.tensor {
                 if let Some(conn) = &link {
@@ -449,7 +644,15 @@ impl Stage {
                     for (j, work) in micro.iter_mut().enumerate() {
                         let base = ((tick + j) * 16) as u32;
                         for r in (if direct { peers - 1 } else { 1 })..peers {
-                            work.activation = self.trace.receive(conn, r, base + 4, shape).await?;
+                            let mut buffer = std::mem::take(&mut work.activation);
+                            if buffer.is_empty() {
+                                buffer = std::mem::take(&mut timing.host_rows[j]);
+                            }
+                            buffer.resize(dim, 0.);
+                            work.activation = self
+                                .trace
+                                .receive_into(conn, r, base + 4, shape, buffer, None)
+                                .await?;
                             if r + 1 < peers {
                                 conn.send_to(r + 1, base + 3, shape, &work.activation)
                                     .await?;
@@ -468,9 +671,20 @@ impl Stage {
                     timing.compute + timing.gpu_wait - local_start,
                 );
             }
+            // Only the hub needs the returned activation for token selection.
+            // Recycle leaf receive rows once every send has completed.
+            if rank != 0 && !self.plan.tensor {
+                for (buf, w) in timing.host_rows.iter_mut().zip(&mut micro) {
+                    if !w.activation.is_empty() {
+                        *buf = std::mem::take(&mut w.activation);
+                    }
+                }
+            }
             let mut micro = micro.into_iter().peekable();
             let mut prefetched = None;
+            let window_start = tick;
             while let Some(work) = micro.next() {
+                let lane = tick - window_start;
                 tick += 1;
                 let job = &mut jobs[work.seq];
                 if work.draft {
@@ -485,6 +699,9 @@ impl Stage {
                 }
                 job.pos += 1;
                 if !work.predict {
+                    if rank == 0 && link.is_some() && !self.plan.tensor {
+                        timing.host_rows[lane] = work.activation;
+                    }
                     continue;
                 }
 
@@ -497,7 +714,9 @@ impl Stage {
                 self.trace.layer = None;
                 let shard = self.plan.vocab_shards.as_deref();
                 let selects = rank == 0 || shard.is_some();
-                let candidate = if let Some((value, ns, elapsed)) = prefetched.take() {
+                let candidate = if let Some(id) = work.selected {
+                    Some((id, 0.))
+                } else if let Some((value, ns, elapsed)) = prefetched.take() {
                     self.gpu_ns += ns;
                     timing.compute += elapsed;
                     Some(value)
@@ -506,6 +725,9 @@ impl Stage {
                 } else {
                     None
                 };
+                if rank == 0 && link.is_some() && !self.plan.tensor && !work.activation.is_empty() {
+                    timing.host_rows[lane] = work.activation;
+                }
                 let scope = [work.seq as u32, work.pos as u32];
                 let choice = if let Some(mode) = self.plan.vocab_shards.as_deref() {
                     selection::choose(
@@ -550,11 +772,14 @@ impl Stage {
                                 value,
                                 worker.gpu_ns,
                                 start.elapsed().as_nanos(),
+                                input,
                             ))
                         });
                         let (ack, result) = tokio::join!(agreement, compute);
                         let id = ack.context("token ACK timeout")??;
-                        prefetched = Some(result??);
+                        let (value, ns, elapsed, input) = result??;
+                        next.activation = input;
+                        prefetched = Some((value, ns, elapsed));
                         id as usize
                     } else {
                         agreement.await.context("token ACK timeout")?? as usize
@@ -633,6 +858,9 @@ impl Stage {
             json!({"complete":first,"batch":rest,"proposed":proposed,"accepted":accepted,"epoch":req.epoch,"rank":rank,"forward_ns":timing.compute,
             "thermal":self.plan.thermal.then(||monitor.report()),"effective_window":window,
             "prefill_ns":prefill,"first_selection_ns":first_selection,"first_sync_ns":first_sync,
+            "gpu_ahb_windows":timing.ahb_windows,"quinn_owned_tx":timing.quinn_owned_tx,
+            "gpu_shared_slots":timing.shared_slots,"gpu_shared_rx":timing.shared_rx,"gpu_shared_tx":timing.shared_tx,
+            "gpu_resident_tokens":timing.resident_tokens,"gpu_resident_layers":timing.resident_layers,"gpu_resident_readbacks":timing.resident_readbacks,
             "gpu_attention_batches":timing.attention_batches,"gpu_attention_rows":timing.attention_rows,
             "gpu_ffn_batches":timing.gpu_batches,"gpu_ffn_rows":timing.batched_rows,
             "kv_gpu_pages":report(kv,kv_before),"kv_host_pages":report(host,host_before),

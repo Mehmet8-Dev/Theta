@@ -180,18 +180,21 @@ impl Matrix {
         Ok(Self { k, n, w })
     }
     fn at(&self, i: usize) -> Result<Vec<f32>> {
-        ensure!(i < self.n, "row outside matrix");
-        let k = self.k;
+        let mut row = vec![0.; self.k];
+        self.read_row(i, &mut row)?;
+        Ok(row)
+    }
+    fn read_row(&self, i: usize, row: &mut [f32]) -> Result<()> {
+        ensure!(i < self.n && row.len() == self.k, "invalid matrix row");
         match &self.w {
-            Weights::Dense(w) => Ok(w[i * k..(i + 1) * k].to_vec()),
+            Weights::Dense(w) => row.copy_from_slice(&w[i * self.k..(i + 1) * self.k]),
             Weights::Packed(t, w) => {
-                let step = packed::stride(*t, k)?;
-                let mut x = vec![0.; k];
-                packed::unpack(*t, &w[i * step..(i + 1) * step], &mut x)?;
-                Ok(x)
+                let step = packed::stride(*t, self.k)?;
+                packed::unpack(*t, &w[i * step..(i + 1) * step], row)?;
             }
             _ => anyhow::bail!("embedding table not on host"),
         }
+        Ok(())
     }
 }
 #[derive(Default)]
@@ -224,6 +227,7 @@ pub enum Phase {
 
 pub struct Stage {
     pub host_pool: super::pages::Pool,
+    pub resident_limit: usize,
     pub batch_limits: Arc<Vec<(usize, usize)>>,
     pub graphs: Arc<[Graph; 4]>,
     pub workers: Option<Workers>,
@@ -341,9 +345,70 @@ impl Stage {
                 })
                 .collect(),
         );
+        let mut resident_limit = 0;
+        if !plan.tensor && plan.split.is_empty() && device.name().starts_with("vulkan:") {
+            let range = plan.cuts[rank]..plan.cuts[rank + 1];
+            // Keep the host path available for traces and shared-sequence prefill.
+            // Charge the duplicate scales and four slots of up to four rows each.
+            let extra = (2 * range.len() + 16) * a.dim * 4 + 16 * (1 + range.len());
+            if extra <= budget.saturating_sub(used) {
+                let layers = range
+                    .map(|l| {
+                        let matrix = |suffix: &str| weights.get(&format!("blk.{l}.{suffix}"));
+                        let slot = |suffix| match &matrix(suffix)?.w {
+                            Weights::Resident(ids) if ids.len() == 1 => Some(ids[0]),
+                            _ => None,
+                        };
+                        let norm = |suffix| match &matrix(suffix)?.w {
+                            Weights::Dense(values) if values.len() == a.dim => {
+                                Some(values.as_slice())
+                            }
+                            _ => None,
+                        };
+                        Some(infer_backend::DecoderLayer {
+                            qkv: slot("attn_qkv")?,
+                            output: slot("attn_output")?,
+                            gate: slot("ffn_swiglu")?,
+                            down: slot("ffn_down")?,
+                            norms: [norm("attn_norm")?, norm("ffn_norm")?],
+                        })
+                    })
+                    .collect::<Option<Vec<_>>>();
+                if let Some(layers) = layers {
+                    let head = match (weights.get("output"), weights.get("output_norm")) {
+                        (
+                            Some(Matrix {
+                                w: Weights::Resident(ids),
+                                n,
+                                k,
+                            }),
+                            Some(Matrix {
+                                w: Weights::Dense(norm),
+                                ..
+                            }),
+                        ) if plan.weights.len() == 1
+                            && ids.len() == 1
+                            && *n == a.vocab
+                            && *k == a.dim
+                            && norm.len() == a.dim
+                            && extra + a.dim * 4 <= budget - used =>
+                        {
+                            Some((ids[0], norm.as_slice()))
+                        }
+                        _ => None,
+                    };
+                    resident_limit =
+                        device.configure_decoder(&layers, a.heads, a.kv, a.base, a.eps, head)?;
+                    if resident_limit > 0 {
+                        uploads += (2 * layers.len() + usize::from(head.is_some())) * a.dim * 4;
+                    }
+                }
+            }
+        }
         let graphs = Arc::new(std::array::from_fn(|i| Graph::compile(&plan, rank, i + 1)));
         Ok(Self {
             host_pool,
+            resident_limit,
             batch_limits,
             graphs,
             workers: None,
@@ -360,6 +425,7 @@ impl Stage {
     pub fn worker(&self) -> Self {
         Self {
             host_pool: self.host_pool.clone(),
+            resident_limit: self.resident_limit,
             batch_limits: self.batch_limits.clone(),
             graphs: self.graphs.clone(),
             workers: None,
@@ -371,6 +437,69 @@ impl Stage {
             trace: Default::default(),
             gpu_ns: 0,
             uploads: 0,
+        }
+    }
+    pub(super) async fn activation_input(
+        &self,
+        rows: usize,
+    ) -> Result<Option<Box<dyn infer_backend::DecoderInput>>> {
+        // One stage owns admission. Never hold the backend mutex while
+        // waiting for an ACK, a stream reset or a cancelled GPU job.
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let wait = self.device.lock().unwrap().decoder_wait();
+                let Some(wait) = wait else { break };
+                wait.await;
+            }
+        })
+        .await
+        .context("activation slots still owned by transport")?;
+        self.device.lock().unwrap().decoder_input(rows)
+    }
+    pub(super) fn embed_into(&self, token: usize, row: &mut [f32]) -> Result<()> {
+        self.matrix("token_embd")?.read_row(token, row)?;
+        ensure!(row.iter().all(|v| v.is_finite()), "invalid embedding");
+        Ok(())
+    }
+    pub(super) fn submit_resident(
+        &self,
+        micro: &mut [super::Work],
+        jobs: &mut [super::Sequence],
+        input: Option<Box<dyn infer_backend::DecoderInput>>,
+    ) -> Result<infer_backend::DecoderOutput> {
+        let range = self.plan.cuts[self.rank]..self.plan.cuts[self.rank + 1];
+        // Borrow disjoint sequence caches in storage order, restore wire order before dispatch.
+        let mut rows = Vec::with_capacity(micro.len());
+        for (seq, job) in jobs.iter_mut().enumerate() {
+            let Some((lane, work)) = micro.iter_mut().enumerate().find(|(_, w)| w.seq == seq)
+            else {
+                continue;
+            };
+            let local = &mut job.caches[range.clone()];
+            ensure!(
+                local
+                    .iter()
+                    .all(|c| c.cursor == work.pos && c.cursor < c.capacity),
+                "stale resident KV"
+            );
+            rows.push((
+                lane,
+                infer_backend::DecoderRow {
+                    input: std::mem::take(&mut work.activation),
+                    pos: work.pos,
+                    capacity: job.reserved,
+                    caches: local.iter_mut().map(|c| &mut c.device).collect(),
+                },
+            ));
+        }
+        ensure!(rows.len() == micro.len(), "aliased decoder rows");
+        rows.sort_unstable_by_key(|(lane, _)| *lane);
+        let rows = rows.into_iter().map(|(_, row)| row).collect();
+        let predict = micro.iter().all(|w| w.predict);
+        let mut device = self.device.lock().unwrap();
+        match input {
+            Some(slot) => device.submit_mapped(rows, predict, slot),
+            None => device.submit_decoder(rows, predict),
         }
     }
     pub fn normalize(&self, phase: Phase, x: &[f32]) -> Result<Vec<f32>> {
