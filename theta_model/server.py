@@ -31,6 +31,7 @@ class Scheduler:
     def __init__(self, group):
         self.group = group
         self.waiting = deque()
+        self.bypasses = 0
         self.cv = Condition()
         self.closed = False
         self.worker = Thread(target=self.run, daemon=True)
@@ -63,20 +64,31 @@ class Scheduler:
                 text, first, reply = self.waiting.popleft()
             active = [(first, reply)]
 
+            self.bypasses = 0
+
             def admit(capacity):
                 with self.cv:
-                    if self.waiting:
-                        _, job, f = self.waiting[0]
+                    for index, (_, job, f) in enumerate(self.waiting):
+                        if index and self.bypasses >= 3:
+                            break
                         if len(job["input"]) + job["count"] <= capacity:
-                            self.waiting.popleft()
+                            del self.waiting[index]
+                            self.bypasses = self.bypasses + 1 if index else 0
                             active.append((job, f))
                             return job
                 return None
 
-            try:
-                result = self.group.generate(text, first["count"], admit=admit)
-                for (job, f), row in zip(active, [result, *result["batch"]], strict=True):
+            def complete(seq, row):
+                job, f = active[seq]
+                if not f.done():
                     f.set_result(dict(row, input_ids=job["input"]))
+
+            try:
+                result = self.group.generate(text, first["count"], admit=admit, complete=complete)
+                rows = [result, *result["batch"]]
+                check(len(rows) == len(active), "Incomplete batch results")
+                for seq, row in enumerate(rows):
+                    complete(seq, row)
             except Exception as exc:
                 for _, f in active:
                     if not f.done():
@@ -92,8 +104,8 @@ def serve(group, data, port):
 
     continuous = getattr(group.args, "continuous", False)
     check(
-        not continuous or (group.args.window == 2 and not group.args.hybrid),
-        "Continuous mode needs two pipeline slots",
+        not continuous or (group.args.window in (2, 4) and not group.args.hybrid),
+        "Continuous mode needs two or four pipeline slots",
     )
     scheduler = Scheduler(group) if continuous else None
 

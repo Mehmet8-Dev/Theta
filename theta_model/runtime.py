@@ -3,7 +3,9 @@
 import hashlib
 import importlib.util
 import ipaddress
+import itertools
 import json
+import math
 import os
 import secrets
 import select
@@ -15,10 +17,14 @@ import time
 from contextlib import ExitStack
 from pathlib import Path
 
-from .android import Application, probe_result
+from .android import Application, model_allocation, probe_result
 from .gguf import check
 from .plan import stage_files
 from .tokens import Tokenizer
+
+
+def stage_probe(cmd):
+    return probe_result(sp.check_output(cmd, timeout=60))
 
 
 def read(proc, timeout=300):
@@ -94,12 +100,23 @@ class Group:
         self.spec = model.spec(args.context)
         self.epoch = 0
         self.hub = str(ipaddress.IPv4Address(args.hub))
-        self.n = 1 + len(args.android) if args.android else args.ranks
+        check(all(s.strip() for s in args.android), "Empty Android serial")
+        self.mobile_only = getattr(args, "android_only", False)
+        self.tensor = getattr(args, "tensor", False)
+        check(
+            not self.mobile_only or (args.android and not args.apk),
+            "Android-only mode needs ADB and a shell rank on the first device",
+        )
+        self.n = (int(not self.mobile_only) + len(args.android)) if args.android else args.ranks
+        check(
+            not self.tensor or (self.n == 2 and not args.hybrid and not args.apk),
+            "Tensor mode requires two matching standalone stages without hybrid",
+        )
         check(
             not args.android
             or (
                 args.ranks == 1
-                and not ipaddress.ip_address(self.hub).is_loopback
+                and (self.n == 1 or not ipaddress.ip_address(self.hub).is_loopback)
                 and len(set(args.android)) == len(args.android)
             ),
             "Use a LAN --hub and unique Android serials",
@@ -128,7 +145,9 @@ class Group:
         root = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
         pins = credentials(self.repo, root, self.n)
         self.root = root
-        devices = [None] + (args.android or [None] * (self.n - 1))
+        devices = (
+            args.android if self.mobile_only else [None] + (args.android or [None] * (self.n - 1))
+        )
         names = args.backends.split(",")
         if len(names) == 1:
             names *= self.n
@@ -171,13 +190,13 @@ class Group:
             probe = (
                 apps[i].probe(names[i], self.spec["dim"], kind)
                 if i in apps
-                else probe_result(sp.check_output(cmd, timeout=60))
+                else stage_probe(cmd)
             )
             gpu = not probe["backend"].startswith("cpu:")
             names[i] = probe["backend"].split()[0] if gpu else "cpu"
             # Sample a bounded RTT on the actual worker WLAN route.
             network = 0
-            if serial and not args.profile:
+            if serial and i and not args.profile:
                 network = wireless_rtt(serial, self.hub)
 
             cost = probe["ns"] * max(1, (4 * self.spec["dim"] + 3 * self.spec["ffn"]) // 256)
@@ -190,14 +209,33 @@ class Group:
                     if k in entry:
                         check(type(entry[k]) is int, "Expected integer profile cost")
                         p[k] = min(entry[k], p[k]) if k == "budget" else entry[k]
-        self.plan = stage_files(self.model, self.spec, self.profiles, args.hybrid, root, pins)
-        with socket.socket(type=socket.SOCK_DGRAM) as s:
-            s.bind((self.hub, 0))
-            self.plan["hub"] = f"{self.hub}:{s.getsockname()[1]}"
+        self.plan = stage_files(
+            self.model,
+            self.spec,
+            self.profiles,
+            args.hybrid,
+            root,
+            pins,
+            self.tensor,
+            getattr(args, "tensor_percent", None),
+            getattr(args, "ffn_blocks", None),
+            getattr(args, "vocab_shards", None),
+            getattr(args, "reduce_block", None),
+        )
+        for i in apps:
+            profile = self.profiles[i]
+            profile["allocation"] = model_allocation(self.plan, i, profile["gpu"], profile["budget"])
+        if self.mobile_only:
+            self.plan["hub"] = f"{self.hub}:{secrets.randbelow(15000) + 49000}"
+        else:
+            with socket.socket(type=socket.SOCK_DGRAM) as s:
+                s.bind((self.hub, 0))
+                self.plan["hub"] = f"{self.hub}:{s.getsockname()[1]}"
         self.plan["direct"] = self.n >= 3 and not getattr(args, "relay", False)
         raw = json.dumps(self.plan, separators=(",", ":"), allow_nan=False).encode()
         (root / "plan.json").write_bytes(raw)
         digest = hashlib.sha256(raw).hexdigest()
+        self.digest = digest
         for i, (serial, d) in enumerate(zip(devices, dirs)):
             if i in apps:
                 apps[i].prepare(root, i)
@@ -211,7 +249,7 @@ class Group:
                         "push",
                         root / "plan.json",
                         root / f"{i}.bin",
-                        root / f"{i}.pem",
+                        *([root / f"{i}.pem"] if self.n > 1 else []),
                         str(d) + "/",
                     ],
                     stdout=sp.DEVNULL,
@@ -222,7 +260,7 @@ class Group:
         for i in reversed(range(self.n)):
             serial, d = devices[i], dirs[i]
             if i in apps:
-                apps[i].launch(i, digest, names[i], self.profiles[i]["budget"])
+                apps[i].launch(i, digest, names[i], self.profiles[i]["allocation"])
                 continue
             cmd = self.command(
                 serial,
@@ -235,7 +273,13 @@ class Group:
             self.jobs[i] = proc
         self.ready = read(self.jobs[0])["stages"]
         check(len(self.ready) == self.n, "Incomplete group")
+        self.scoped = all(stage.get("coord") == 1 for stage in self.ready)
+        check(
+            self.scoped or not (self.plan["vocab_shards"] or self.plan["reduce_block"]),
+            "Update workers for vocabulary sharding or incremental reduction",
+        )
         for i, ready in enumerate(self.ready):
+            check(ready.get("tensor", False) == self.tensor, "Incompatible stage mode")
             check(ready.get("rank") == i and ready.get("ready"), "Rank unavailable")
 
     def cleanup_pending(self, app):
@@ -254,7 +298,7 @@ class Group:
             ]
         return [self.binary, *params]
 
-    def generate(self, prompt, count, batch=(), admit=None):
+    def generate(self, prompt, count, batch=(), admit=None, complete=None):
         check(self.valid, "Restart the group after a failed request")
         start = time.monotonic()
         ids = self.tokens.encode(prompt)
@@ -270,17 +314,50 @@ class Group:
             <= self.spec["context"],
             "Batch exceeds shared context",
         )
+        if self.args.window == 4:
+            check(
+                not self.args.hybrid
+                and all(
+                    stage.get("paired") and stage.get("dag_window", 0) >= 4
+                    for stage in self.ready
+                )
+                and (self.n <= 2 or all(stage.get("direct") for stage in self.ready)),
+                "Window 4 requires updated DAG workers and a direct pipeline or tensor group",
+            )
         speculate = getattr(self.args, "speculate", False)
         check(
-            not speculate or (self.args.window == 2 and not self.args.hybrid),
-            "Speculation requires a two-slot pipeline",
+            not speculate or (self.args.window in (2, 4) and not self.args.hybrid),
+            "Speculation requires a two- or four-slot pipeline",
         )
+        chunk = getattr(self.args, "prefill_chunk", None)
+        check(
+            chunk is None or (
+                self.scoped and not speculate and not self.args.hybrid
+                and self.args.window > 1 and 1 <= chunk <= self.args.window
+            ),
+            "Prefill chunk requires updated workers, window 2 or 4 and no hybrid or draft",
+        )
+        position = getattr(self.args, "trace_position", None)
+        if position is not None:
+            check(
+                self.n <= 2
+                and self.args.window == 1
+                and not batch
+                and not admit
+                and not self.args.hybrid
+                and 0 <= position < len(ids) + count - 1,
+                "Trace requires one or two ranks, one sequence, window 1 and a valid zero-based position",
+            )
         self.epoch += 1
         frame = dict(
             epoch=self.epoch,
+            trace_position=position,
             input=ids,
             count=count,
             window=self.args.window,
+            scoped=self.scoped,
+            prefill_chunk=chunk,
+            paired=all(stage.get("paired", False) for stage in self.ready),
             batch=extra,
             speculate=speculate,
             live=admit is not None,
@@ -292,10 +369,55 @@ class Group:
             sent = self.jobs[0].stdin.write(data)
             check(sent, "Stage closed")
             data = data[sent:]
-        times, output = [], []
+        times, output, stage_times = [], [], []
         others = [[] for _ in extra]
+        finished = {}
+        last_step = 0
         while True:
             event = read(self.jobs[0])
+            if "candidates" in event:
+                digest, epoch, key = event["scope"]
+                step, seq, pos = key
+                check(
+                    self.plan["vocab_shards"] == "pc"
+                    and digest == self.digest and epoch == self.epoch + 1
+                    and step > last_step and 0 <= seq <= len(extra) and seq not in finished,
+                    "Stale vocabulary decision",
+                )
+                prompt_size = len(ids) if seq == 0 else len(extra[seq - 1]["input"])
+                generated = output if seq == 0 else others[seq - 1]
+                check(pos == prompt_size + len(generated) - 1, "Wrong vocabulary position")
+                last_step = step
+                a, b = event["candidates"]
+                vocab = self.spec["vocab"]
+                check(
+                    0 <= a[0] < vocab // 2 <= b[0] < vocab
+                    and math.isfinite(a[1]) and math.isfinite(b[1]),
+                    "Invalid vocabulary candidates",
+                )
+                winner = max((a, b), key=lambda pair: (pair[1], -pair[0]))[0]
+                reply = dict(scope=event["scope"], winner=winner)
+                self.jobs[0].stdin.write(json.dumps(reply).encode() + b"\n")
+                continue
+            if "finished" in event:
+                seq = event["finished"]
+                check(
+                    admit is not None and self.scoped and event["epoch"] == self.epoch
+                    and 0 <= seq <= len(extra) and seq not in finished,
+                    "Invalid sequence completion",
+                )
+                tokens = output if seq == 0 else others[seq - 1]
+                limit = count if seq == 0 else extra[seq - 1]["count"]
+                check(
+                    event["count"] == len(tokens) and (event["eos"] or len(tokens) == limit),
+                    "Premature sequence completion",
+                )
+                digest = hashlib.sha256(json.dumps(tokens, separators=(",", ":")).encode()).hexdigest()
+                check(event["receipt"] == digest, "Wrong sequence receipt")
+                finished[seq] = digest
+                if complete is not None:
+                    complete(seq, dict(tokens=list(tokens), text=self.tokens.decode(tokens)))
+                continue
             if "admit" in event:
                 job = admit(event["admit"])
                 if job is not None:
@@ -311,7 +433,7 @@ class Group:
                 break
             seq = event.get("seq", 0)
             check(
-                0 <= seq <= len(extra) and 0 <= event["token"] < self.spec["vocab"],
+                0 <= seq <= len(extra) and seq not in finished and 0 <= event["token"] < self.spec["vocab"],
                 "Invalid sequence",
             )
             if seq:
@@ -319,21 +441,36 @@ class Group:
                 check(len(others[seq - 1]) <= extra[seq - 1]["count"], "Excess output")
                 continue
             times.append(time.monotonic() - start)
+            stage_times.append(event.get("ns"))
             output.append(event["token"])
             check(len(output) <= count and 0 <= output[-1] < self.spec["vocab"], "Invalid token")
+        if admit is not None and self.scoped:
+            check(len(finished) == len(extra) + 1, "Missing sequence completion")
+        expected = [finished[i] for i in range(len(finished))] if finished else [output, *others]
         profiles = event["stages"]
         check(len(profiles) == self.n, "Incomplete stage reports")
         for i, row in enumerate(profiles):
+            if position is not None:
+                check(row.get("trace", {}).get("position") == position, "Missing stage trace")
             check(
-                row.pop("complete") == output
-                and row.pop("batch", []) == others
+                row.pop("complete") == expected[0]
+                and row.pop("batch", []) == expected[1:]
                 and row["rank"] == i
                 and row["epoch"] == self.epoch,
                 "Stale stage or divergent output",
             )
         wall = time.monotonic() - start
+        intervals = sorted(b - a for a, b in itertools.pairwise(times))
         self.valid = True
         return dict(
+            stage_first_token_ns=stage_times[0] if stage_times else None,
+            stage_decode_ns=(stage_times[-1] - stage_times[0])
+            if len(stage_times) > 1 and None not in stage_times
+            else None,
+            interval_s={
+                f"p{p}": intervals[(len(intervals) * p - 1) // 100] if intervals else None
+                for p in (50, 95, 99)
+            },
             tokens=output,
             text=self.tokens.decode(output),
             input_ids=ids,

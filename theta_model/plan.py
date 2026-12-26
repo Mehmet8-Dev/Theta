@@ -137,11 +137,107 @@ def fused_groups(group, gpu):
             yield [remaining.pop(name)], desc
 
 
-def stage_files(model, spec, profiles, hybrid, root, pins):
-    cuts, split = schedule(model, spec, profiles, hybrid)
+def tensor_layout(model, spec, percent, ffn_blocks=None):
+    check(type(percent) is int and 0 < percent < 100, "Invalid tensor percentage")
+    check(spec["kv"] * percent % 100 == 0, "Need whole KV heads (even KV count for 50%)")
+    # Distribute fractional blocks across layers without requantizing weights.
+    block = max(
+        BLOCK[t][0] for k, (_, t, _) in model.tensors.items() if k.endswith(".ffn_down.weight")
+    )
+    if ffn_blocks is not None:
+        check(
+            type(ffn_blocks) is int and 0 < ffn_blocks * block < spec["ffn"],
+            "FFN split must leave at least one block on both ranks",
+        )
+        return dict(
+            kv_cut=spec["kv"] * percent // 100, ffn_cuts=[block * ffn_blocks] * spec["layers"]
+        )
+    unit = spec["ffn"] * percent
+    denom = 100 * block
+    check(spec["layers"] * unit % denom == 0, "Cannot split FFN blocks exactly")
+    cuts = [
+        block * (((l + 1) * unit) // denom - (l * unit) // denom) for l in range(spec["layers"])
+    ]
+    check(all(0 < c < spec["ffn"] for c in cuts), "Empty FFN shard")
+    return dict(kv_cut=spec["kv"] * percent // 100, ffn_cuts=cuts)
+
+
+def tensor_parts(model, spec, profiles, layout=None, vocab_shards=None):
+    """Two GQA shards, with replicated input embeddings and local KV."""
+    check(len(profiles) == 2, "Need two ranks")
+    layout = layout or tensor_layout(model, spec, 50)
+    kv = layout["kv_cut"]
+    groups = [[], []]
+    for i, profile in enumerate(profiles):
+        used = (
+            8
+            * spec["context"]
+            * (spec["dim"] // spec["heads"])
+            * (kv if i == 0 else spec["kv"] - kv)
+            * spec["layers"]
+        )
+        for key, (shape, kind, _) in model.tensors.items():
+            name = key.removesuffix(".weight")
+            op = name.split(".")[-1]
+            if not vocab_shards and i and op in ("output", "output_norm"):
+                continue
+            k, n = shape[0], math.prod(shape[1:])
+            rows, cols = (0, n), (0, k)
+            if vocab_shards and op == "output":
+                rows = (0, n // 2) if i == 0 else (n // 2, n)
+            if op.startswith("ffn_") and op != "ffn_norm":
+                cut = layout["ffn_cuts"][int(name.split(".")[1])]
+            elif op in ("attn_q", "attn_k", "attn_v", "attn_output"):
+                cut = (k if op == "attn_output" else n) * kv // spec["kv"]
+            if op in ("attn_q", "attn_k", "attn_v", "ffn_gate", "ffn_up"):
+                rows = (0, cut) if i == 0 else (cut, n)
+            elif op in ("attn_output", "ffn_down"):
+                cols = (0, cut) if i == 0 else (cut, k)
+            width, height = cols[1] - cols[0], rows[1] - rows[0]
+            size = stride(kind, width) * height
+            if profile["gpu"] and height > 1:
+                if op == "token_embd":
+                    if not vocab_shards and i == 0 and spec["tied"] and kind in (6, 8, 12, 14):
+                        size *= 2
+                elif kind not in (6, 8, 12, 14):
+                    size = 4 * width * height
+            used += size
+            groups[i].append((key, rows, cols, dict(name=name, kind=kind, cols=width, rows=height)))
+            if vocab_shards and spec["tied"] and op == "token_embd":
+                span = (0, n // 2) if i == 0 else (n // 2, n)
+                count = span[1] - span[0]
+                head = dict(name="output", kind=kind, cols=k, rows=count)
+                groups[i].append((key, span, (0, k), head))
+                dense = profile["gpu"] and kind not in (6, 8, 12, 14)
+                used += count * (4 * k if dense else stride(kind, k))
+        check(used <= profile["budget"], f"Tensor rank {i} exceeds memory budget")
+    return groups
+
+
+def stage_files(
+    model, spec, profiles, hybrid, root, pins, tensor=False, tensor_percent=None, ffn_blocks=None,
+    vocab_shards=None, reduce_block=None,
+):
+    check(tensor or not (vocab_shards or reduce_block), "Vocabulary and reduction options need --tensor")
+    check(vocab_shards in (None, "rank0", "pc"), "Unknown vocabulary selection mode")
+    check(reduce_block in (None, 512, 1024, 2048, 4096, 8192), "Invalid reduction block")
+    check(not vocab_shards or spec["vocab"] >= 2, "Vocabulary too small")
+    check(tensor or ffn_blocks is None, "--ffn-blocks requires --tensor")
+    check(tensor or tensor_percent is None, "--tensor-percent requires --tensor")
+    layout = None
+    if tensor:
+        check(not hybrid, "Choose either tensor or hybrid")
+        cuts, split = [], []
+        layout = tensor_layout(
+            model, spec, 50 if tensor_percent is None else tensor_percent, ffn_blocks
+        )
+        groups = tensor_parts(model, spec, profiles, layout, vocab_shards)
+    else:
+        cuts, split = schedule(model, spec, profiles, hybrid)
+        groups = parts(model, spec, cuts, split)
     weights, hashes = [], []
     with model.path.open("rb") as src:
-        for i, group in enumerate(parts(model, spec, cuts, split)):
+        for i, group in enumerate(groups):
             digest = hashlib.sha256()
             bundles = list(fused_groups(group, profiles[i]["gpu"]))
             with (root / f"{i}.bin").open("xb") as dest:
@@ -151,4 +247,15 @@ def stage_files(model, spec, profiles, hybrid, root, pins):
                         digest.update(block)
             weights.append([desc for _, desc in bundles])
             hashes.append(digest.hexdigest())
-    return dict(spec=spec, cuts=cuts, split=split, weights=weights, hashes=hashes, pins=pins)
+    return dict(
+        spec=spec,
+        tensor=tensor,
+        tensor_layout=layout,
+        vocab_shards=vocab_shards,
+        reduce_block=reduce_block,
+        cuts=cuts,
+        split=split,
+        weights=weights,
+        hashes=hashes,
+        pins=pins,
+    )

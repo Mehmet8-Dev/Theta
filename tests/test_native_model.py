@@ -7,14 +7,14 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from benchmarks.inference.ahtp_path import critical_path
 from theta_model.android import probe_result
 from theta_model.gguf import Model, name_bytes, quantize, stride
-from theta_model.plan import schedule
+from theta_model.plan import schedule, tensor_layout, tensor_parts
 from theta_model.runtime import Group
 
 
-def fixture(path):
-    dim, ffn = 32, 768
+def fixture(path, dim=32, ffn=768):
     fields = {
         "general.architecture": "llama",
         "llama.embedding_length": dim,
@@ -80,6 +80,94 @@ class Native(unittest.TestCase):
         fixture(self.path)
         self.model = Model(self.path)
 
+    @unittest.skipUnless(
+        os.getenv("THETA_STAGE_BIN") and os.getenv("THETA_TEST_VULKAN"),
+        "requires stage executable and a physical Vulkan adapter",
+    )
+    def test_four_lane_vulkan(self):
+        from unittest.mock import patch
+
+        binary = Path(os.environ["THETA_STAGE_BIN"]).resolve()
+        fixture(self.path, dim=256, ffn=768)
+        dest = self.path.with_name("gpu.gguf")
+        quantize(Model(self.path), dest, "Q8_0", binary)
+        args = argparse.Namespace(
+            ranks=1, android=[], hub="127.0.0.1", context=32, backends="vulkan:0",
+            profile=None, memory="128", hybrid=False, window=4, apk=False,
+        )
+        # Fixed placement. Only the planner cost probe is stubbed.
+        with patch("theta_model.runtime.stage_probe", return_value=dict(backend="vulkan:0", ns=1)):
+            with Group(Path(__file__).resolve().parents[1], binary, None, Model(dest), args) as g:
+                batch = [("aa", 1), ("a", 3), ("aaa", 2)]
+                four = g.generate("a", 2, batch)
+                prefill = g.generate("aaaaa", 2)
+                args.window = 1
+                for row, reference in (
+                    (four, g.generate("a", 2, batch)),
+                    (prefill, g.generate("aaaaa", 2)),
+                ):
+                    profile = row["profile"][0]
+                    self.assertEqual(profile["peak_lanes"], 4)
+                    self.assertGreater(profile["deferred"], 0)
+                    self.assertEqual(row["tokens"], reference["tokens"])
+                    self.assertEqual(row["batch"], reference["batch"])
+
+        args.ranks = 2
+        args.tensor = True
+        args.vocab_shards = "pc"
+        args.reduce_block = 512
+        with patch("theta_model.runtime.stage_probe", return_value=dict(backend="vulkan:0", ns=1)):
+            with Group(Path(__file__).resolve().parents[1], binary, None, Model(dest), args) as g:
+                split = g.generate("a", 2, batch)
+                self.assertEqual(split["tokens"], four["tokens"])
+                self.assertEqual(split["batch"], four["batch"])
+
+    @unittest.skipUnless(os.getenv("THETA_STAGE_BIN"), "requires stage executable")
+    def test_sharded_selection_and_live_capacity(self):
+        from unittest.mock import patch
+
+        binary = Path(os.environ["THETA_STAGE_BIN"]).resolve()
+        fixture(self.path, dim=256, ffn=1024)
+        dest = self.path.with_name("shards.gguf")
+        quantize(Model(self.path), dest, "Q8_0", binary)
+        args = argparse.Namespace(
+            ranks=2, tensor=True, android=[], hub="127.0.0.1", context=16,
+            backends="cpu", profile=None, memory="64", hybrid=False, window=2, apk=False,
+        )
+        for mode in (None, "rank0", "pc"):
+            args.vocab_shards = mode
+            args.reduce_block = 512 if mode else None
+            with patch("theta_model.runtime.stage_probe", return_value=dict(backend="cpu:theta", ns=1)):
+                with Group(Path(__file__).resolve().parents[1], binary, None, Model(dest), args) as g:
+                    if mode:
+                        for rank, weights in enumerate(g.plan["weights"]):
+                            head = next(t for t in weights if t["name"] == "output")
+                            self.assertEqual(head["rows"], (2, 3)[rank])
+                    waiting = [dict(input=g.tokens.encode("a"), count=1) for _ in range(2)]
+                    delivered = []
+                    def admit(capacity):
+                        if waiting and len(waiting[0]["input"]) + 1 <= capacity:
+                            return waiting.pop()
+                        return None
+                    row = g.generate(
+                        "a", 8, admit=admit,
+                        complete=lambda seq, result: delivered.append((seq, result["tokens"])),
+                    )
+                    self.assertFalse(waiting)
+                    self.assertEqual(delivered, [(1, [4]), (2, [4]), (0, [4] * 8)])
+                    self.assertEqual(row["tokens"], [4] * 8)
+                    self.assertEqual(g.generate("a", 2, [("a", 2)])["tokens"], [4, 4])
+                    args.prefill_chunk = 1
+                    mixed = g.generate("aaa", 1, [("a", 1), ("a", 1)])
+                    self.assertEqual(mixed["tokens"], [4])
+                    self.assertEqual([j["tokens"] for j in mixed["batch"]], [[4], [4]])
+                    args.prefill_chunk = None
+
+    def test_single_device_rejects_empty_serial(self):
+        args = argparse.Namespace(android=[""], context=32, hub="127.0.0.1")
+        with self.assertRaisesRegex(ValueError, "Empty Android serial"):
+            Group(None, None, None, self.model, args)
+
     def test_probe_rejects_ambiguous_output(self):
         valid = b'{"backend":"vulkan:0","ns":7}\n'
         self.assertEqual(probe_result(valid + b"<GPU> driver line\n")["ns"], 7)
@@ -141,6 +229,35 @@ class Native(unittest.TestCase):
                     if not hybrid:
                         jobs = g.generate("a", 2, [("aa", 1), ("a", 3)])
                         self.assertEqual([item["tokens"] for item in jobs["batch"]], [[4], [4] * 3])
+                        args.window = 4
+                        full = g.generate("a", 2, [("aa", 1), ("a", 3), ("aaa", 2)])
+                        self.assertEqual(
+                            [j["tokens"] for j in full["batch"]], [[4], [4] * 3, [4] * 2]
+                        )
+                        prefill = g.generate("aaaaa", 2)
+                        self.assertEqual(prefill["tokens"], [4, 4])
+                        waiting = [dict(input=g.tokens.encode("a"), count=1) for _ in range(3)]
+                        live_four = g.generate(
+                            "a", 2, admit=lambda _: waiting.pop() if waiting else None
+                        )
+                        self.assertEqual([j["tokens"] for j in live_four["batch"]], [[4]] * 3)
+                        for row, prompts in (
+                            (full, ["a", "aa", "a", "aaa"]),
+                            (prefill, ["aaaaa"]),
+                            (live_four, ["a"] * 4),
+                        ):
+                            self.assertEqual(row["profile"][0]["peak_lanes"], 4)
+                            steps = sum(r["layers"] for r in row["profile"])
+                            positions = sum(
+                                len(g.tokens.encode(prompt)) + len(j["tokens"]) - 1
+                                for prompt, j in zip(prompts, [row, *row["batch"]], strict=True)
+                            )
+                            self.assertEqual(steps, 4 * positions)
+                            for profile in row["profile"]:
+                                self.assertTrue(1 <= profile["peak_lanes"] <= 4)
+                                self.assertGreater(profile["cpu_jobs"], 0)
+                                self.assertEqual(profile["scheduled"], 2 * profile["layers"])
+                        args.window = 2
                         args.speculate = True
                         speculative = g.generate("aaaa", 5)
                         self.assertEqual(speculative["tokens"], [4] * 5)
@@ -161,3 +278,145 @@ class Native(unittest.TestCase):
                             g.generate("a", 3)
                         with self.assertRaisesRegex(ValueError, "Restart"):
                             g.generate("a", 3)
+
+    def test_tensor_rejects_invalid_percent_and_fractional_heads(self):
+        spec = self.model.spec(32)
+        for percent in (0, 100, -1):
+            with self.assertRaisesRegex(ValueError, "percentage"):
+                tensor_layout(self.model, spec, percent)
+        with self.assertRaisesRegex(ValueError, "whole KV heads"):
+            tensor_layout(self.model, spec, 60)
+
+    def test_tensor_rejects_incompatible_splits(self):
+        profiles = [dict(gpu=False, budget=32 << 20) for _ in range(2)]
+        spec = self.model.spec(32)
+        with self.assertRaisesRegex(ValueError, "even KV"):
+            tensor_parts(self.model, dict(spec, kv=1), profiles)
+        profiles[1]["budget"] = 1
+        with self.assertRaisesRegex(ValueError, "memory budget"):
+            tensor_parts(self.model, spec, profiles)
+
+    @unittest.skipUnless(os.getenv("THETA_STAGE_BIN"), "requires stage executable")
+    def test_tensor_every_layer_sums_twice_per_position(self):
+        fixture(self.path, dim=64, ffn=1024)
+        binary = Path(os.environ["THETA_STAGE_BIN"]).resolve()
+        args = argparse.Namespace(
+            android=[],
+            ranks=2,
+            apk=False,
+            tensor=True,
+            hub="127.0.0.1",
+            context=32,
+            backends="cpu",
+            profile=None,
+            memory="32",
+            hybrid=False,
+            window=2,
+        )
+        dest = self.path.with_name("tensor.gguf")
+        quantize(Model(self.path), dest, "Q4_K_M", binary)
+        with Group(Path(__file__).resolve().parents[1], binary, None, Model(dest), args) as g:
+            for weights in g.plan["weights"]:
+                matrices = {t["name"]: t for t in weights}
+                for layer in range(4):
+                    self.assertEqual(matrices[f"blk.{layer}.attn_q"]["rows"], 32)
+                    self.assertEqual(matrices[f"blk.{layer}.attn_output"]["cols"], 32)
+                    self.assertEqual(matrices[f"blk.{layer}.ffn_down"]["cols"], 512)
+            for _ in range(2):
+                row = g.generate("a", 3)
+                self.assertEqual(row["tokens"], [4, 4, 4])
+                for r in row["profile"]:
+                    self.assertEqual(r["layers"], 4 * (len(row["input_ids"]) + 2))
+                    self.assertEqual(r["all_reduce"], 2 * r["layers"])
+
+            paired = g.generate("a", 2, [("aa", 3)])
+            self.assertEqual(paired["batch"][0]["tokens"], [4] * 3)
+            for profile in paired["profile"]:
+                self.assertGreater(profile["scheduled"], 0)
+                self.assertEqual(profile["scheduled"], profile["all_reduce"])
+            g.ready[1].pop("paired")
+            serial = g.generate("a", 2, [("aa", 3)])
+            self.assertEqual(serial["tokens"], paired["tokens"])
+            self.assertEqual(serial["batch"], paired["batch"])
+            self.assertEqual(serial["profile"][0]["scheduled"], 0)
+            g.ready[1]["paired"] = True
+            args.window = 4
+            g.ready[1].pop("dag_window")
+            with self.assertRaisesRegex(ValueError, "DAG"):
+                g.generate("a", 1)
+            g.ready[1]["dag_window"] = 4
+            batch = [("aa", 1), ("a", 3), ("aaa", 2)]
+            four = g.generate("a", 2, batch)
+            for profile in four["profile"]:
+                self.assertEqual(profile["peak_lanes"], 4)
+                self.assertEqual(profile["scheduled"], profile["all_reduce"])
+            args.window = 1
+            reference = g.generate("a", 2, batch)
+            self.assertEqual(four["tokens"], reference["tokens"])
+            self.assertEqual(four["batch"], reference["batch"])
+            args.window = 2
+            args.trace_position = 1
+            with self.assertRaisesRegex(ValueError, "window"):
+                g.generate("a", 3)
+            args.window = 1
+            traced = g.generate("a", 3)
+            self.assertEqual(traced["tokens"], row["tokens"])
+            self.assertLessEqual(traced["interval_s"]["p50"], traced["interval_s"]["p99"])
+            self.assertGreater(traced["stage_first_token_ns"], 0)
+            self.assertGreater(traced["stage_decode_ns"], 0)
+            path = critical_path(traced["profile"])
+            self.assertGreater(path["service_ns"], 0)
+            self.assertNotIn("receive_wait", [x["op"] for x in path["path"]])
+            for profile in traced["profile"]:
+                self.assertGreater(profile["prefill_ns"], 0)
+                self.assertGreater(profile["first_sync_ns"], 0)
+                trace = profile["trace"]
+                self.assertEqual(trace["dropped"], 0)
+                for op in ("send", "receive_wait", "reduce"):
+                    events = [e for e in trace["events"] if e["op"] == op]
+                    self.assertEqual(
+                        [e["layer"] for e in events], [l for l in range(4) for _ in range(2)]
+                    )
+                    if op != "reduce":
+                        self.assertTrue(all(e["bytes"] == 256 for e in events))
+
+                    if op == "receive_wait":
+                        for event in events:
+                            first, last = event["receive_offsets_ns"]
+                            self.assertLessEqual(first, last)
+                            self.assertLessEqual(last, event["duration_ns"])
+            traced["profile"][1]["trace"]["dropped"] = 1
+            with self.assertRaisesRegex(ValueError, "Incomplete"):
+                critical_path(traced["profile"])
+
+        args.tensor_percent = 75
+        fixture(self.path, dim=128, ffn=1536)
+        dest = self.path.with_name("asymmetric.gguf")
+        quantize(Model(self.path), dest, "Q4_K_M", binary)
+        with Group(Path(__file__).resolve().parents[1], binary, None, Model(dest), args) as g:
+            self.assertEqual(g.plan["tensor_layout"]["kv_cut"], 3)
+            for i, weights in enumerate(g.plan["weights"]):
+                matrices = {t["name"]: t for t in weights}
+                for layer in range(4):
+                    width = [1024, 1280][layer % 2]
+                    self.assertEqual(matrices[f"blk.{layer}.attn_q"]["rows"], (96, 32)[i])
+                    self.assertEqual(
+                        matrices[f"blk.{layer}.ffn_down"]["cols"], (width, 1536 - width)[i]
+                    )
+            self.assertEqual(g.generate("a", 3)["tokens"], [4, 4, 4])
+
+        args.ffn_blocks = 5
+        with Group(Path(__file__).resolve().parents[1], binary, None, Model(dest), args) as g:
+            self.assertEqual(g.plan["tensor_layout"], {"kv_cut": 3, "ffn_cuts": [1280] * 4})
+            groups = tensor_parts(Model(dest), g.spec, g.profiles, g.plan["tensor_layout"])
+            for rank, group in enumerate(groups):
+                shard = ((0, 1280), (1280, 1536))[rank]
+                for name, rows, cols, _ in group:
+                    if name.endswith(("ffn_gate.weight", "ffn_up.weight")):
+                        self.assertEqual(tuple(rows), shard)
+                    if name.endswith("ffn_down.weight"):
+                        self.assertEqual(tuple(cols), shard)
+            self.assertEqual(g.generate("a", 3)["tokens"], [4, 4, 4])
+        for invalid in (0, 6, -1, True):
+            with self.assertRaisesRegex(ValueError, "FFN split"):
+                tensor_layout(Model(dest), g.spec, 75, invalid)

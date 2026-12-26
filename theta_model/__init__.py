@@ -23,6 +23,22 @@ def configure(commands):
         if op in ("run", "serve"):
             p.add_argument("--ranks", type=int, default=1, help="same-host ranks")
             p.add_argument("--android", action="append", default=[], metavar="SERIAL")
+            p.add_argument(
+                "--tensor", action="store_true", help="Shard every attention and FFN over two ranks"
+            )
+            p.add_argument(
+                "--tensor-percent", type=int, help="First tensor rank share in percent (default 50)"
+            )
+            p.add_argument(
+                "--android-only",
+                action="store_true",
+                help="Run all stages on Android. Set --hub to the first Android LAN IP",
+            )
+            p.add_argument(
+                "--ffn-blocks",
+                type=int,
+                help="Override rank 0 FFN share in whole down-projection blocks per layer",
+            )
             p.add_argument("--hub", default="127.0.0.1")
             p.add_argument("--backends", default="cpu")
             p.add_argument("--memory", default="2048", help="MiB per stage, comma-separated")
@@ -37,7 +53,10 @@ def configure(commands):
                 action="store_true",
                 help="Verify a prompt lookup draft during decode",
             )
-            p.add_argument("--window", type=int, choices=(1, 2), default=2)
+            p.add_argument("--reduce-block", type=int, choices=(512, 1024, 2048, 4096, 8192))
+            p.add_argument("--vocab-shards", choices=("rank0", "pc"))
+            p.add_argument("--prefill-chunk", type=int, choices=(1, 2, 3, 4))
+            p.add_argument("--window", type=int, choices=(1, 2, 4), default=2)
             if op == "run":
                 p.add_argument(
                     "--also",
@@ -45,6 +64,11 @@ def configure(commands):
                     default=[],
                     metavar="PROMPT",
                     help="Queue another prompt in the shared KV budget",
+                )
+                p.add_argument(
+                    "--trace-position",
+                    type=int,
+                    help="Trace one zero-based position with --window 1",
                 )
                 p.add_argument("--prompt", default="Once upon a time")
                 p.add_argument("--tokens", type=int, default=24)
