@@ -88,7 +88,83 @@ pub struct PageStats {
     pub reused: u64,
     pub alloc_ns: u64,
 }
+/// Immutable packed projection handles and the two host RMSNorm scales.
+pub struct DecoderLayer<'a> {
+    pub qkv: usize,
+    pub output: usize,
+    pub gate: usize,
+    pub down: usize,
+    pub norms: [&'a [f32]; 2],
+}
+
+pub struct DecoderRow<'a> {
+    pub input: Vec<f32>,
+    pub pos: usize,
+    pub capacity: usize,
+    pub caches: Vec<&'a mut Option<DeviceCache>>,
+}
+
+/// Exclusive, CPU-writable activation window. Submission consumes the lease.
+pub trait DecoderInput: std::any::Any + Send {
+    fn hardware_buffer(&self) -> bool {
+        false
+    }
+    fn index(&self) -> usize;
+    fn write(&mut self) -> Box<dyn AsMut<[f32]> + '_>;
+}
+
+pub use bytes::Bytes;
+/// A completed mapping stays pinned through retransmission and final release.
+pub trait DecoderRead: Send {
+    fn into_bytes(self: Box<Self>) -> Bytes;
+    fn read(&self) -> Box<dyn AsRef<[f32]> + '_>;
+}
+
+pub enum DecoderResult {
+    Mapped(Box<dyn DecoderRead>),
+    Activations(Vec<Vec<f32>>),
+    Tokens(Vec<u32>),
+}
+
+pub type DecoderOutput =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<DecoderResult>> + Send>>;
+
 pub trait Backend: Send {
+    /// Zero indicates that the original per-projection path must be used.
+    fn configure_decoder(
+        &mut self,
+        _layers: &[DecoderLayer<'_>],
+        _heads: usize,
+        _kv: usize,
+        _base: f32,
+        _eps: f32,
+        _head: Option<(usize, &[f32])>,
+    ) -> Result<usize> {
+        Ok(0)
+    }
+    fn decoder_wait(
+        &self,
+    ) -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>> {
+        None
+    }
+    fn decoder_input(&mut self, _rows: usize) -> Result<Option<Box<dyn DecoderInput>>> {
+        Ok(None)
+    }
+    fn submit_mapped(
+        &mut self,
+        _rows: Vec<DecoderRow<'_>>,
+        _predict: bool,
+        _input: Box<dyn DecoderInput>,
+    ) -> Result<DecoderOutput> {
+        anyhow::bail!("unsupported mapped decoder")
+    }
+    fn submit_decoder(
+        &mut self,
+        _rows: Vec<DecoderRow<'_>>,
+        _predict: bool,
+    ) -> Result<DecoderOutput> {
+        anyhow::bail!("unsupported resident decoder")
+    }
     fn set_kv_context(&mut self, _context: usize) {}
     fn page_stats(&self) -> PageStats {
         PageStats::default()
