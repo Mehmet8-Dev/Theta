@@ -84,6 +84,15 @@ pub(super) struct Completion {
     worker: Option<std::thread::JoinHandle<()>>,
     read: Pool,
 }
+fn finite_row(bytes: &[u8]) -> Result<&[f32]> {
+    let row = bytemuck::cast_slice::<_, f32>(bytes);
+    ensure!(
+        row.iter().all(|v| v.is_finite()),
+        "nonfinite GPU projection"
+    );
+    Ok(row)
+}
+
 impl Completion {
     pub fn new(device: Device) -> Result<Self> {
         let (tx, rx) = mpsc::sync_channel::<Job>(4);
@@ -114,7 +123,9 @@ impl Completion {
         if let Some(reduction) = &gpu.reduction {
             let width = reduction.width;
             let owner = reduction.owner.clone();
-            let ready = self.read_lease(gpu, encoder, output, size, kv, |data| data.to_vec())?;
+            let ready = self.read_lease(gpu, encoder, output, size, kv, |bytes| {
+                Ok(finite_row(bytes)?.to_vec())
+            })?;
             return Ok(infer_backend::Pending::Tensor(Box::pin(async move {
                 let (values, lease) = ready.await?;
                 let rows = super::reduction::rows(owner, lease, width, values.len())?;
@@ -177,11 +188,15 @@ impl Completion {
         kv: Vec<Arc<super::pages::Table>>,
         consume: F,
     ) -> Result<impl std::future::Future<Output = Result<T>> + Send + use<T, F>> {
-        let ready = self.read_lease(gpu, encoder, output, size, kv, consume)?;
+        let ready = self.read_lease(gpu, encoder, output, size, kv, move |bytes| {
+            Ok(consume(finite_row(bytes)?))
+        })?;
         Ok(async move { Ok(ready.await?.0) })
     }
 
-    fn read_lease<T: Send + 'static, F: FnOnce(&[f32]) -> T + Send + 'static>(
+    // Packed words can look like NaNs when interpreted as FP32. Validate
+    // them according to the format tag before publishing the result.
+    pub(super) fn read_lease<T: Send + 'static, F: FnOnce(&[u8]) -> Result<T> + Send + 'static>(
         &self,
         gpu: &super::Vulkan,
         mut encoder: wgpu::CommandEncoder,
@@ -215,12 +230,7 @@ impl Completion {
                 rx.recv()??;
                 let value = {
                     let view = lease.buffer.slice(..size).get_mapped_range();
-                    let data = bytemuck::cast_slice::<_, f32>(&view);
-                    ensure!(
-                        data.iter().all(|v| v.is_finite()),
-                        "nonfinite GPU projection"
-                    );
-                    consume(data)
+                    consume(&view)?
                 };
                 lease.buffer.unmap();
                 lease.reusable = true;
