@@ -1,0 +1,167 @@
+//! Each submission owns its mapping until the driver has completed it.
+//! Dropping a receiver discards only that submission's host result.
+use anyhow::{Context, Result, ensure};
+use std::sync::{Arc, Mutex, mpsc};
+use wgpu::{Buffer, BufferUsages as Usage, Device};
+
+#[derive(Default)]
+struct Storage {
+    limit: u64,
+    active: u64,
+    idle_bytes: u64,
+    idle: Vec<Buffer>,
+}
+#[derive(Clone, Default)]
+pub(super) struct Pool(Arc<Mutex<Storage>>);
+pub(super) struct Lease {
+    pub buffer: Buffer,
+    pool: Pool,
+    reusable: bool,
+}
+impl Pool {
+    pub fn new(limit: u64) -> Self {
+        Self(Arc::new(Mutex::new(Storage {
+            limit,
+            ..Default::default()
+        })))
+    }
+    pub fn trim(&self) {
+        let mut s = self.0.lock().unwrap();
+        s.idle.clear();
+        s.idle_bytes = 0;
+    }
+    pub fn acquire(&self, device: &Device, bytes: u64, usage: Usage) -> Result<Lease> {
+        let mut s = self.0.lock().unwrap();
+        ensure!(bytes <= s.limit - s.active, "GPU pool budget exhausted");
+        let cached = s
+            .idle
+            .iter()
+            .position(|b| b.size() == bytes && b.usage() == usage);
+        let buffer = if let Some(i) = cached {
+            s.idle_bytes -= bytes;
+            s.idle.swap_remove(i)
+        } else {
+            while s.idle_bytes > s.limit - s.active - bytes {
+                s.idle_bytes -= s.idle.pop().unwrap().size();
+            }
+            device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+            device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Theta pooled buffer"),
+                size: bytes,
+                usage,
+                mapped_at_creation: false,
+            });
+            let validation = pollster::block_on(device.pop_error_scope());
+            let memory = pollster::block_on(device.pop_error_scope());
+            if let Some(error) = validation.or(memory) {
+                return Err(error.into());
+            }
+            buffer
+        };
+        s.active += bytes;
+        Ok(Lease {
+            buffer,
+            pool: self.clone(),
+            reusable: true,
+        })
+    }
+}
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let mut s = self.pool.0.lock().unwrap();
+        s.active -= self.buffer.size();
+        if self.reusable && s.idle.len() < 1024 {
+            s.idle_bytes += self.buffer.size();
+            s.idle.push(self.buffer.clone());
+        }
+    }
+}
+
+type Job = Box<dyn FnOnce(&Device) + Send>;
+pub(super) struct Completion {
+    sender: Option<mpsc::SyncSender<Job>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    read: Pool,
+}
+impl Completion {
+    pub fn new(device: Device) -> Result<Self> {
+        let (tx, rx) = mpsc::sync_channel::<Job>(4);
+        let worker = std::thread::Builder::new()
+            .name("theta-gpu-poll".into())
+            .spawn(move || {
+                for job in rx {
+                    job(&device);
+                }
+            })?;
+        Ok(Self {
+            sender: Some(tx),
+            worker: Some(worker),
+            read: Pool::new(4 * 65536 * 4),
+        })
+    }
+    pub fn trim(&self) {
+        self.read.trim();
+    }
+    pub fn submit(
+        &self,
+        gpu: &super::Vulkan,
+        mut encoder: wgpu::CommandEncoder,
+        output: &Buffer,
+        size: u64,
+        kv: Option<Arc<Lease>>,
+    ) -> Result<infer_backend::Pending> {
+        ensure!(size <= 65536 * 4, "oversized readback");
+        // Same queue for all writes, kernels and copies. Only the mapped
+        // destinations need distinct storage between consecutive submissions.
+        let mut lease =
+            self.read
+                .acquire(&gpu.device, 65536 * 4, Usage::MAP_READ | Usage::COPY_DST)?;
+        lease.reusable = false;
+        encoder.copy_buffer_to_buffer(output, 0, &lease.buffer, 0, size);
+        let index = gpu.queue.submit([encoder.finish()]);
+        let (tx, rx) = mpsc::sync_channel(1);
+        lease
+            .buffer
+            .slice(..size)
+            .map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
+        let (done, ready) = tokio::sync::oneshot::channel();
+        let job: Job = Box::new(move |device| {
+            device.poll(wgpu::Maintain::WaitForSubmissionIndex(index));
+            let result = (|| -> Result<Vec<f32>> {
+                rx.recv()??;
+                let data =
+                    bytemuck::cast_slice::<_, f32>(&lease.buffer.slice(..size).get_mapped_range())
+                        .to_vec();
+                lease.buffer.unmap();
+                lease.reusable = true;
+                ensure!(
+                    data.iter().all(|v| v.is_finite()),
+                    "nonfinite GPU projection"
+                );
+                Ok(data)
+            })();
+            drop(lease);
+            drop(kv);
+            let _ = done.send(result);
+        });
+        self.sender
+            .as_ref()
+            .unwrap()
+            .send(job)
+            .map_err(|_| anyhow::anyhow!("GPU poll worker stopped"))?;
+        Ok(infer_backend::Pending::Async(Box::pin(async move {
+            ready.await.context("GPU completion lost")?
+        })))
+    }
+}
+impl Drop for Completion {
+    fn drop(&mut self) {
+        self.sender.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}

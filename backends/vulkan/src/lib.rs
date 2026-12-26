@@ -1,9 +1,25 @@
 //! Hardware-only Vulkan compute, with explicit host readback.
+mod attention;
+mod pool;
 use anyhow::{Context, Result};
-use infer_backend::{Backend, Projection};
+use infer_backend::Pending;
+use infer_backend::{Backend, DispatchStats, Projection};
+use std::{cell::Cell, time::Instant};
 use wgpu::BufferUsages as Usage;
 
+enum Tail<'a> {
+    Down(&'a wgpu::BindGroup),
+    Greedy(bool),
+}
 struct Vulkan {
+    completion: std::cell::OnceCell<pool::Completion>,
+    kv_pool: pool::Pool,
+    greedy: wgpu::ComputePipeline,
+    read_logits: wgpu::BindGroup,
+    attention: attention::Pipelines,
+    resident: Vec<wgpu::Buffer>,
+    stats: Cell<Option<DispatchStats>>,
+    timestamps: Option<(wgpu::QuerySet, wgpu::Buffer)>,
     name: String,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -41,6 +57,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         .context("no matching Vulkan GPU")?;
     let (device, queue) = pollster::block_on(adapter.request_device(
         &wgpu::DeviceDescriptor {
+            required_features: adapter.features() & wgpu::Features::TIMESTAMP_QUERY,
             required_limits: wgpu::Limits::downlevel_defaults().using_alignment(adapter.limits()),
             ..Default::default()
         },
@@ -65,6 +82,15 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         compilation_options: Default::default(),
         cache: None,
     });
+    let attention = attention::Pipelines::new(&device);
+    let greedy = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("Theta greedy projection"),
+        layout: None,
+        module: &device.create_shader_module(wgpu::include_wgsl!("argmax.wgsl")),
+        entry_point: Some("greedy"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
     if let Some(e) = pollster::block_on(device.pop_error_scope()) {
         return Err(e.into());
     }
@@ -86,7 +112,20 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
     let w = allocate(512 * 512 * 4, Usage::STORAGE | Usage::COPY_DST);
     let y = allocate(128 * 512 * 4, Usage::STORAGE | Usage::COPY_SRC);
     let shape = allocate(16, Usage::UNIFORM | Usage::COPY_DST);
-    let read = allocate(128 * 512 * 4, Usage::MAP_READ | Usage::COPY_DST);
+    let timestamps = device
+        .features()
+        .contains(wgpu::Features::TIMESTAMP_QUERY)
+        .then(|| {
+            (
+                device.create_query_set(&wgpu::QuerySetDescriptor {
+                    label: None,
+                    ty: wgpu::QueryType::Timestamp,
+                    count: 2,
+                }),
+                allocate(16, Usage::QUERY_RESOLVE | Usage::COPY_SRC),
+            )
+        });
+    let read = allocate(128 * 512 * 4 + 16, Usage::MAP_READ | Usage::COPY_DST);
     let entries: Vec<_> = [&x, &w, &y, &shape]
         .iter()
         .enumerate()
@@ -101,12 +140,32 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         entries: &entries,
     });
 
+    let read_logits = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &greedy.get_bind_group_layout(0),
+        entries: &[&y, &x, &shape]
+            .iter()
+            .enumerate()
+            .map(|(i, b)| wgpu::BindGroupEntry {
+                binding: i as u32,
+                resource: b.as_entire_binding(),
+            })
+            .collect::<Vec<_>>(),
+    });
     let validation = pollster::block_on(device.pop_error_scope());
     let memory = pollster::block_on(device.pop_error_scope());
     if let Some(e) = validation.or(memory) {
         return Err(e.into());
     }
     Ok(Box::new(Vulkan {
+        completion: Default::default(),
+        kv_pool: pool::Pool::new(128 << 20),
+        greedy,
+        read_logits,
+        attention,
+        resident: Vec::new(),
+        stats: Cell::new(None),
+        timestamps,
         x,
         w,
         y,
@@ -124,6 +183,44 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
 }
 
 impl Backend for Vulkan {
+    fn attention(
+        &mut self,
+        op: infer_backend::Attention<'_>,
+        cache: &mut Option<infer_backend::DeviceCache>,
+    ) -> Result<Option<Vec<f32>>> {
+        self.run_attention(op, cache, false)?
+            .map(Pending::immediate)
+            .transpose()
+    }
+    fn trim_idle(&mut self) {
+        self.kv_pool.trim();
+        if let Some(worker) = self.completion.get() {
+            worker.trim();
+        }
+    }
+    fn set_kv_budget(&mut self, bytes: usize) {
+        self.kv_pool = pool::Pool::new(bytes as u64);
+    }
+    fn submit_attention(
+        &mut self,
+        op: infer_backend::Attention<'_>,
+        cache: &mut Option<infer_backend::DeviceCache>,
+    ) -> Result<Option<Pending>> {
+        self.run_attention(op, cache, true)
+    }
+    fn greedy(&mut self, slot: usize, x: &[f32]) -> Result<Option<usize>> {
+        Ok(self.best_row(slot, x, false)?.map(|(row, _)| row))
+    }
+    fn greedy_score(&mut self, slot: usize, x: &[f32]) -> Result<Option<(usize, f32)>> {
+        self.best_row(slot, x, true)
+    }
+    fn trace_dispatch(&mut self, enabled: bool) {
+        self.stats.set(enabled.then(DispatchStats::default));
+    }
+    fn take_dispatch(&mut self) -> Option<DispatchStats> {
+        self.stats
+            .replace(self.stats.get().map(|_| DispatchStats::default()))
+    }
     fn pin_rows(&mut self, w: &[f32], k: usize) -> Result<usize> {
         let n = infer_backend::stripe(w, k)?;
         self.store(bytemuck::cast_slice(w), k, n, 0, false)
@@ -133,23 +230,10 @@ impl Backend for Vulkan {
         self.store(b, k, n, kind, gated)
     }
     fn gated_down(&mut self, gate: usize, down: usize, x: &[f32]) -> Result<Vec<f32>> {
-        let (k, n, kind, gated, group) = self.weights.get(gate).context("bad gate")?;
-        let (width, out, _, other, _) = self.weights.get(down).context("bad down")?;
-        anyhow::ensure!(
-            *gated
-                && !other
-                && k == out
-                && n == width
-                && *k == x.len()
-                && x.iter().all(|v| v.is_finite()),
-            "invalid Vulkan FFN"
-        );
-        if let Some(next) = &self.downstream[down] {
-            self.execute(x, group, [*n as u32, 1, *k as u32, *kind], Some(next))
-        } else {
-            let h = self.matvec(gate, x)?;
-            self.matvec(down, &h)
-        }
+        self.gated(gate, down, x, false)?.immediate()
+    }
+    fn submit_gated_down(&mut self, gate: usize, down: usize, x: &[f32]) -> Result<Pending> {
+        self.gated(gate, down, x, true)
     }
     fn matvec(&mut self, slot: usize, x: &[f32]) -> Result<Vec<f32>> {
         let (k, n, kind, gated, group) = self.weights.get(slot).context("bad Vulkan handle")?;
@@ -201,24 +285,105 @@ impl Vulkan {
 }
 impl Vulkan {
     fn dispatch(&self, x: &[f32], group: &wgpu::BindGroup, args: [u32; 4]) -> Result<Vec<f32>> {
-        self.execute(x, group, args, None)
+        self.execute(x, group, args, None, false)?.immediate()
+    }
+    fn completion(&self) -> Result<&pool::Completion> {
+        if self.completion.get().is_none() {
+            let _ = self
+                .completion
+                .set(pool::Completion::new(self.device.clone())?);
+        }
+        Ok(self.completion.get().unwrap())
+    }
+    fn best_row(&self, slot: usize, x: &[f32], score: bool) -> Result<Option<(usize, f32)>> {
+        let (k, n, kind, gated, group) =
+            self.weights.get(slot).context("invalid vocabulary slot")?;
+        if *kind == 0 {
+            return Ok(None);
+        }
+        anyhow::ensure!(
+            !gated && *k == x.len() && x.iter().all(|v| v.is_finite()),
+            "invalid greedy input"
+        );
+        let result = self
+            .execute(
+                x,
+                group,
+                [*n as u32, 0, *k as u32, *kind],
+                Some(Tail::Greedy(score)),
+                false,
+            )?
+            .immediate()?;
+        let id = result[0];
+        anyhow::ensure!(
+            id >= 0. && id < *n as f32 && id.fract() == 0.,
+            "invalid greedy result"
+        );
+        let value = result.get(1).copied().unwrap_or_default();
+        anyhow::ensure!(value.is_finite(), "invalid greedy score");
+        Ok(Some((id as usize, value)))
+    }
+    fn gated(&mut self, gate: usize, down: usize, x: &[f32], defer: bool) -> Result<Pending> {
+        let (k, n, kind, gated, group) = self.weights.get(gate).context("bad gate")?;
+        let (width, out, _, other, _) = self.weights.get(down).context("bad down")?;
+        anyhow::ensure!(
+            *gated
+                && !other
+                && k == out
+                && n == width
+                && *k == x.len()
+                && x.iter().all(|v| v.is_finite()),
+            "invalid Vulkan FFN"
+        );
+        if let Some(next) = &self.downstream[down] {
+            self.execute(
+                x,
+                group,
+                [*n as u32, 1, *k as u32, *kind],
+                Some(Tail::Down(next)),
+                defer,
+            )
+        } else {
+            let h = self.matvec(gate, x)?;
+            self.matvec(down, &h).map(Pending::Ready)
+        }
     }
     fn execute(
         &self,
         x: &[f32],
         group: &wgpu::BindGroup,
         args: [u32; 4],
-        next: Option<&wgpu::BindGroup>,
-    ) -> Result<Vec<f32>> {
-        let size = u64::from(if next.is_some() { args[2] } else { args[0] }) * 4;
+        next: Option<Tail<'_>>,
+        defer: bool,
+    ) -> Result<Pending> {
+        let size = u64::from(match next {
+            Some(Tail::Down(_)) => args[2],
+            Some(Tail::Greedy(score)) => {
+                if score {
+                    2
+                } else {
+                    1
+                }
+            }
+            None => args[0],
+        }) * 4;
         let d = &self.device;
         self.queue.write_buffer(&self.x, 0, bytemuck::cast_slice(x));
 
         self.queue
             .write_buffer(&self.shape, 0, bytemuck::cast_slice(&args));
+        let timing = self.stats.get().and(self.timestamps.as_ref());
+        let pass_desc = |first: bool, last: bool| wgpu::ComputePassDescriptor {
+            label: None,
+            timestamp_writes: timing.map(|(query_set, _)| wgpu::ComputePassTimestampWrites {
+                query_set,
+                beginning_of_pass_write_index: first.then_some(0),
+                end_of_pass_write_index: last.then_some(1),
+            }),
+        };
         let mut encoder = d.create_command_encoder(&Default::default());
         {
-            let mut pass = encoder.begin_compute_pass(&Default::default());
+            let mut pass = encoder.begin_compute_pass(&pass_desc(true, next.is_none()));
             pass.set_pipeline(if args[3] >= 6 {
                 &self.packed
             } else {
@@ -235,28 +400,78 @@ impl Vulkan {
                 1,
             );
         }
-        if let Some(down) = next {
-            let mut pass = encoder.begin_compute_pass(&Default::default());
+        if let Some(Tail::Greedy(_)) = next {
+            let mut pass = encoder.begin_compute_pass(&pass_desc(false, true));
+            pass.set_pipeline(&self.greedy);
+            pass.set_bind_group(0, &self.read_logits, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        if let Some(Tail::Down(down)) = next {
+            let mut pass = encoder.begin_compute_pass(&pass_desc(false, true));
             pass.set_pipeline(&self.packed);
             pass.set_bind_group(0, down, &[]);
             pass.dispatch_workgroups(args[2], 1, 1);
         }
-        encoder.copy_buffer_to_buffer(
+        if defer && self.stats.get().is_none() {
+            return self
+                .completion()?
+                .submit(self, encoder, &self.x, size, None);
+        }
+        self.finish(
+            encoder,
             if next.is_some() { &self.x } else { &self.y },
-            0,
-            &self.read,
-            0,
             size,
-        );
-        self.queue.submit([encoder.finish()]);
-        let slice = self.read.slice(..size);
+            std::mem::size_of_val(x) as u64 + 16,
+        )
+        .map(Pending::Ready)
+    }
+    fn finish(
+        &self,
+        mut encoder: wgpu::CommandEncoder,
+        output: &wgpu::Buffer,
+        size: u64,
+        writes: u64,
+    ) -> Result<Vec<f32>> {
+        let d = &self.device;
+        let timing = self.stats.get().and(self.timestamps.as_ref());
+        encoder.copy_buffer_to_buffer(output, 0, &self.read, 0, size);
+        if let Some((query, buf)) = timing {
+            encoder.resolve_query_set(query, 0..2, buf, 0);
+            encoder.copy_buffer_to_buffer(buf, 0, &self.read, size, 16);
+        }
+        let commands = encoder.finish();
+        let submit = self.stats.get().map(|_| Instant::now());
+        self.queue.submit([commands]);
+        let wait = submit.map(|_| Instant::now());
+        let slice = self
+            .read
+            .slice(..size + if timing.is_some() { 16 } else { 0 });
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
         d.poll(wgpu::Maintain::Wait);
         rx.recv()??;
-        let result = bytemuck::cast_slice(&slice.get_mapped_range()).to_vec();
+        let mapped = slice.get_mapped_range();
+        if let (Some(mut stats), Some(start), Some(wait)) = (self.stats.get(), submit, wait) {
+            stats.submit_ns += wait.duration_since(start).as_nanos() as u64;
+            stats.wait_ns += wait.elapsed().as_nanos() as u64;
+            stats.submits += 1;
+            stats.writes += writes;
+            stats.readback += size;
+            if timing.is_some() {
+                let ticks = &mapped[size as usize..];
+                let a = u64::from_le_bytes(ticks[..8].try_into().unwrap());
+                let b = u64::from_le_bytes(ticks[8..].try_into().unwrap());
+                if let Some(delta) = b.checked_sub(a) {
+                    let ns = delta as f64 * f64::from(self.queue.get_timestamp_period());
+                    *stats.kernel_ns.get_or_insert(0) += ns as u64;
+                }
+            }
+            self.stats.set(Some(stats));
+        }
+        let result = bytemuck::cast_slice(&mapped[..size as usize]).to_vec();
+        drop(mapped);
         self.read.unmap();
         Ok(result)
     }
@@ -317,6 +532,7 @@ impl Vulkan {
         if let Some(e) = err.or(oom) {
             return Err(e.into());
         }
+        self.resident.push(buffer);
         self.downstream.push(reverse);
         self.weights.push((k, n, kind, gated, group));
         Ok(self.weights.len() - 1)

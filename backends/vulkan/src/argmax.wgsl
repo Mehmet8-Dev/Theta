@@ -1,0 +1,27 @@
+@group(0) @binding(0) var<storage,read> logits:array<f32>;
+@group(0) @binding(1) var<storage,read_write> result:array<f32>;
+@group(0) @binding(2) var<uniform> shape:vec4<u32>;
+
+var<workgroup> ids:array<u32,64>;
+var<workgroup> invalid:atomic<u32>;
+
+fn best(a:u32,b:u32)->u32 {
+    return select(a,b,logits[b]>logits[a] || (logits[b]==logits[a] && b<a));
+}
+@compute @workgroup_size(64)
+fn greedy(@builtin(local_invocation_index) lane:u32) {
+    var id=0u;
+    for(var i=lane;i<shape.x;i+=64u) {
+        if (bitcast<u32>(logits[i])&0x7f800000u)==0x7f800000u {atomicOr(&invalid,1u);}
+        id=best(id,i);
+    }
+    ids[lane]=id;
+    for(var d=32u;d>0u;d/=2u) {
+        workgroupBarrier();
+        if lane<d {ids[lane]=best(ids[lane],ids[lane+d]);}
+    }
+    if lane==0u {
+        result[1]=logits[ids[0]];
+        result[0]=select(f32(ids[0]),-1.0,atomicLoad(&invalid)!=0u);
+    }
+}
