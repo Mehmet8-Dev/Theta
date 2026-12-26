@@ -14,13 +14,13 @@ from theta_model.plan import schedule, tensor_layout, tensor_parts
 from theta_model.runtime import Group
 
 
-def fixture(path, dim=32, ffn=768):
+def fixture(path, dim=32, ffn=768, context=32):
     fields = {
         "general.architecture": "llama",
         "llama.embedding_length": dim,
         "llama.attention.head_count": 4,
         "llama.block_count": 4,
-        "llama.context_length": 32,
+        "llama.context_length": context,
         "llama.feed_forward_length": ffn,
         "llama.attention.layer_norm_rms_epsilon": 1e-5,
         "tokenizer.ggml.model": "llama",
@@ -79,6 +79,106 @@ class Native(unittest.TestCase):
         self.path = Path(tmp.name) / "tiny.gguf"
         fixture(self.path)
         self.model = Model(self.path)
+
+    @unittest.skipUnless(
+        os.getenv("THETA_STAGE_BIN") and os.getenv("THETA_TEST_VULKAN"),
+        "requires stage executable and a physical Vulkan adapter",
+    )
+    def test_pipeline_overlap_preserves_order_and_releases_slots(self):
+        from unittest.mock import patch
+
+        binary = Path(os.environ["THETA_STAGE_BIN"]).resolve()
+        fixture(self.path, dim=256, context=96)
+        dest = self.path.with_name("pipeline.gguf")
+        quantize(Model(self.path), dest, "Q4_K_M", binary)
+        args = argparse.Namespace(
+            ranks=2, android=[], hub="127.0.0.1", context=96, backends="vulkan:0",
+            profile=None, memory="128", hybrid=False, window=4, apk=False,
+        )
+        with patch("theta_model.runtime.stage_probe", return_value=dict(backend="vulkan:0", ns=1)):
+            for ranks in (2, 3):
+                args.ranks = ranks
+                with Group(Path(__file__).resolve().parents[1], binary, None, Model(dest), args) as g:
+                    # Vary both positions and EOS limits, including a partial final window.
+                    batch = [("a" * (1 + i % 3), 1 + i % 3) for i in range(15)]
+                    args.pipeline_depth = 1
+                    reference = g.generate("a", 3, batch)
+                    self.assertTrue(all(s["pipeline"]["rounds"] == 0 for s in reference["profile"]))
+                    args.pipeline_depth = 4
+                    result = g.generate("a", 3, batch)
+                    self.assertEqual(reference["tokens"], result["tokens"])
+                    self.assertEqual(reference["batch"], result["batch"])
+                    for stats in result["profile"]:
+                        pipeline = stats["pipeline"]
+                        self.assertEqual(pipeline["depth"], 4)
+                        self.assertGreater(pipeline["rounds"], 0)
+                        self.assertTrue(2 <= pipeline["peak_windows"] <= 4)
+                        self.assertGreaterEqual(pipeline["peak_phases"], 2)
+                        self.assertEqual(stats["gpu_shared_tx"], stats["quinn_owned_tx"])
+                        self.assertEqual(stats["kv_gpu_pages"]["live"], 0)
+                        self.assertGreater(stats["gpu_attention_batches"], 0)
+                    for sender, receiver in zip(result["profile"], result["profile"][1:]):
+                        self.assertEqual(sender["quinn_owned_tx"], receiver["gpu_shared_rx"])
+                    if ranks == 2:
+                        args.window = 2
+                        args.pipeline_depth = 3
+                        waiting = [dict(input=g.tokens.encode("a"), count=1) for _ in range(8)]
+                        finished = []
+                        live = g.generate(
+                            "a", 4, admit=lambda capacity: waiting.pop() if waiting else None,
+                            complete=lambda seq, row: finished.append((seq, row["tokens"])),
+                        )
+                        self.assertEqual(sorted(finished), [(0, [4] * 4)] + [(i, [4]) for i in range(1, 9)])
+                        self.assertTrue(all(s["pipeline"]["depth"] == 3 for s in live["profile"]))
+                        self.assertTrue(all(s["kv_gpu_pages"]["live"] == 0 for s in live["profile"]))
+                        args.window = 4
+                        args.pipeline_depth = 4
+                    # A peer without the new capability keeps every rank at depth one.
+                    g.ready[-1].pop("pipeline_rows")
+                    legacy = g.generate("a", 2, [("aa", 1)])
+                    self.assertTrue(all(s["pipeline"]["depth"] == 1 for s in legacy["profile"]))
+                    self.assertEqual(legacy["tokens"], [4, 4])
+
+    @unittest.skipUnless(
+        os.getenv("THETA_STAGE_BIN") and os.getenv("THETA_TEST_VULKAN"),
+        "requires stage executable and a physical Vulkan adapter",
+    )
+    def test_mixed_resident_dag(self):
+        from unittest.mock import patch
+
+        binary = Path(os.environ["THETA_STAGE_BIN"]).resolve()
+        fixture(self.path, dim=256)
+        dest = self.path.with_name("mixed.gguf")
+        quantize(Model(self.path), dest, "Q4_K_M", binary)
+        model = Model(dest)
+        self.assertEqual([model.tensors[f"blk.0.attn_{op}.weight"][1] for op in "qkv"], [12, 12, 14])
+        args = argparse.Namespace(
+            ranks=1, android=[], hub="127.0.0.1", context=32, backends="vulkan:0",
+            profile=None, memory="128", hybrid=False, window=1, apk=False,
+        )
+        with patch("theta_model.runtime.stage_probe", return_value=dict(backend="vulkan:0", ns=1)):
+            for ranks in (1, 2):
+                args.ranks = ranks
+                with Group(Path(__file__).resolve().parents[1], binary, None, model, args) as g:
+                    args.window = 1
+                    args.trace_position = 0
+                    reference = g.generate("a", 3)
+                    for stats in reference["profile"]:
+                        self.assertEqual(stats["dag_resident_nodes"], 0)
+                    args.trace_position = None
+                    for width in (1, 4):
+                        args.window = width
+                        result = g.generate("a", 3, [("a", 3)] * (width - 1))
+                        for row in [result, *result["batch"]]:
+                            self.assertEqual(row["tokens"], reference["tokens"])
+                        for stats in result["profile"]:
+                            self.assertGreater(stats["dag_resident_nodes"], 0)
+                            self.assertEqual(stats["dag_resident_nodes"], stats["gpu_resident_readbacks"])
+                            self.assertEqual(stats["gpu_resident_layers"], stats["layers"])
+                            self.assertEqual(stats["kv_gpu_pages"]["live"], 0)
+                            if ranks == 2:
+                                self.assertGreater(stats["quinn_owned_tx"], 0)
+                                self.assertEqual(stats["quinn_owned_tx"], stats["gpu_shared_tx"])
 
     @unittest.skipUnless(
         os.getenv("THETA_STAGE_BIN") and os.getenv("THETA_TEST_VULKAN"),
