@@ -1,5 +1,6 @@
 //! A bounded, per-plan QUIC star. The TLS root authenticates the cluster;
 //! the fingerprint list from the control plane assigns each connection its rank.
+mod activation;
 mod frame;
 mod matrix;
 use anyhow::{Context, Result, ensure};

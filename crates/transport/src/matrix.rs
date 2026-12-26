@@ -1,5 +1,9 @@
 //! Pinned star. One QUIC stream per matrix, with bounded, numbered chunks.
-use super::{Channel, frame, rank};
+use super::{
+    Channel,
+    activation::{self, Mode},
+    frame, rank,
+};
 use anyhow::{Context, Result, ensure};
 use futures_util::future::try_join_all;
 use infer_core::TransferPlan;
@@ -8,6 +12,8 @@ use std::{collections::BTreeMap, time::Instant};
 
 const CHUNK: usize = 4096; // F32 elements
 pub struct MatrixLink {
+    mode: Mode,
+    stats: activation::Stats,
     block: usize,
     channel: Channel,
     peers: BTreeMap<usize, Connection>,
@@ -45,6 +51,8 @@ impl Channel {
             peers.insert(0, conn);
         }
         Ok(MatrixLink {
+            mode: Mode::Full,
+            stats: Default::default(),
             block: CHUNK,
             channel: self,
             peers,
@@ -96,6 +104,93 @@ fn token_frame(p: &TransferPlan, leaf: u32, position: u32, token: u32, ack: bool
 }
 
 impl MatrixLink {
+    pub fn check_peer(&self, rank: usize, expected: std::net::IpAddr) -> Result<()> {
+        let peer = self.peers.get(&rank).context("missing USB peer")?;
+        ensure!(
+            peer.remote_address().ip() == expected,
+            "unexpected USB peer address"
+        );
+        Ok(())
+    }
+    pub fn set_activation_mode(&mut self, mode: &str) -> Result<()> {
+        self.mode = Mode::parse(mode)?;
+        Ok(())
+    }
+    pub fn compact(&self) -> bool {
+        self.mode != Mode::Full
+    }
+    pub fn activation_stats(&self) -> [u64; 6] {
+        self.stats.snapshot()
+    }
+
+    // For tensor SUM both ranks must add the same two decoded values.
+    // Return a sender-local reconstruction only for lossy transmission.
+    pub async fn send_contribution(
+        &self,
+        peer: usize,
+        step: u32,
+        shape: [usize; 2],
+        part: &mut [f32],
+    ) -> Result<bool> {
+        if !self.compact() {
+            self.send_to(peer, step, shape, part).await?;
+            return Ok(false);
+        }
+        let p = &self.channel.plan;
+        ensure!(
+            elements(p, step, shape)? == part.len() && part.iter().all(|v| v.is_finite()),
+            "invalid contribution"
+        );
+        let mut stream = self
+            .peers
+            .get(&peer)
+            .context("unknown rank")?
+            .open_uni()
+            .await?;
+        let mut changed = false;
+        for (i, chunk) in part.chunks_mut(self.block).enumerate() {
+            let h = header(p, peer, step, p.rank != 0, shape, i, chunk.len());
+            if let Some((tag, bytes)) = self.write_block(&mut stream, h, chunk).await? {
+                activation::decode(tag, &bytes, chunk)?;
+                changed = true;
+            }
+        }
+        stream.finish()?;
+        Ok(changed)
+    }
+
+    async fn write_block(
+        &self,
+        stream: &mut quinn::SendStream,
+        mut h: [u8; 72],
+        part: &[f32],
+    ) -> Result<Option<(u8, Vec<u8>)>> {
+        let packed = self.mode.encode(part);
+        if let Some((tag, bytes)) = &packed {
+            h[6] = *tag;
+            h[56..64].copy_from_slice(&(bytes.len() as u64).to_be_bytes());
+            stream.write_all(&h).await?;
+            stream.write_all(bytes).await?;
+            self.stats.record(*tag, part.len(), bytes.len());
+        } else {
+            stream.write_all(&h).await?;
+            #[cfg(target_endian = "little")]
+            stream.write_all(bytemuck::cast_slice(part)).await?;
+            #[cfg(target_endian = "big")]
+            stream
+                .write_all(
+                    &part
+                        .iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect::<Vec<_>>(),
+                )
+                .await?;
+            self.stats
+                .record(activation::F32, part.len(), part.len() * 4);
+        }
+        Ok(packed)
+    }
+
     pub fn set_reduction_block(&mut self, bytes: usize) -> Result<()> {
         ensure!(
             matches!(bytes, 512 | 1024 | 2048 | 4096 | 8192),
@@ -234,6 +329,7 @@ impl MatrixLink {
             "stale or skipped stage epoch"
         );
         p.epoch = infer_core::Epoch::new(epoch)?;
+        self.stats = Default::default();
         Ok(())
     }
     fn control_header(&self, peer: usize, tag: u32, reply: bool) -> [u8; 68] {
@@ -331,11 +427,33 @@ impl MatrixLink {
             .await?;
         for (index, start) in (0..n).step_by(self.block).enumerate() {
             let end = (start + self.block).min(n);
-            let h = header(p, peer, step, p.rank != 0, shape, index, end - start);
+            let mut h = header(p, peer, step, p.rank != 0, shape, index, end - start);
+            let raw = payload.slice(start * 4..end * 4);
+            let bytes = if self.compact() {
+                let aligned;
+                let values = match bytemuck::try_cast_slice(&raw) {
+                    Ok(values) => values,
+                    Err(_) => {
+                        aligned = raw
+                            .chunks_exact(4)
+                            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                            .collect::<Vec<_>>();
+                        &aligned
+                    }
+                };
+                if let Some((tag, data)) = self.mode.encode(values) {
+                    h[6] = tag;
+                    h[56..64].copy_from_slice(&(data.len() as u64).to_be_bytes());
+                    bytes::Bytes::from(data)
+                } else {
+                    raw
+                }
+            } else {
+                raw
+            };
+            self.stats.record(h[6], end - start, bytes.len());
             stream.write_all(&h).await?;
-            stream
-                .write_chunk(payload.slice(start * 4..end * 4))
-                .await?;
+            stream.write_chunk(bytes).await?;
         }
         stream.finish()?;
         Ok(())
@@ -360,19 +478,9 @@ impl MatrixLink {
                 .filter(|(id, _)| target.is_none_or(|t| t == **id))
                 .map(|(&peer, conn)| async move {
                     let mut stream = conn.open_uni().await?;
-                    #[cfg(target_endian = "big")]
-                    let mut buf = Vec::with_capacity(self.block.min(values.len()) * 4);
                     for (index, part) in values.chunks(self.block).enumerate() {
                         let h = header(p, peer, step, p.rank != 0, shape, index, part.len());
-                        stream.write_all(&h).await?;
-                        #[cfg(target_endian = "little")]
-                        stream.write_all(bytemuck::cast_slice(part)).await?;
-                        #[cfg(target_endian = "big")]
-                        {
-                            buf.clear();
-                            buf.extend(part.iter().flat_map(|v| v.to_le_bytes()));
-                            stream.write_all(&buf).await?;
-                        }
+                        self.write_block(&mut stream, h, part).await?;
                     }
                     stream.finish()?;
                     Ok::<_, anyhow::Error>(())
@@ -432,7 +540,7 @@ impl MatrixLink {
             .await?;
         for (index, chunk) in values.chunks_mut(self.block).enumerate() {
             let len = chunk.len();
-            let expected = header(p, peer, step, peer != 0, shape, index, len);
+            let mut expected = header(p, peer, step, peer != 0, shape, index, len);
             let mut h = [0; 72];
             if let Some(times) = stamps.as_deref_mut().filter(|_| index == 0) {
                 stream.read_exact(&mut h[..1]).await?;
@@ -441,17 +549,26 @@ impl MatrixLink {
             } else {
                 stream.read_exact(&mut h).await?;
             }
+            let bytes = self.mode.size(h[6], len)?;
+            expected[6] = h[6];
+            expected[56..64].copy_from_slice(&(bytes as u64).to_be_bytes());
             ensure!(h == expected, "wrong matrix header");
-            stream.read_exact(bytemuck::cast_slice_mut(chunk)).await?;
+            if h[6] == activation::F32 {
+                stream.read_exact(bytemuck::cast_slice_mut(chunk)).await?;
+                #[cfg(target_endian = "big")]
+                for v in chunk.iter_mut() {
+                    *v = f32::from_bits(u32::from_le(v.to_bits()));
+                }
+            } else {
+                let mut packed = vec![0u8; bytes];
+                stream.read_exact(&mut packed).await?;
+                activation::decode(h[6], &packed, chunk)?;
+            }
             if let Some(times) = stamps
                 .as_deref_mut()
                 .filter(|_| index * self.block + len == n)
             {
                 times[1] = Instant::now();
-            }
-            #[cfg(target_endian = "big")]
-            for v in chunk.iter_mut() {
-                *v = f32::from_bits(u32::from_le(v.to_bits()));
             }
             ensure!(chunk.iter().all(|v| v.is_finite()), "invalid matrix value");
             if let Some(local) = projection.as_deref_mut() {
@@ -511,6 +628,57 @@ impl MatrixLink {
 mod tests {
     use super::*;
     use crate::tests::cluster;
+
+    #[tokio::test]
+    async fn compact_contributions_match_local_mirror_including_tail() {
+        let (mut channels, _) = cluster(2, 65536, 1);
+        let (mut a, mut b) = tokio::try_join!(
+            channels.remove(0).matrix_link(),
+            channels.remove(0).matrix_link()
+        )
+        .unwrap();
+        a.check_peer(1, "127.0.0.1".parse().unwrap()).unwrap();
+        assert!(a.check_peer(1, "192.0.2.1".parse().unwrap()).is_err());
+        for (i, mode) in ["auto", "fp16", "bf16", "int8"].into_iter().enumerate() {
+            a.set_activation_mode(mode).unwrap();
+            b.set_activation_mode(mode).unwrap();
+            let mut part = vec![1.2345; CHUNK + 1];
+            part[0] = 0.12;
+            let shape = [1, part.len()];
+            let step = i as u32 + 1;
+            assert!(
+                a.send_contribution(1, step, shape, &mut part)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(part, b.receive_from(0, step, shape).await.unwrap());
+        }
+        let [_, _, _, _, bytes, raw] = a.activation_stats();
+        assert!(bytes > 0 && bytes < raw);
+    }
+
+    #[cfg(target_endian = "little")]
+    #[tokio::test]
+    async fn auto_owned_accepts_unaligned_bytes_and_fp32_tail() {
+        let (mut channels, _) = cluster(2, 65536, 1);
+        let (mut a, mut b) = tokio::try_join!(
+            channels.remove(0).matrix_link(),
+            channels.remove(0).matrix_link()
+        )
+        .unwrap();
+        a.set_activation_mode("auto").unwrap();
+        b.set_activation_mode("auto").unwrap();
+        let mut data = vec![1.0f32; CHUNK];
+        data.push(f32::MAX);
+        let mut raw = vec![0u8];
+        raw.extend_from_slice(bytemuck::cast_slice(&data));
+        let shape = [1, data.len()];
+        a.send_owned(1, 1, shape, bytes::Bytes::from(raw).slice(1..))
+            .await
+            .unwrap();
+        assert_eq!(b.receive_from(0, 1, shape).await.unwrap(), data);
+        assert_eq!(a.activation_stats()[..4], [1, 0, 0, 1]);
+    }
 
     #[cfg(target_endian = "little")]
     #[tokio::test]
