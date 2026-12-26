@@ -6,7 +6,7 @@ import shlex
 import subprocess as sp
 from pathlib import Path
 
-from .gguf import check
+from .gguf import check, stride
 
 
 def probe_result(data):
@@ -16,13 +16,51 @@ def probe_result(data):
     return json.loads(lines[0])
 
 
+def session_limit(raw):
+    version, _, value = raw.strip().partition(b":")
+    check(version == b"v2" and value.isdigit(), "Update Android worker for shared memory budgets")
+    mib = int(value)
+    check(32 <= mib <= 2**31 - 1, "Android worker busy or insufficient free memory")
+    return mib << 20
+
+
+def model_allocation(plan, rank, gpu, budget):
+    """APK pipeline ranks exclude embeddings and the vocabulary projection."""
+    spec = plan["spec"]
+    dim = spec["dim"]
+    layers = plan["cuts"][rank + 1] - plan["cuts"][rank]
+    kv = 8 * spec["context"] * (dim // spec["heads"]) * spec["kv"] * layers
+    weights = peak = 0
+    for matrix in plan["weights"][rank]:
+        kind, rows, cols = (matrix[key] for key in ("kind", "rows", "cols"))
+        raw = stride(kind, cols) * rows
+        dense = 4 * rows * cols
+        size = dense if gpu and rows > 1 and kind not in (6, 8, 12, 14) else raw
+        weights += max(size, dense) if rows == 1 else size
+        # Temporary packed input and a staging copy can coexist during upload.
+        peak = max(peak, raw + size if gpu else raw)
+    activation = 4 * (8 * dim + 4 * spec["ffn"] + spec["context"])
+    # Keep runtime and QUIC overhead separate from KV and resident weights.
+    readback = 4 * 65536 * 4 if gpu else 0
+    workspace = (16 << 20) + max(peak, 4 * activation + readback)
+    direction = (2 << 20) + dim * 4 * 2
+    allocation = {
+        "weights": weights,
+        "kv": kv,
+        "workspace": workspace,
+        "tx": direction,
+        "rx": direction,
+    }
+    check(sum(allocation.values()) <= budget, f"Android rank {rank} exceeds shared memory budget")
+    return allocation
+
+
 class Application:
     def __init__(self, serial):
         self.adb = ["adb", "-s", serial, "shell", "-T"]
         self.name = secrets.token_hex(12)
         self.directory = "cache/stages/" + self.name
-        self.limit = int(self.run("cat cache/stages/active").strip()) << 20
-        check(32 << 20 <= self.limit <= 512 << 20, "Invalid Android session budget")
+        self.limit = session_limit(self.run("cat cache/stages/active"))
         path = sp.check_output(
             self.adb + ["pm path local.infer.worker"], text=True, timeout=15
         ).splitlines()[0]
@@ -54,15 +92,30 @@ class Application:
             self.discard()
             raise
 
-    def launch(self, index, digest, backend, budget):
+    def launch(self, index, digest, backend, allocation):
         try:
             ticket = json.dumps(
-                dict(rank=index, digest=digest, backend=backend, budget=budget)
+                dict(
+                    version=2,
+                    rank=index,
+                    digest=digest,
+                    backend=backend,
+                    allocation=allocation,
+                    budget=allocation["weights"] + allocation["kv"],
+                )
             ).encode()
             self.run(
                 f"cat > {self.directory}/job && mv {self.directory}/job {self.directory}.ready",
                 input=ticket,
             )
+            # Read one atomically published admission response before opening the hub.
+            reply = self.directory + ".reply"
+            result = self.run(
+                f"i=0; while [ ! -f {reply} ] && [ $i -lt 100 ]; do "
+                f"sleep 0.1; i=$((i+1)); done; cat {reply}; rm -f {reply}"
+            ).strip()
+            check(result != b"budget", "Android memory pressure or shared budget exhausted")
+            check(result == b"accepted", "Android stage launch refused or timed out")
         except BaseException:
             self.discard()
             raise
@@ -71,6 +124,6 @@ class Application:
         # No cleanup via ADB is required after a normal exit. The service
         # removes its own directory even if USB has been disconnected.
         try:
-            self.run(f"rm -rf {self.directory} {self.directory}.ready")
+            self.run(f"rm -rf {self.directory} {self.directory}.ready {self.directory}.reply")
         except (OSError, sp.SubprocessError):
             pass
