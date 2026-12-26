@@ -10,7 +10,7 @@ from pathlib import Path
 from benchmarks.inference.ahtp_path import critical_path
 from theta_model.android import probe_result
 from theta_model.gguf import Model, name_bytes, quantize, stride
-from theta_model.plan import schedule, tensor_layout, tensor_parts
+from theta_model.plan import schedule, stage_files, tensor_layout, tensor_parts
 from theta_model.runtime import Group
 
 
@@ -79,6 +79,47 @@ class Native(unittest.TestCase):
         self.path = Path(tmp.name) / "tiny.gguf"
         fixture(self.path)
         self.model = Model(self.path)
+
+    @unittest.skipUnless(
+        os.getenv("THETA_STAGE_BIN") and os.getenv("THETA_TEST_VULKAN"),
+        "requires stage executable and a physical Vulkan adapter",
+    )
+    def test_ffn_sync_and_compact_reduction(self):
+        from unittest.mock import patch
+
+        binary = Path(os.environ["THETA_STAGE_BIN"]).resolve()
+        fixture(self.path, dim=512)
+        dest = self.path.with_name("tensor.gguf")
+        quantize(Model(self.path), dest, "Q4_K_M", binary)
+        args = argparse.Namespace(
+            ranks=2, tensor=True, android=[], hub="127.0.0.1", context=32, backends="vulkan:0",
+            profile=None, memory="128", hybrid=False, window=4, apk=False,
+        )
+        with patch("theta_model.runtime.stage_probe", return_value=dict(backend="vulkan:0", ns=1)):
+            for sync, mode in [("full", "fp32"), ("auto", "fp32"), ("ffn", "auto")]:
+                args.tensor_sync, args.activation = sync, mode
+                with Group(Path(__file__).resolve().parents[1], binary, None, Model(dest), args) as g:
+                    for width in (4, 1):
+                        args.window = width
+                        result = g.generate("a", 2, [("a", 2)] * (width - 1))
+                        for stats in result["profile"]:
+                            self.assertGreater(stats["layers"], 0)
+                            factor = 2 if sync == "full" else 1
+                            self.assertEqual(stats["all_reduce"], factor * stats["layers"])
+                            self.assertEqual(stats["gpu_reductions"], stats["all_reduce"])
+                            tx = stats["activation_tx"]
+                            self.assertGreater(tx["bytes"], 0)
+                            self.assertEqual(tx["bytes"] < tx["fp32_bytes"], mode == "auto")
+                    if sync == "ffn":
+                        args.trace_position = 0
+                        serial = g.generate("a", 2)
+                        for stats in serial["profile"]:
+                            self.assertEqual(stats["all_reduce"], stats["layers"])
+                            self.assertEqual(stats["gpu_reductions"], 0)
+                    if sync == "full":
+                        reference = result["tokens"]
+                    elif mode == "fp32":
+                        self.assertEqual(reference, result["tokens"])
 
     @unittest.skipUnless(
         os.getenv("THETA_STAGE_BIN") and os.getenv("THETA_TEST_VULKAN"),
@@ -266,6 +307,23 @@ class Native(unittest.TestCase):
                 self.assertTrue(all(r["gpu_attention_batches"] for r in split["profile"]))
                 self.assertEqual(split["tokens"], four["tokens"])
                 self.assertEqual(split["batch"], four["batch"])
+                self.assertTrue(all(r["gpu_reductions"] == 0 for r in split["profile"]))
+            args.reduce_block = None
+            with Group(Path(__file__).resolve().parents[1], binary, None, Model(dest), args) as g:
+                for width in (4, 1):
+                    args.window = width
+                    reduced = g.generate("a", 2, batch)
+                    self.assertEqual(reduced["tokens"], split["tokens"])
+                    self.assertEqual(reduced["batch"], split["batch"])
+                    for stats in reduced["profile"]:
+                        self.assertGreater(stats["gpu_reductions"], 0)
+                        self.assertEqual(stats["gpu_reductions"], 2 * stats["layers"])
+                        self.assertEqual(stats["gpu_reductions"], stats["all_reduce"])
+                        self.assertEqual(stats["kv_gpu_pages"]["live"], 0)
+                args.trace_position = 0
+                traced = g.generate("a", 2)
+                self.assertEqual(traced["tokens"], reduced["tokens"])
+                self.assertTrue(all(r["gpu_reductions"] == 0 for r in traced["profile"]))
 
     @unittest.skipUnless(
         all(os.getenv(key) for key in (
@@ -479,6 +537,20 @@ class Native(unittest.TestCase):
                 tensor_layout(self.model, spec, percent)
         with self.assertRaisesRegex(ValueError, "whole KV heads"):
             tensor_layout(self.model, spec, 60)
+
+    def test_tensor_auto_falls_back_at_sharded_budget(self):
+        spec = self.model.spec(32)
+        profiles = [dict(gpu=False, budget=32 << 20) for _ in range(2)]
+        groups = tensor_parts(self.model, spec, profiles)
+        for group, profile in zip(groups, profiles):
+            weights = sum(stride(d["kind"], d["cols"]) * d["rows"] for _, _, _, d in group)
+            kv = spec["kv"] // 2 * (spec["dim"] // spec["heads"])
+            profile["budget"] = weights + 8 * spec["context"] * kv * spec["layers"]
+        args = (self.model, spec, profiles, False, self.path.parent, [])
+        with self.assertRaisesRegex(ValueError, "memory budget"):
+            stage_files(*args, tensor=True, tensor_sync="ffn")
+        plan = stage_files(*args, tensor=True, tensor_sync="auto")
+        self.assertEqual(plan["tensor_layout"], tensor_layout(self.model, spec, 50))
 
     def test_tensor_rejects_incompatible_splits(self):
         profiles = [dict(gpu=False, budget=32 << 20) for _ in range(2)]
