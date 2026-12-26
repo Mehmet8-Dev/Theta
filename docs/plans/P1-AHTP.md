@@ -6,7 +6,7 @@
 
 **Fiziksel doğrulama** — [USB-C üzerinden iki GPU](#usb-c-ile-iki-gpu) ile H5 adaptif aktarım, H6 kablolu rota ve J11 GPU toplaması birlikte çalıştı. TinyLlama için yerel attention, konum başına karşılıklı toplama sayısını 44'ten 22'ye düşürdü. Token seçimi ve onay trafiği ayrıca sürüyor.
 
-**Yerleşim kararı** — Tek cihaza sığan TinyLlama için etkileşimli referans tek telefon. İkinci cihazı aynı isteğe eklemek için aynı modelde token aralığının kısaldığını doğrula. Bağımsız isteklerde toplam hızı ve büyük modellerde kapasiteyi ayrı değerlendir.
+**Yerleşim kararı** — Tek cihaza sığan TinyLlama için tek telefon ve tek PC GPU sonuçlarını ayrı referanslar olarak tut. İkinci cihazı aynı isteğe eklemek için aynı modelde token aralığının kısaldığını doğrula. Bağımsız isteklerde toplam hızı ve büyük modellerde kapasiteyi ayrı değerlendir.
 
 | Kullanım | İyileştirilecek ölçü | Korunacak sınır |
 | --- | --- | --- |
@@ -117,6 +117,18 @@ Bağımlılıklar ilk doğrulama için gereken çıktıları gösterir. Harf sı
 Hesap her vektörün tek blokta belirtilen biçime sığdığını varsayar. Ek attention hesabı ve kodlama maliyeti nedeniyle bu oranlar hız kazancını göstermez.
 
 **Senkronizasyon azaltma uygulandı** — İki rankta da tüm Q/K/V, attention çıktı ağırlıkları ve KV geçmişi yerel tutulur. [DAG](../../crates/inference/examples/stage/dag.rs) ve seri yol attention residual'ını yerelde ekler. FFN toplaması her katmanın veri bağımlılığını korur. `--tensor-sync auto` açık bir yüzde yoksa önce bu planı dener. Ağırlık ve KV bütçesi yetmezse bölünmüş plana döner. `ffn` yerel attention gerektirir, `full` iki turu korur. Farklı donanımlarda attention yuvarlama farkları birikebilir. [Test](../../tests/test_native_model.py) tek ve dört işte her rankın toplama sayısını ve örnek FP32 çıktısını denetler.
+
+### Heterojen iki GPU için yerleşim
+
+[Planlayıcı](../../theta_model/plan.py) açık bir paylaşım verilmediğinde kalibrasyon maliyetini ve iki bellek bütçesini kullanır. `ffn` ve yerel attention seçilen `auto` modlarında gate/up/down için tam kuantizasyon bloklarını dağıtır. Her iki rankın da ödediği attention maliyeti tahmine dahildir. Amaç daha geç tamamlanan rankın tahmini işini azaltmaktır. Elle verilen blok veya yüzde önceliklidir.
+
+| Seçenek | İş dağılımı | Konum başına iletişim |
+| --- | --- | --- |
+| `--tensor-sync ffn` | Her iki rank tüm attention katmanlarını ve kendi FFN dilimini çalıştırır | Katman başına bir karşılıklı toplama |
+| `--tensor-sync layers` | Her rank ardışık bir katman grubunu kendi KV geçmişiyle çalıştırır | Grup sınırında bir gönderim ve seçim için bir dönüş |
+| `--tensor-sync adaptive` | Tek dizi için toplam gecikme tahminini karşılaştırır | Seçilen plana bağlı |
+
+Katman grupları veri bağımlılığı sırasını korur. Tek dizide iki bölüm sırayla çalışır. Normal pipeline dengelemesi bağımsız dizilerin iş hacmine göre seçilmeye devam eder. Adaptif planda iki maliyet yakınsa daha az ağ turu yapan katman grupları tercih edilir. FFN planı için en az %10 tahmini avantaj arayan bu pay bir sezgisel seçimdir. Projeksiyon örneği ve RTT tam katman maliyetini ölçmez. Karar yükleme anında verilir. `--profile` ile tekrarlanabilir maliyetler sağlanabilir.
 
 **Hedef kural** — Hazır ve kaynakları uygun bağımsız bir iş varsa, başka bir isteğin ağ beklemesi o işin yürütülmesini durdurmamalı. Bir dizinin zorunlu matematiksel bağımlılıkları her durumda korunur. Tek istek için her an bağımsız iş bulunacağı varsayılmaz.
 
@@ -306,7 +318,7 @@ Her rank aynı etkin satır sayısı, konum aralığı ve üretim evresi için s
 
 ### G1–G6 · Veriyi tüketileceği yerde tut
 
-Aşağıdaki şema tensor paralelliğinde hedeflenen kesintisiz GPU zinciridir. J11 toplama ve residual adımını GPU'da çalıştırır. Sonraki normalizasyon hâlâ host üzerinde başlar. Şema bölünmüş attention içindir. Yerel attention ilk iletişim adımını kaldırır. P0'ın yerel zincirinde iki iletişim adımı da yoktur.
+Aşağıdaki şema tensor paralelliğinde hedeflenen kesintisiz GPU zinciridir. J11 toplama ve residual adımını GPU'da çalıştırır. Genel projeksiyon yolunda sonraki normalizasyon host üzerinde başlar. Tek satırlı kalıcı tensor yolunda GPU üzerindedir. Şema bölünmüş attention içindir. Yerel attention ilk iletişim adımını kaldırır. P0'ın yerel zincirinde iki iletişim adımı da yoktur.
 
 ```text
 GPU tamponu → RMSNorm → QKV → RoPE → KV yazımı → attention ve softmax
@@ -375,7 +387,7 @@ Linux PC'de Radeon ve Android'de Adreno 810 aynı TinyLlama Q4_K_M isteğini Vul
 
 **Tekrarlama yöntemi** — Güncel release stage ikilileriyle `--usb-tether --tensor --tensor-sync ffn --activation auto --backends vulkan:0,vulkan:0 --window 1 --context 128 --memory 1536,1536 --thermal off` kullan. Aynı oturumda `a` istemiyle iki tokenlık ısınmayı dışarıda bırak. Ardından üç kez 32 token üret. Her istekte iki giriş konumu ve 31 ek üretim konumu için rank başına `33 × 22 = 726` toplama beklenir. İki rankın sayaçlarını toplama. İlk tokendan sonraki 31 aralığı ve ilk token beklemesi dahil istek hızını ayrı raporla. Model yükleme ve otomatik kalibrasyon ölçüm dışında tutuldu.
 
-**Yorum** — FP16 ve 22 tur ile iki yönlü aktivasyon yükü konum başına 176 KiB olur. Klasik 44 tur ve FP32 için hesaplanan 704 KiB'a göre %75 azalma yalnızca aktivasyon yükünü kapsar. Ağ başlıkları, onaylar ve yeniden iletimler ayrıca sayılır. Tek telefon, Wi-Fi, klasik tensor planı ve CPU toplamasıyla kontrollü hız karşılaştırması hâlâ açık. Fiziksel hız kayıtlarını ve ham izleri depo dışında sakla.
+**Yorum** — FP16 ve 22 tur ile iki yönlü aktivasyon yükü konum başına 176 KiB olur. Klasik 44 tur ve FP32 için hesaplanan 704 KiB'a göre %75 azalma yalnızca aktivasyon yükünü kapsar. Ağ başlıkları, onaylar ve yeniden iletimler ayrıca sayılır. İlk sürümde tek telefon, Wi-Fi ve USB karşılaştırıldı. Kalıcı tensor ve katman grubu yollarında USB sonuçlarını tek Radeon ve tek telefonla karşılaştır. Yeni sürümde Wi-Fi ve CPU toplamasıyla kontrollü karşılaştırma açık. Fiziksel hız kayıtlarını ve ham izleri depo dışında sakla.
 
 ADB'nin bağlı olması verinin USB'den gittiğini kanıtlamaz. Her iki uçta seçilen IP, rota ve arayüz bayt farklarını doğrula. PC üzerinden USB yönlendirmesi kullanılırsa PC'nin model hesaplamasına katılmadığını ve aktarma yükünü kaydet. Desteklenmeyen bağlantıyı ölçülmüş gibi raporlama.
 
@@ -440,7 +452,11 @@ Taşıma ilk seçimden önceyse maliyetini TTFT'ye de yansıt. Örtüşen sürel
 - **J10** — Little-endian `send_owned` yolunda `Bytes::from_owner` yuvayı tutar. Quinn `write_chunk` ile aynı belleğin dilimlerini alır. Gönderim çağrısının bitmesi veya iptali tek başına yuvayı serbest bırakmaz. Yeniden iletim dahil son referansın bırakılması gerekir. Ödünç gönderim ve big-endian dönüştürme yolları korunur.
 - **J11 uygulandı** — İki ranklı tensor planında [DAG](../../crates/inference/examples/stage/dag.rs) her uygun attention ve FFN projeksiyonunun GPU okuma tamponunu toplama için saklar. Toplu sonuçta her satır kendi ofsetini kullanır. [Vulkan](../../backends/vulkan/src/reduction.rs) karşı rankın katkısını dört yuvalı RX havuzunda alır. `receive_into()` kimlik, adım, blok sırası, uzunluk, sonlu değer ve akış sonunu doğruladıktan sonra [kernel](../../backends/vulkan/src/reduction.wgsl) aynı yuvaya `residual + (yerel + uzak)` yazar. Hatalı alımda GPU işi gönderilmez. DAG, sonuç tamamlanıp doğrulanınca bir sonraki düğümü serbest bırakır.
 
-**J11 sınırları** — Eşlenebilir Vulkan belleği, uygun satır hizalaması, yeterli bütçe ve GPU'da saklanabilen projeksiyon gerekir. `--reduce-block` parçalı CPU yolunu seçer. Konum izi, CPU backend'i ve desteklenmeyen projeksiyonlar CPU toplamasını kullanır. Yerel katkı ağ için hosta okunur, FP32 aktarımında GPU toplaması için yeniden yüklenmez. Sıkıştırılan katkı açıldıktan sonra GPU'ya tekrar yazılır. Residual GPU'ya yazılır ve toplam bir sonraki host işlemi için okunur. Bu yol P0'ın tüm katmanları kapsayan zincirinden bağımsızdır.
+**Kalıcı tensor yolu** — Tek satırlı, izsiz, yerel attention kullanan Vulkan yürütmesinde [tensor adımı](../../backends/vulkan/src/activation/tensor.rs) residual ve yuvarlanmış yerel katkıyı ayrı yuvalarda tutar. [Shader](../../backends/vulkan/src/activation/tensor.wgsl) GPU üzerinde INT8, FP16, BF16 veya FP32 biçimini seçip ağ yükünü hazırlar. Gönderici aynı bitlerden yerel katkıyı oluşturur. Alıcı `receive_encoded` ile tek blokluk yükü doğrudan eşlenmiş yuvaya okur. Tür, uzunluk, sıra, sonluluk ve akış sonu doğrulanınca GPU sıkıştırılmış veriyi açar ve toplama ile sonraki RMSNorm'u aynı komut gönderiminde çalıştırır. Son katmandan sonra tam sonuç hosta döner. KV imleçleri başarılı tamamlanmadan ilerletilmez.
+
+Bu yol 8–4096 elemanlı, dördün katı genişlikte uyumlu projeksiyonlar ister. Her katmanda ağ gönderimi için GPU okuma tamponuna aktarım ve Quinn için sahipli bayt kopyası sürer. `tensor_resident_layers` bu yoldaki satır-katman sayısıdır. `gpu_resident_readbacks` son aktivasyonu sayar, ağ katkılarının sayısını vermez. Çok satırlı tensor pencereleri genel projeksiyon yolunu kullanır. Katman grupları yerel P0 zincirini ve grup sınırında pipeline kodlayıcısını kullanır.
+
+**Genel J11 yolunun sınırları** — Eşlenebilir Vulkan belleği, uygun satır hizalaması, yeterli bütçe ve GPU'da saklanabilen projeksiyon gerekir. `--reduce-block` parçalı CPU yolunu seçer. Konum izi, CPU backend'i ve desteklenmeyen projeksiyonlar CPU toplamasını kullanır. Yerel katkı ağ için hosta okunur, FP32 aktarımında GPU toplaması için yeniden yüklenmez. Sıkıştırılan katkı açıldıktan sonra GPU'ya tekrar yazılır. Residual GPU'ya yazılır ve toplam bir sonraki host işlemi için okunur. Bu yol P0'ın tüm katmanları kapsayan zincirinden bağımsızdır.
 
 **J11 doğrulaması** — `gpu_reductions` tamamlanmış GPU toplamalarını, `gpu_ahb_reductions` bunların Android donanım tamponu kullanan alt kümesini sayar. Kapsamı rank başına `gpu_reductions / all_reduce` ile izle. Tam kapsamada her satır-katman çifti için yerel attention ile bir, bölünmüş attention ile iki toplama gerçekleşir. [Vulkan testi](../../backends/vulkan/src/attention.rs) ters sıradaki satırları FP32 referansıyla karşılaştırır ve eski tahsisleri reddeder. [Taşıma testleri](../../crates/transport/src/matrix.rs) eksik, geç ve yinelenen katkıları denetler. Performans karşılaştırması açık.
 
