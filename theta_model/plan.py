@@ -34,7 +34,7 @@ def parts(model, spec, cuts, split):
     return groups
 
 
-def schedule(model, spec, profiles, hybrid):
+def schedule(model, spec, profiles, hybrid, *, latency=False):
     n = len(profiles)
     check(1 <= n <= min(4, spec["layers"]) and (not hybrid or n > 1), "Need 1–4 nonempty stages")
     check(
@@ -85,7 +85,11 @@ def schedule(model, spec, profiles, hybrid):
             elif i == 0:
                 fixed[i] += cost
         costs[i] = [c + kv for c in costs[i]]
-    # DP over contiguous cuts. Minimise worst stage service time, break ties by sum.
+    # With one stream, layers on different ranks are sequential. For
+    # throughput across independent rows, minimize bottleneck service time.
+    def objective(slow, total, cuts):
+        return (total, slow, cuts) if latency else (slow, total, cuts)
+
     prev = {0: (0, 0, [0])}
     for i, p in enumerate(profiles):
         nxt = {}
@@ -97,10 +101,11 @@ def schedule(model, spec, profiles, hybrid):
                     break
                 elapsed = (end - start) * p["ns"] + p["network_ns"]
                 score = (max(slow, elapsed), total + elapsed, cuts + [end])
-                if end not in nxt or score < nxt[end]:
+                if end not in nxt or objective(*score) < objective(*nxt[end]):
                     nxt[end] = score
         prev = nxt
-    check(spec["layers"] in prev, "Insufficient rank memory for the stages and KV cache")
+    if spec["layers"] not in prev:
+        raise TensorBudgetError("Insufficient rank memory for the stages and KV cache")
     cuts = prev[spec["layers"]][2]
     return cuts, split
 
@@ -224,11 +229,48 @@ class TensorBudgetError(ValueError):
     """An otherwise valid layout exceeds a rank's weight and KV budget."""
 
 
+def balanced_ffn(model, spec, profiles, vocab_shards):
+    """Minimize the slower rank's work including replicated attention."""
+    check(len(profiles) == 2, "Need two rank costs")
+    costs = [p.get("ns", 1) for p in profiles]
+    check(all(v > 0 for v in costs), "Invalid tensor calibration")
+    block = max(BLOCK[t][0] for k, (_, t, _) in model.tensors.items()
+                if k.endswith(".ffn_down.weight"))
+    units = spec["ffn"] // block
+    if units < 2:
+        raise TensorBudgetError("FFN requires two aligned blocks")
+    # Q, K, V and output columns, plus gate/up/down per FFN channel.
+    attention = 2 * spec["dim"] * (spec["heads"] + spec["kv"]) // spec["heads"]
+    columns = attention + 3 * spec["ffn"]
+
+    def score(left):
+        work = [attention + 3 * block * share for share in (left, units - left)]
+        return max(c * w for c, w in zip(costs, work)), abs(2 * left - units)
+
+    # Equal devices keep the alternating split for odd block counts.
+    candidates = sorted(range(1, units), key=score)
+    if costs[0] == costs[1] and units % 2 and spec["layers"] % 2 == 0:
+        candidates.insert(0, None)
+    for blocks in candidates:
+        layout = tensor_layout(model, spec, 50, blocks, replicate=True)
+        try:
+            groups = tensor_parts(model, spec, profiles, layout, vocab_shards)
+        except TensorBudgetError:
+            continue
+        estimate = sum(score(cut // block)[0] for cut in layout["ffn_cuts"]) // columns
+        return layout, groups, estimate
+    raise TensorBudgetError("No replicated FFN split fits both memory budgets")
+
+
 def stage_files(
     model, spec, profiles, hybrid, root, pins, tensor=False, tensor_percent=None, ffn_blocks=None,
     vocab_shards=None, reduce_block=None, tensor_sync="full",
 ):
-    check(tensor or tensor_sync in ("full", "auto"), "--tensor-sync ffn requires --tensor")
+    check(tensor or tensor_sync in ("full", "auto"), "Selected sync mode requires --tensor")
+    check(tensor_sync in ("auto", "full", "ffn", "layers", "adaptive"), "Invalid tensor sync mode")
+    if tensor_sync in ("layers", "adaptive"):
+        check(not hybrid and len(profiles) == 2 and tensor_percent is None and ffn_blocks is None
+              and not vocab_shards and not reduce_block, "Layer planning requires two unconstrained ranks")
     check(tensor or not (vocab_shards or reduce_block), "Vocabulary and reduction options need --tensor")
     check(vocab_shards in (None, "rank0", "pc"), "Unknown vocabulary selection mode")
     check(reduce_block in (None, 512, 1024, 2048, 4096, 8192), "Invalid reduction block")
@@ -239,18 +281,35 @@ def stage_files(
     if tensor:
         check(not hybrid, "Choose either tensor or hybrid")
         cuts, split = [], []
-        check(tensor_sync in ("auto", "full", "ffn"), "Invalid tensor sync mode")
+
         percent = 50 if tensor_percent is None else tensor_percent
         # Explicit attention shares keep their original meaning in auto mode.
-        if tensor_sync == "ffn" or (tensor_sync == "auto" and tensor_percent is None):
-            layout = tensor_layout(model, spec, percent, ffn_blocks, replicate=True)
+        if tensor_sync == "ffn" or (tensor_sync in ("auto", "adaptive") and tensor_percent is None):
             try:
-                groups = tensor_parts(model, spec, profiles, layout, vocab_shards)
+                if ffn_blocks is None and tensor_percent is None:
+                    layout, groups, estimate = balanced_ffn(model, spec, profiles, vocab_shards)
+                else:
+                    layout = tensor_layout(model, spec, percent, ffn_blocks, replicate=True)
+                    groups = tensor_parts(model, spec, profiles, layout, vocab_shards)
             except TensorBudgetError:
                 if tensor_sync == "ffn":
                     raise
                 layout = None
-        if layout is None:
+        if tensor_sync in ("layers", "adaptive"):
+            try:
+                candidate, _ = schedule(model, spec, profiles, False, latency=True)
+            except TensorBudgetError:
+                if tensor_sync == "layers":
+                    raise
+            else:
+                network = max(p["network_ns"] for p in profiles)
+                serial = sum((b - a) * p["ns"] for a, b, p in zip(candidate, candidate[1:], profiles))
+                # A projection probe omits per-layer mapping and submission.
+                # Prefer one round trip in a close race (10% guard band).
+                if layout is None or 10 * (estimate + spec["layers"] * network) >= 9 * (serial + network):
+                    cuts, tensor, layout = candidate, False, None
+                    groups = parts(model, spec, cuts, [])
+        if tensor and layout is None:
             layout = tensor_layout(model, spec, percent, ffn_blocks)
             groups = tensor_parts(model, spec, profiles, layout, vocab_shards)
     else:

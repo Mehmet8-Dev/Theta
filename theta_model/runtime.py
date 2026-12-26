@@ -89,7 +89,7 @@ def wireless_rtt(serial, hub):
     if not values:
         import sys
 
-        print("Wi-Fi RTT unavailable, using compute-only profile", file=sys.stderr)
+        print("Network RTT unavailable, using compute-only profile", file=sys.stderr)
         return 0
     return round(statistics.median(values) * 1e6)
 
@@ -271,7 +271,7 @@ class Group:
                 names[i] = probe["backend"].split()[0] if gpu else "cpu"
                 cost = probe["ns"] * max(1, (4 * self.spec["dim"] + 3 * self.spec["ffn"]) // 256)
             network = 0
-            if serial and i and not args.profile and not self.usb_peer:
+            if serial and i and not args.profile and (not self.usb_peer or getattr(args, "tensor_sync", "") == "adaptive"):
                 network = wireless_rtt(serial, self.hub)
 
             self.profiles.append(dict(gpu=gpu, ns=cost, network_ns=network, budget=mem[i]))
@@ -299,6 +299,7 @@ class Group:
             getattr(args, "reduce_block", None),
             getattr(args, "tensor_sync", "full"),
         )
+        self.tensor = self.plan["tensor"]
         if self.usb_peer:
             self.plan["usb_peer"] = self.usb_peer
         activation = getattr(args, "activation", "fp32")

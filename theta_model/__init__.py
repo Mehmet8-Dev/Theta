@@ -31,11 +31,11 @@ def configure(commands):
                 "--tensor", action="store_true", help="Distribute transformer projections over two ranks"
             )
             p.add_argument(
-                "--tensor-sync", choices=("auto", "full", "ffn"), default="auto",
-                help="Replicate attention when memory allows, shard both stages, or shard only FFN",
+                "--tensor-sync", choices=("auto", "full", "ffn", "layers", "adaptive"), default="auto",
+                help="Select full tensor, balanced FFN, contiguous layers, or cost-based adaptive placement",
             )
             p.add_argument(
-                "--tensor-percent", type=int, help="First tensor rank share in percent (default 50)"
+                "--tensor-percent", type=int, help="Override first rank share in percent"
             )
             p.add_argument(
                 "--android-only",
@@ -154,7 +154,8 @@ def main(args, root, data, kit):
         print(
             json.dumps(
                 dict(
-                    stages=g.ready, layers=g.plan["cuts"], ffn=g.plan["split"], profiles=g.profiles
+                    stages=g.ready, layers=g.plan["cuts"], ffn=g.plan["split"],
+                    tensor_layout=g.plan["tensor_layout"], profiles=g.profiles
                 )
             ),
             flush=True,
