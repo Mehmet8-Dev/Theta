@@ -1,5 +1,7 @@
 //! Validated row-major tensors. Strides count elements, budgets count bytes.
+mod arena;
 mod pool;
+pub use arena::{Arena, TensorHandle, Writer};
 pub use pool::{Pool, Usage};
 
 const MAX_RANK: usize = 4;
