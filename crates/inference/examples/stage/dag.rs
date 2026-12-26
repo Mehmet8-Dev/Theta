@@ -98,6 +98,8 @@ impl Graph {
             plan.cuts[rank]..plan.cuts[rank + 1]
         };
         for phase in layers.flat_map(|l| [Phase::Attention(l), Phase::Ffn(l)]) {
+            let exchange =
+                plan.tensor && (!plan.replicated_attention() || matches!(phase, Phase::Ffn(_)));
             let mut previous: Option<usize> = None;
             for (lane, last) in tail.iter_mut().enumerate() {
                 let norm = graph.push(lane, Op::Norm(phase), &[*last]);
@@ -108,7 +110,7 @@ impl Graph {
                     }
                     previous = Some(project);
                 }
-                *last = Some(if plan.tensor {
+                *last = Some(if exchange {
                     let id = graph.push(lane, Op::Exchange(graph.phases), &[Some(project), wire]);
                     wire = Some(id);
                     id
@@ -116,7 +118,7 @@ impl Graph {
                     graph.push(lane, Op::Residual, &[Some(project)])
                 });
             }
-            graph.phases += 1;
+            graph.phases += usize::from(exchange);
         }
         if pipeline {
             for (lane, last) in tail.into_iter().enumerate() {
@@ -414,6 +416,7 @@ impl Resident {
 
 #[derive(Default)]
 struct Lane {
+    local: Option<infer_backend::ReductionRow>,
     #[cfg(target_endian = "little")]
     owned: Option<infer_backend::Bytes>,
     x: Vec<f32>,
@@ -489,7 +492,10 @@ impl Output {
                 self.timing.scheduled = rows as u64;
                 self.timing.steps = rows as u64 * u64::from(matches!(phase, Phase::Ffn(_)));
             }
-            Op::Residual => add(&mut data.x, &data.part)?,
+            Op::Residual => {
+                data.local = None;
+                add(&mut data.x, &data.part)?;
+            }
             _ => anyhow::bail!("network operation on compute queue"),
         }
         self.gpu_ns = stage.gpu_ns;
@@ -509,6 +515,68 @@ struct Window<'a> {
     phases: usize,
 }
 impl Window<'_> {
+    async fn reduce(
+        &self,
+        step: u32,
+        local: infer_backend::ReductionRow,
+        out: &mut Output,
+    ) -> Result<()> {
+        let link = self.link.context("missing tensor peer")?;
+        ensure!(
+            !link.incremental() && self.peers == 2,
+            "incompatible reduction"
+        );
+        let queue = self.workers.gpu.as_ref().context("missing submit queue")?;
+        let peer = 1 - self.rank;
+        let shape = [1, self.dim];
+        let start = Instant::now();
+        // Reserve on a worker. Mapping can block, so keep the network executor free.
+        let admission = self.workers.cpu.submit(|stage| stage.reduction_input())?;
+        let rounded = link
+            .send_contribution(peer, step, shape, &mut out.lane.part)
+            .await?;
+        let mirror = rounded.then(|| std::mem::take(&mut out.lane.part));
+        let mut remote = admission.await.context("RX worker stopped")??;
+        let hardware = remote.hardware_buffer();
+        {
+            let mut view = remote.write();
+            // receive_into checks step, epoch, chunk order, finite values and FIN.
+            // On any error the private lease drops without publishing a residual.
+            link.receive_into(peer, step, shape, view.as_mut().as_mut(), None)
+                .await?;
+        }
+        out.timing.network += start.elapsed().as_nanos();
+        let residual = std::mem::take(&mut out.lane.x);
+        let (mut residual, pending, elapsed) = queue
+            .submit(move |stage| {
+                let start = Instant::now();
+                let pending =
+                    stage.submit_reduction(local, remote, &residual, mirror.as_deref())?;
+                Ok((residual, pending, start.elapsed().as_nanos()))
+            })?
+            .await
+            .context("reduction submitter stopped")??;
+        out.gpu_ns += elapsed;
+        out.timing.compute += elapsed;
+        let wait = Instant::now();
+        let infer_backend::DecoderResult::Mapped(result) = pending.await? else {
+            anyhow::bail!("expected mapped reduction result");
+        };
+        out.timing.gpu_wait += wait.elapsed().as_nanos();
+        let view = result.read();
+        let values = view.as_ref().as_ref();
+        ensure!(
+            values.len() == residual.len() && values.iter().all(|v| v.is_finite()),
+            "invalid GPU reduction"
+        );
+        residual.copy_from_slice(values);
+        out.lane.x = residual;
+        out.timing.all_reduce = 1;
+        out.timing.gpu_reductions = 1;
+        out.timing.ahb_reductions = u64::from(hardware);
+        Ok(())
+    }
+
     async fn execute(
         &self,
         id: usize,
@@ -592,15 +660,19 @@ impl Window<'_> {
             }
             Op::Exchange(phase) => {
                 let step = 1 + (index * self.phases + phase) as u32;
-                out.timing
-                    .exchange(
-                        self.link.context("missing reduction")?,
-                        &mut Trace::default(),
-                        step,
-                        &mut out.lane.x,
-                        std::mem::take(&mut out.lane.part),
-                    )
-                    .await?;
+                if let Some(local) = out.lane.local.take() {
+                    self.reduce(step, local, &mut out).await?;
+                } else {
+                    out.timing
+                        .exchange(
+                            self.link.context("missing reduction")?,
+                            &mut Trace::default(),
+                            step,
+                            &mut out.lane.x,
+                            std::mem::take(&mut out.lane.part),
+                        )
+                        .await?;
+                }
             }
             _ => {
                 let gpu = matches!(op, Op::Project(_) | Op::Decoder) && self.workers.gpu.is_some();
@@ -622,9 +694,23 @@ impl Window<'_> {
                     }
                 }
                 if let Some(result) = out.projection.take() {
-                    let deferred = matches!(result, Pending::Async(_));
+                    let deferred = !matches!(result, Pending::Ready(_));
                     let wait = Instant::now();
-                    let result = result.complete().await?;
+                    let result = if let Pending::Tensor(ready) = result {
+                        let (values, rows) = ready.await?;
+                        ensure!(
+                            rows.len() == 1 + out.batch.len(),
+                            "wrong reduction row count"
+                        );
+                        let lanes = std::iter::once(&mut out.lane)
+                            .chain(out.batch.iter_mut().map(|(_, lane)| lane));
+                        for (lane, row) in lanes.zip(rows) {
+                            lane.local = Some(row);
+                        }
+                        values
+                    } else {
+                        result.complete().await?
+                    };
                     ensure!(
                         result.len() == self.dim * (1 + out.batch.len()),
                         "invalid projection width"
@@ -870,6 +956,8 @@ impl Stage {
             timing.shared_tx += t.shared_tx;
             timing.quinn_owned_tx += t.quinn_owned_tx;
             timing.all_reduce += t.all_reduce;
+            timing.gpu_reductions += t.gpu_reductions;
+            timing.ahb_reductions += t.ahb_reductions;
             timing.steps += t.steps;
             timing.compute += t.compute;
             timing.cpu_jobs += t.cpu_jobs;

@@ -29,11 +29,15 @@ pub struct Tensor {
 }
 #[derive(Deserialize)]
 pub struct TensorLayout {
+    #[serde(default)]
+    pub replicate_attention: bool,
     pub kv_cut: usize,
     pub ffn_cuts: Vec<usize>,
 }
 #[derive(Deserialize)]
 pub struct Plan {
+    pub usb_peer: Option<std::net::Ipv4Addr>,
+    pub activation: Option<String>,
     #[serde(default)]
     pub thermal: bool,
     pub reduce_block: Option<usize>,
@@ -52,8 +56,16 @@ pub struct Plan {
     pub pins: Vec<String>,
 }
 impl Plan {
+    pub fn replicated_attention(&self) -> bool {
+        self.tensor
+            && self
+                .tensor_layout
+                .as_ref()
+                .is_some_and(|t| t.replicate_attention)
+    }
+
     pub fn local_kv(&self, rank: usize) -> usize {
-        if !self.tensor {
+        if !self.tensor || self.replicated_attention() {
             return self.spec.kv;
         }
         let cut = self
@@ -103,8 +115,11 @@ impl Plan {
                     && !self.direct
                     && match &self.tensor_layout {
                         Some(t) =>
-                            (1..a.kv).contains(&t.kv_cut)
-                                && t.ffn_cuts.len() == a.layers
+                            (if t.replicate_attention {
+                                t.kv_cut == 0
+                            } else {
+                                (1..a.kv).contains(&t.kv_cut)
+                            }) && t.ffn_cuts.len() == a.layers
                                 && t.ffn_cuts.iter().all(|v| (1..a.ffn).contains(v)),
                         None => a.kv % 2 == 0 && a.ffn % 2 == 0,
                     }
@@ -249,6 +264,7 @@ pub(super) enum Activation {
 pub struct Stage {
     pub host_pool: super::pages::Pool,
     pub resident_limit: usize,
+    pub gpu_reduction: bool,
     pub batch_limits: Arc<Vec<(usize, usize)>>,
     pub graphs: Arc<[Graph; 4]>,
     pub resident_graphs: Arc<[Vec<Graph>; 4]>,
@@ -424,10 +440,17 @@ impl Stage {
                 }
             }
         }
+        // The existing pooled readback holds the local part. Charge the four
+        // extra shared RX rows only on full-vector tensor plans.
+        let gpu_reduction = plan.tensor
+            && plan.reduce_block.is_none()
+            && 4 * a.dim * 4 <= budget.saturating_sub(used)
+            && device.configure_reduction(a.dim)?;
         let graphs = Arc::new(std::array::from_fn(|i| Graph::compile(&plan, rank, i + 1)));
         Ok(Self {
             host_pool,
             resident_limit,
+            gpu_reduction,
             batch_limits,
             graphs,
             resident_graphs: Arc::new(std::array::from_fn(|i| {
@@ -458,6 +481,7 @@ impl Stage {
         Self {
             host_pool: self.host_pool.clone(),
             resident_limit: self.resident_limit,
+            gpu_reduction: self.gpu_reduction,
             batch_limits: self.batch_limits.clone(),
             graphs: self.graphs.clone(),
             resident_graphs: self.resident_graphs.clone(),
@@ -480,6 +504,21 @@ impl Stage {
             return Ok(Activation::Wait(wait));
         }
         Ok(Activation::Ready(device.decoder_input(rows)?))
+    }
+    pub(super) fn reduction_input(&self) -> Result<Box<dyn infer_backend::DecoderInput>> {
+        self.device.lock().unwrap().reduction_input()
+    }
+    pub(super) fn submit_reduction(
+        &self,
+        local: infer_backend::ReductionRow,
+        remote: Box<dyn infer_backend::DecoderInput>,
+        residual: &[f32],
+        mirror: Option<&[f32]>,
+    ) -> Result<infer_backend::DecoderOutput> {
+        self.device
+            .lock()
+            .unwrap()
+            .submit_reduction(local, remote, residual, mirror)
     }
     pub(super) fn embed_into(&self, token: usize, row: &mut [f32]) -> Result<()> {
         self.matrix("token_embd")?.read_row(token, row)?;

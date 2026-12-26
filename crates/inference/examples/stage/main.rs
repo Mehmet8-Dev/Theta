@@ -130,6 +130,8 @@ struct Profile {
     steps: u64,
     reduce: u64,
     all_reduce: u64,
+    gpu_reductions: u64,
+    ahb_reductions: u64,
     rx: Option<infer_tensor::Arena>,
 }
 impl Profile {
@@ -147,7 +149,7 @@ impl Profile {
         let peer = 1 - link.transfer_plan().rank as usize;
         let shape = [1, x.len()];
         let bytes = std::mem::size_of_val(x);
-        link.send_to(peer, step, shape, &part).await?;
+        link.send_contribution(peer, step, shape, &mut part).await?;
         trace.record("send", start, bytes);
         let arena = self.rx.as_mut().context("tensor receive arena missing")?;
         let handle = arena.reserve(infer_tensor::Layout::contiguous(&shape)?, 64)?;
@@ -357,7 +359,12 @@ impl Stage {
                 resident || micro.len() <= window,
                 "incompatible pipeline window"
             );
-            let serial = if scheduled || resident {
+            // A single Vulkan tensor lane also needs the deferred projection
+            // handles produced by the DAG. Preserve the serial trace reference.
+            let serial = if scheduled
+                || resident
+                || (self.gpu_reduction && req.trace_position.is_none() && micro.len() == 1)
+            {
                 self.select_trace(micro[0].pos, begin, false);
                 self.run_window(
                     &mut micro,
@@ -393,20 +400,32 @@ impl Stage {
 
                     for (l, cache) in caches.iter_mut().enumerate() {
                         self.trace.layer = Some(l);
-                        let step = 1 + 2 * ((tick + j) * layers + l) as u32;
+                        let replicated = self.plan.replicated_attention();
+                        let step =
+                            1 + (if replicated { 1 } else { 2 }) * ((tick + j) * layers + l) as u32;
                         let t = Instant::now();
                         let part = self.attention_part(l, &x, cache, pos)?;
                         timing.compute += t.elapsed().as_nanos();
                         self.trace.record("attention", t, 0);
-                        timing
-                            .exchange(conn, &mut self.trace, step, &mut x, part)
-                            .await?;
+                        if replicated {
+                            add(&mut x, &part)?;
+                        } else {
+                            timing
+                                .exchange(conn, &mut self.trace, step, &mut x, part)
+                                .await?;
+                        }
                         let t = Instant::now();
                         let part = self.ffn(l, &x)?;
                         timing.compute += t.elapsed().as_nanos();
                         self.trace.record("ffn", t, 0);
                         timing
-                            .exchange(conn, &mut self.trace, step + 1, &mut x, part)
+                            .exchange(
+                                conn,
+                                &mut self.trace,
+                                step + u32::from(!replicated),
+                                &mut x,
+                                part,
+                            )
                             .await?;
                         timing.steps += 1;
                     }
@@ -716,8 +735,7 @@ impl Stage {
             "rounds": timing.pipeline_rounds,
             "peak_phases": timing.pipeline_concurrent,
         });
-        Ok(
-            json!({"complete":first,"batch":rest,"proposed":proposed,"accepted":accepted,"epoch":req.epoch,"rank":rank,"forward_ns":timing.compute,
+        let mut report = json!({"complete":first,"batch":rest,"proposed":proposed,"accepted":accepted,"epoch":req.epoch,"rank":rank,"forward_ns":timing.compute,
             "thermal":self.plan.thermal.then(||monitor.report()),"effective_window":window,
             "prefill_ns":prefill,"first_selection_ns":first_selection,"first_sync_ns":first_sync,
             "pipeline":pipeline,
@@ -730,8 +748,15 @@ impl Stage {
             "kv_gpu_pages":report(kv,kv_before),"kv_host_pages":report(host,host_before),
             "cpu_jobs":timing.cpu_jobs,"peak_lanes":timing.peak_lanes,"scheduled":timing.scheduled,"deferred":timing.deferred,"gpu_wait_ns":timing.gpu_wait,
             "trace":self.trace,"gpu_dispatch_ns":self.gpu_ns,"transfer_wait_ns":timing.network,"token_sync_ns":timing.sync,
-            "udp_bytes":udp,"layers":timing.steps,"reduce":timing.reduce,"all_reduce":timing.all_reduce}),
-        )
+            "udp_bytes":udp,"layers":timing.steps,"reduce":timing.reduce,"all_reduce":timing.all_reduce});
+        if let Some(link) = link {
+            let [fp32, fp16, bf16, int8, bytes, raw] = link.activation_stats();
+            report["activation_tx"] = json!({"fp32":fp32,"fp16":fp16,"bf16":bf16,"int8":int8,"bytes":bytes,"fp32_bytes":raw});
+        }
+        report["replicated_attention"] = json!(self.plan.replicated_attention());
+        report["gpu_reductions"] = json!(timing.gpu_reductions);
+        report["gpu_ahb_reductions"] = json!(timing.ahb_reductions);
+        Ok(report)
     }
 }
 async fn reports(
@@ -869,7 +894,7 @@ async fn main() -> Result<()> {
             timeout_ms: 30000,
         };
         let pool = Pool::new(infer_transport::required(&tp)?);
-        let channel = Channel::prepare(
+        let channel = Channel::prepare_bound(
             tp,
             Route {
                 hub: stage.plan.hub,
@@ -883,11 +908,32 @@ async fn main() -> Result<()> {
             },
             &pem,
             &pool,
+            stage.plan.usb_peer,
         )?;
         Some(tokio::time::timeout(Duration::from_secs(120), channel.matrix_link()).await??)
     } else {
         None
     };
+    if let Some(phone) = stage.plan.usb_peer {
+        ensure!(
+            n == 2 && !phone.is_unspecified() && !phone.is_loopback(),
+            "invalid USB route"
+        );
+        let expected = if rank == 0 {
+            phone.into()
+        } else {
+            stage.plan.hub.ip()
+        };
+        link.as_ref()
+            .context("missing USB link")?
+            .check_peer(1 - rank, expected)?;
+    }
+    if let Some(mode) = &stage.plan.activation {
+        ensure!(stage.plan.split.is_empty(), "compact hybrid unsupported");
+        link.as_mut()
+            .context("missing activation link")?
+            .set_activation_mode(mode)?;
+    }
     if let Some(bytes) = stage.plan.reduce_block {
         link.as_mut()
             .context("missing reduction link")?
@@ -906,7 +952,7 @@ async fn main() -> Result<()> {
             link.as_ref(),
             rank,
             1,
-            json!({"thermal":1,"coord":1,"dag_window":4,"pipeline_rows":stage.resident_limit,"paired":true,"ready":stage.name(),"tensor":stage.plan.tensor,"rank":rank,"resident_bytes":stage.uploads,"direct":stage.plan.direct && n>=3}),
+            json!({"thermal":1,"coord":1,"dag_window":4,"pipeline_rows":stage.resident_limit,"paired":true,"ready":stage.name(),"usb_bound":stage.plan.usb_peer.is_some(),"activation":stage.plan.activation,"tensor":stage.plan.tensor,"rank":rank,"resident_bytes":stage.uploads,"direct":stage.plan.direct && n>=3}),
         ),
     )
     .await??;
