@@ -96,7 +96,11 @@ class Native(unittest.TestCase):
             profile=None, memory="128", hybrid=False, window=4, apk=False,
         )
         with patch("theta_model.runtime.stage_probe", return_value=dict(backend="vulkan:0", ns=1)):
-            for sync, mode in [("full", "fp32"), ("auto", "fp32"), ("ffn", "auto")]:
+            for sync, mode in [
+                ("full", "fp32"), ("auto", "fp32"), ("ffn", "auto"),
+                ("ffn", "fp16"), ("ffn", "bf16"), ("ffn", "int8"),
+            ]:
+                args.trace_position = None
                 args.tensor_sync, args.activation = sync, mode
                 with Group(Path(__file__).resolve().parents[1], binary, None, Model(dest), args) as g:
                     for width in (4, 1):
@@ -109,7 +113,12 @@ class Native(unittest.TestCase):
                             self.assertEqual(stats["gpu_reductions"], stats["all_reduce"])
                             tx = stats["activation_tx"]
                             self.assertGreater(tx["bytes"], 0)
-                            self.assertEqual(tx["bytes"] < tx["fp32_bytes"], mode == "auto")
+                            self.assertEqual(tx["bytes"] < tx["fp32_bytes"], mode != "fp32")
+                            if width == 1 and sync != "full":
+                                self.assertEqual(stats["tensor_resident_layers"], stats["layers"])
+                                self.assertEqual(stats["cpu_jobs"], 0)
+                                if mode != "auto":
+                                    self.assertEqual(tx[mode], stats["layers"])
                     if sync == "ffn":
                         args.trace_position = 0
                         serial = g.generate("a", 2)
@@ -537,6 +546,31 @@ class Native(unittest.TestCase):
                 tensor_layout(self.model, spec, percent)
         with self.assertRaisesRegex(ValueError, "whole KV heads"):
             tensor_layout(self.model, spec, 60)
+
+    def test_cost_based_placement_and_layer_group_boundaries(self):
+        fixture(self.path, dim=128, ffn=128)
+        self.model = Model(self.path)
+        spec = self.model.spec(32)
+        profiles = [dict(gpu=False, budget=32 << 20, ns=ns, network_ns=0) for ns in (1, 8)]
+
+        def plan(mode, **kwargs):
+            with tempfile.TemporaryDirectory() as tmp:
+                return stage_files(self.model, spec, profiles, False, Path(tmp), [],
+                                   tensor=True, tensor_sync=mode, **kwargs)
+
+        fast = plan("ffn")["tensor_layout"]
+        self.assertGreater(fast["ffn_cuts"][0], spec["ffn"] // 2)
+        self.assertEqual(plan("layers")["cuts"], [0, 3, 4])
+        self.assertEqual(plan("adaptive")["cuts"], [0, 3, 4])
+        profiles.reverse()
+        self.assertEqual(plan("adaptive")["cuts"], [0, 1, 4])
+        self.assertLess(plan("ffn")["tensor_layout"]["ffn_cuts"][0], spec["ffn"] // 2)
+        profiles[0]["ns"] = profiles[1]["ns"] = 100
+        self.assertTrue(plan("adaptive")["tensor"])
+        profiles[1]["network_ns"] = 200
+        self.assertFalse(plan("adaptive")["tensor"])
+        with self.assertRaises(ValueError):
+            plan("layers", tensor_percent=50)
 
     def test_tensor_auto_falls_back_at_sharded_budget(self):
         spec = self.model.spec(32)
