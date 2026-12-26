@@ -10,6 +10,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+bytes = "1.10"
 bytemuck = "1"
 anyhow = "1"
 infer-core.workspace = true

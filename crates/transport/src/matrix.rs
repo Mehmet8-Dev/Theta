@@ -301,6 +301,46 @@ impl MatrixLink {
         ensure!(self.peers.contains_key(&peer), "unknown stage");
         self.send_subset(Some(peer), step, shape, values).await
     }
+    /// Retain the activation lease through Quinn's retransmission queue.
+    /// Headers and block boundaries are identical to the borrowed send path.
+    #[cfg(target_endian = "little")]
+    pub async fn send_owned(
+        &self,
+        peer: usize,
+        step: u32,
+        shape: [usize; 2],
+        payload: bytes::Bytes,
+    ) -> Result<()> {
+        let p = &self.channel.plan;
+        let n = elements(p, step, shape)?;
+        ensure!(
+            n.checked_mul(4) == Some(payload.len()),
+            "wrong owned matrix length"
+        );
+        ensure!(
+            payload
+                .chunks_exact(4)
+                .all(|b| f32::from_le_bytes(b.try_into().unwrap()).is_finite()),
+            "invalid matrix value"
+        );
+        let mut stream = self
+            .peers
+            .get(&peer)
+            .context("unknown stage")?
+            .open_uni()
+            .await?;
+        for (index, start) in (0..n).step_by(self.block).enumerate() {
+            let end = (start + self.block).min(n);
+            let h = header(p, peer, step, p.rank != 0, shape, index, end - start);
+            stream.write_all(&h).await?;
+            stream
+                .write_chunk(payload.slice(start * 4..end * 4))
+                .await?;
+        }
+        stream.finish()?;
+        Ok(())
+    }
+
     async fn send_subset(
         &self,
         target: Option<usize>,
@@ -471,6 +511,47 @@ impl MatrixLink {
 mod tests {
     use super::*;
     use crate::tests::cluster;
+
+    #[cfg(target_endian = "little")]
+    #[tokio::test]
+    async fn owned_chunks_match_borrowed_wire_format_and_release_after_ack() {
+        use std::sync::Arc;
+        struct Owner(Arc<Vec<f32>>);
+        impl AsRef<[u8]> for Owner {
+            fn as_ref(&self) -> &[u8] {
+                bytemuck::cast_slice(self.0.as_slice())
+            }
+        }
+        let (mut channels, _) = cluster(2, 65536, 1);
+        let (hub, leaf) = tokio::try_join!(
+            channels.remove(0).matrix_link(),
+            channels.remove(0).matrix_link()
+        )
+        .unwrap();
+        let data = Arc::new(vec![1.25; CHUNK + 1]);
+        let bytes = bytes::Bytes::from_owner(Owner(data.clone()));
+        let shape = [1, data.len()];
+        assert!(hub.send_owned(1, 1, shape, bytes.slice(4..)).await.is_err());
+        assert!(
+            hub.send_owned(
+                1,
+                1,
+                [1, 1],
+                bytes::Bytes::copy_from_slice(&f32::NAN.to_le_bytes())
+            )
+            .await
+            .is_err()
+        );
+        hub.send_owned(1, 1, shape, bytes).await.unwrap();
+        assert_eq!(leaf.receive_from(0, 1, shape).await.unwrap(), *data);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while Arc::strong_count(&data) > 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn stage_control_rejects_replay_and_cross_rank_traffic() {
