@@ -1,6 +1,7 @@
 //! Each submission owns its mapping until the driver has completed it.
 //! Dropping a receiver discards only that submission's host result.
 use anyhow::{Context, Result, ensure};
+use infer_backend::profile;
 use std::sync::{Arc, Mutex, mpsc};
 use wgpu::{Buffer, BufferUsages as Usage, Device};
 
@@ -124,49 +125,101 @@ impl Completion {
             let width = reduction.width;
             let owner = reduction.owner.clone();
             let ready = self.read_lease(gpu, encoder, output, size, kv, |bytes| {
-                Ok(finite_row(bytes)?.to_vec())
+                let row = finite_row(bytes)?;
+                profile::count(|v| v.host_copy_bytes += bytes.len() as u64);
+                Ok(profile::timed("host_copy", bytes.len(), || row.to_vec()))
             })?;
             return Ok(infer_backend::Pending::Tensor(Box::pin(async move {
                 let (values, lease) = ready.await?;
                 let rows = super::reduction::rows(owner, lease, width, values.len())?;
-                Ok((values, rows))
+                Ok((infer_backend::ProjectionValues::Host(values), rows))
             })));
         }
-        let ready = self.read_into(gpu, encoder, output, size, kv, |data| data.to_vec())?;
+        let ready = self.read_into(gpu, encoder, output, size, kv, |data| {
+            profile::count(|v| v.host_copy_bytes += std::mem::size_of_val(data) as u64);
+            profile::timed("host_copy", std::mem::size_of_val(data), || data.to_vec())
+        })?;
         Ok(infer_backend::Pending::Async(Box::pin(ready)))
+    }
+
+    pub fn output_slot(&self, gpu: &super::Vulkan, size: u64) -> Result<super::ring::Slot> {
+        ensure!(size > 0 && size <= 65536 * 4, "invalid primary output size");
+        let lease = self
+            .read
+            .acquire(&gpu.device, size, Usage::STORAGE | Usage::MAP_READ)?;
+        Ok(super::ring::Slot::pooled(lease, size))
     }
 
     pub fn map_activation(
         &self,
         gpu: &super::Vulkan,
-        mut encoder: wgpu::CommandEncoder,
-        mut slot: super::ring::Slot,
+        encoder: wgpu::CommandEncoder,
+        slot: super::ring::Slot,
         kv: Vec<Arc<super::pages::Table>>,
     ) -> Result<infer_backend::DecoderOutput> {
+        let ready = self.map_owned(gpu, encoder, slot, kv)?;
+        Ok(Box::pin(async move {
+            Ok(infer_backend::DecoderResult::Mapped(ready.await?.0))
+        }))
+    }
+    pub fn map_owned<T: Send + 'static>(
+        &self,
+        gpu: &super::Vulkan,
+        mut encoder: wgpu::CommandEncoder,
+        mut slot: super::ring::Slot,
+        owner: T,
+    ) -> Result<
+        impl Future<Output = Result<(Box<dyn infer_backend::DecoderRead>, T)>> + Send + use<T>,
+    > {
         slot.host_barrier(&mut encoder);
-        let index = gpu.queue.submit([encoder.finish()]);
-        let mapping = if slot.external() {
-            None
-        } else {
-            let (tx, rx) = mpsc::sync_channel(1);
+        profile::count(|v| {
+            v.mapped_out += slot.bytes;
+            v.external = slot.external()
+        });
+        let sample = profile::active();
+        let (index, read) = gpu.issue(encoder);
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mapped = !slot.external();
+        if mapped {
             slot.buffer
                 .slice(..slot.bytes)
-                .map_async(wgpu::MapMode::Read, move |r| {
-                    let _ = tx.send(r);
+                .map_async(wgpu::MapMode::Read, move |result| {
+                    let _ = tx.send(result);
                 });
-            Some(rx)
-        };
+        } else {
+            gpu.queue.on_submitted_work_done(move || {
+                let _ = tx.send(Ok(()));
+            });
+        }
         let (done, ready) = tokio::sync::oneshot::channel();
         let job: Job = Box::new(move |device| {
-            device.poll(wgpu::Maintain::WaitForSubmissionIndex(index));
-            drop(kv);
-            let result = (|| -> Result<infer_backend::DecoderResult> {
-                if let Some(rx) = mapping {
-                    rx.recv()??;
+            let poll = sample.as_ref().map(|_| std::time::Instant::now());
+            let signaled = rx.try_recv();
+            if matches!(signaled, Err(mpsc::TryRecvError::Empty)) {
+                device.poll(wgpu::Maintain::WaitForSubmissionIndex(index));
+            }
+            if let (Some(s), Some(t)) = (&sample, poll) {
+                s.update(|v| v.poll_ns = t.elapsed().as_nanos() as u64);
+            }
+            super::profile::collect(read);
+            let map = sample.as_ref().map(|_| std::time::Instant::now());
+
+            let result = (|| -> Result<(Box<dyn infer_backend::DecoderRead>, T)> {
+                match signaled {
+                    Err(mpsc::TryRecvError::Empty) => rx.recv()??,
+                    result => result??,
+                }
+                if mapped {
                     slot.mark_readable();
                 }
-                Ok(infer_backend::DecoderResult::Mapped(Box::new(slot)))
+                Ok((Box::new(slot), owner))
             })();
+            if let (Some(s), Some(t)) = (&sample, map) {
+                s.update(|v| {
+                    v.map_ns = t.elapsed().as_nanos() as u64;
+                    v.completed_ns = s.elapsed();
+                });
+            }
             let _ = done.send(result);
         });
         self.sender
@@ -174,9 +227,7 @@ impl Completion {
             .unwrap()
             .send(job)
             .map_err(|_| anyhow::anyhow!("GPU poll worker stopped"))?;
-        Ok(Box::pin(
-            async move { ready.await.context("GPU mapping lost")? },
-        ))
+        Ok(async move { ready.await.context("GPU mapping lost")? })
     }
 
     pub fn read_into<T: Send + 'static, F: FnOnce(&[f32]) -> T + Send + 'static>(
@@ -189,7 +240,8 @@ impl Completion {
         consume: F,
     ) -> Result<impl std::future::Future<Output = Result<T>> + Send + use<T, F>> {
         let ready = self.read_lease(gpu, encoder, output, size, kv, move |bytes| {
-            Ok(consume(finite_row(bytes)?))
+            let row = finite_row(bytes)?;
+            Ok(consume(row))
         })?;
         Ok(async move { Ok(ready.await?.0) })
     }
@@ -214,8 +266,10 @@ impl Completion {
         }
         let mut lease = self.read.acquire(&gpu.device, 65536 * 4, usage)?;
         lease.reusable = false;
-        encoder.copy_buffer_to_buffer(output, 0, &lease.buffer, 0, size);
-        let index = gpu.queue.submit([encoder.finish()]);
+        gpu.copy(&mut encoder, output, &lease.buffer, 0, size);
+        profile::count(|v| v.readback_bytes += size);
+        let sample = profile::active();
+        let (index, read) = gpu.issue(encoder);
         let (tx, rx) = mpsc::sync_channel(1);
         lease
             .buffer
@@ -225,18 +279,36 @@ impl Completion {
             });
         let (done, ready) = tokio::sync::oneshot::channel();
         let job: Job = Box::new(move |device| {
-            device.poll(wgpu::Maintain::WaitForSubmissionIndex(index));
+            let poll = sample.as_ref().map(|_| std::time::Instant::now());
+            let signaled = rx.try_recv();
+            if matches!(signaled, Err(mpsc::TryRecvError::Empty)) {
+                device.poll(wgpu::Maintain::WaitForSubmissionIndex(index));
+            }
+            if let (Some(s), Some(t)) = (&sample, poll) {
+                s.update(|v| v.poll_ns = t.elapsed().as_nanos() as u64);
+            }
+            super::profile::collect(read);
+            let map = sample.as_ref().map(|_| std::time::Instant::now());
             let result = (|| -> Result<(T, Lease)> {
-                rx.recv()??;
+                match signaled {
+                    Err(mpsc::TryRecvError::Empty) => rx.recv()??,
+                    result => result??,
+                }
                 let value = {
                     let view = lease.buffer.slice(..size).get_mapped_range();
-                    consume(&view)?
+                    profile::callback(sample.as_ref(), || consume(&view))?
                 };
                 lease.buffer.unmap();
                 lease.reusable = true;
                 Ok((value, lease))
             })();
             drop(kv);
+            if let (Some(s), Some(t)) = (&sample, map) {
+                s.update(|v| {
+                    v.map_ns = t.elapsed().as_nanos() as u64;
+                    v.completed_ns = s.elapsed();
+                });
+            }
             let _ = done.send(result);
         });
         self.sender

@@ -1,4 +1,4 @@
-//! Shared adapter selection for local inference, QUIC ranks and mobile workers.
+//! Shared adapter selection for local inference, TCP ranks and mobile workers.
 use anyhow::{Context, Result, bail, ensure};
 use infer_backend::{Backend, Kernel, Op, Projection};
 use infer_cpu::Cpu;

@@ -27,6 +27,7 @@ pub(super) struct Slot {
     pub bytes: u64,
     state: Arc<Mutex<State>>,
     mapped: bool,
+    pooled: Option<super::pool::Lease>,
     #[cfg(target_os = "android")]
     allocation: Option<Arc<super::android::Allocation>>,
 }
@@ -101,6 +102,7 @@ impl Ring {
             bytes,
             state: self.state.clone(),
             mapped: false,
+            pooled: None,
             #[cfg(target_os = "android")]
             allocation: self.allocations.get(index).cloned(),
         })
@@ -112,6 +114,19 @@ impl Ring {
 }
 
 impl Slot {
+    pub fn pooled(lease: super::pool::Lease, bytes: u64) -> Self {
+        Self {
+            index: 0,
+            buffer: lease.buffer.clone(),
+            bytes,
+            state: Default::default(),
+            mapped: false,
+            pooled: Some(lease),
+            #[cfg(target_os = "android")]
+            allocation: None,
+        }
+    }
+
     pub fn external(&self) -> bool {
         #[cfg(target_os = "android")]
         return self.allocation.is_some();
@@ -169,6 +184,9 @@ impl Slot {
 impl Drop for Slot {
     fn drop(&mut self) {
         self.unmap();
+        if self.pooled.is_some() {
+            return;
+        }
         let mut state = self.state.lock().unwrap();
         state.busy[self.index] = false;
         state.released.notify_one();

@@ -76,7 +76,7 @@ pub fn open(
     }
 }
 
-// Keep the Vulkan device alive even after the stage shuts down: Quinn can
+// Keep the Vulkan device alive even after the stage shuts down: TCP can
 // still retain an acknowledged-later slice of this allocation.
 pub(super) struct Allocation {
     _device: wgpu::Device,

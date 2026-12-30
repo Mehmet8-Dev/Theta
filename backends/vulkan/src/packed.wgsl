@@ -25,7 +25,7 @@ fn kblock(block:u32,lane:u32)->vec4<f32> {
     let col=lane&31u;
     let half_id=lane>>5u;
     if shape.w==14u {
-        let b=block*210u;
+        let b=block*208u;
         let l0=byte_at(b+lane);
         let l1=byte_at(b+64u+lane);
         let h0=byte_at(b+128u+col)>>(2u*half_id);
@@ -34,7 +34,7 @@ fn kblock(block:u32,lane:u32)->vec4<f32> {
             ((vec4<u32>(h0,h0>>4u,h1,h1>>4u)&vec4<u32>(3u))<<vec4<u32>(4u));
         let t=b+192u+(lane>>4u);
         let factors=vec4<f32>(signed_at(t),signed_at(t+4u),signed_at(t+8u),signed_at(t+12u));
-        return (scale16(b+208u)*factors)*vec4<f32>(vec4<i32>(q)-vec4<i32>(32));
+        return (block_scale(block)*factors)*vec4<f32>(vec4<i32>(q)-vec4<i32>(32));
     }
     let b=block*36u;
     let dm=unpack2x16float(w[b]);
@@ -86,6 +86,124 @@ fn packed_rows(@builtin(workgroup_id) group:vec3<u32>, @builtin(local_invocation
     }
     if lane==0u {
         let v=sums[0];
-        y[group.y*shape.x+row+(shape.y>>1u)]=select(v.x,v.x/(1.+exp(-v.x))*v.y,(shape.y&1u)!=0u);
+        store_pair(group.y,row,v);
     }
+}
+
+// The two rows share the same weights and retain independent accumulation
+// trees. Pair adjacent output rows in the batch, never adjacent KV positions.
+var<workgroup> paired: array<vec4<f32>,64>;
+fn row_inputs(i:u32)->vec4<f32> {
+    return vec4<f32>(x[i],x[i+64u],x[i+128u],x[i+192u]);
+}
+fn store_pair(batch:u32,row:u32,v:vec2<f32>) {
+    let gated=(shape.y&1u)!=0u;
+    publish(batch*shape.x+row+(shape.y>>1u),select(v.x,v.x/(1.+exp(-v.x))*v.y,gated));
+}
+@compute @workgroup_size(64)
+fn packed_pairs(@builtin(workgroup_id) group:vec3<u32>, @builtin(local_invocation_index) lane:u32) {
+    let row=group.x;
+    let batch=2u*group.y;
+    let k=shape.z;
+    let blocks=k/256u;
+    var t=vec4<f32>(0.);
+    for(var j=0u;j<blocks;j++) {
+        let i=batch*k+j*256u+lane;
+        let a=row_inputs(i);
+        let b=row_inputs(i+k);
+        let left=kblock(row*blocks+j,lane);
+        t.x=accumulate(t.x,a,left);
+        t.z=accumulate(t.z,b,left);
+        if (shape.y&1u)!=0u {
+            let right=kblock((row+shape.x)*blocks+j,lane);
+            t.y=accumulate(t.y,a,right);
+            t.w=accumulate(t.w,b,right);
+        }
+    }
+    paired[lane]=t;
+    for(var d=32u;d>0u;d/=2u) {
+        workgroupBarrier();
+        if lane<d { paired[lane]+=paired[lane+d]; }
+    }
+    if lane==0u {
+        store_pair(batch,row,paired[0].xy);
+        store_pair(batch+1u,row,paired[0].zw);
+    }
+}
+
+// Four neighboring columns share a Q4_K scale and minimum.
+// One lane unpacks one 32-bit word across four input channels.
+fn q4_word(block:u32, lane:u32)->vec4<f32> {
+    let base=36u*block;
+    let scale_id=lane>>3u;
+    let shift=8u*(scale_id&3u);
+    let s=w[base+1u]>>shift;
+    let m=w[base+2u]>>shift;
+    let ext=w[base+3u]>>shift;
+    let a=select(s&63u,(ext&15u)|((s>>2u)&48u),scale_id>=4u);
+    let z=select(m&63u,((ext>>4u)&15u)|((m>>2u)&48u),scale_id>=4u);
+    let dm=unpack2x16float(w[base]);
+    let word=w[base+4u+(scale_id>>1u)*8u+(lane&7u)]>>((scale_id&1u)*4u);
+    let q=(vec4<u32>(word)>>vec4<u32>(0u,8u,16u,24u))&vec4<u32>(15u);
+    return (dm.x*f32(a))*vec4<f32>(q)-vec4<f32>(dm.y*f32(z));
+}
+
+@compute @workgroup_size(64)
+fn packed_q4(@builtin(workgroup_id) group:vec3<u32>, @builtin(local_invocation_index) lane:u32) {
+    let row=group.x;
+    let blocks=shape.z/256u;
+    var total=vec2<f32>(0.);
+    for(var j=0u;j<blocks;j++) {
+        let i=j*256u+lane*4u;
+        let a=vec4<f32>(x[i],x[i+1u],x[i+2u],x[i+3u]);
+        total.x+=dot(a,q4_word(row*blocks+j,lane));
+        if (shape.y&1u)!=0u {
+            total.y+=dot(a,q4_word((row+shape.x)*blocks+j,lane));
+        }
+    }
+    sums[lane]=total;
+    for(var d=32u;d>0u;d/=2u) {
+        workgroupBarrier();
+        if lane<d { sums[lane]+=sums[lane+d]; }
+    }
+    if lane==0u { store_pair(0u,row,sums[0]); }
+}
+
+// The final word can contain two padding bytes for an odd number of blocks.
+fn block_scale(block:u32)->f32 {
+    let blocks=(arrayLength(&w)*4u)/210u;
+    return scale16(blocks*208u+block*2u);
+}
+
+fn q6_word(block:u32,lane:u32)->vec4<f32> {
+    let base=52u*block;
+    let part=lane>>3u;
+    let col=lane&7u;
+    let lo=w[base+(part>>2u)*16u+(part&1u)*8u+col]>>((part&2u)*2u);
+    let hi=w[base+32u+(part>>2u)*8u+col]>>((part&3u)*2u);
+    let bits=(lo&0x0f0f0f0fu)|((hi&0x03030303u)<<4u);
+    let q=vec4<i32>((vec4<u32>(bits)>>vec4<u32>(0u,8u,16u,24u))&vec4<u32>(63u));
+    let scale=block_scale(block)*signed_at(base*4u+192u+(lane>>2u));
+    return scale*vec4<f32>(q-vec4<i32>(32));
+}
+
+@compute @workgroup_size(64)
+fn packed_q6(@builtin(workgroup_id) group:vec3<u32>, @builtin(local_invocation_index) lane:u32) {
+    let row=group.x;
+    let blocks=shape.z/256u;
+    var total=vec2<f32>(0.);
+    for(var j=0u;j<blocks;j++) {
+        let i=j*256u+lane*4u;
+        let a=vec4<f32>(x[i],x[i+1u],x[i+2u],x[i+3u]);
+        total.x+=dot(a,q6_word(row*blocks+j,lane));
+        if (shape.y&1u)!=0u {
+            total.y+=dot(a,q6_word((row+shape.x)*blocks+j,lane));
+        }
+    }
+    sums[lane]=total;
+    for(var d=32u;d>0u;d/=2u) {
+        workgroupBarrier();
+        if lane<d { sums[lane]+=sums[lane+d]; }
+    }
+    if lane==0u { store_pair(0u,row,sums[0]); }
 }

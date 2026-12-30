@@ -12,9 +12,13 @@ fn best(a:u32,b:u32)->u32 {
 fn greedy(@builtin(local_invocation_index) lane:u32, @builtin(workgroup_id) row:vec3<u32>) {
     let start=row.y*shape.x;
     var id=start;
+    // Keep the running maximum in a register. Reloading logits[id] on
+    // every iteration serializes the entire vocabulary scan.
+    var score=logits[start];
     for(var i=start+lane;i<start+shape.x;i+=64u) {
-        if (bitcast<u32>(logits[i])&0x7f800000u)==0x7f800000u {atomicOr(&invalid,1u);}
-        id=best(id,i);
+        let value=logits[i];
+        if (bitcast<u32>(value)&0x7f800000u)==0x7f800000u {atomicOr(&invalid,1u);}
+        if value>score { score=value; id=i; }
     }
     ids[lane]=id;
     for(var d=32u;d>0u;d/=2u) {
