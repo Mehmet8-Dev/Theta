@@ -21,6 +21,9 @@ sha2 = "0.10"
 futures-util = "0.3"
 half = { version = "2.4", default-features = false }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 rcgen = "0.13"
 

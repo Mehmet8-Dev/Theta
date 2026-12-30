@@ -15,7 +15,7 @@ struct theta_tb_api {
     __typeof__(&ibv_get_device_name) get_device_name;
     __typeof__(&ibv_open_device) open_device;
     __typeof__(&ibv_close_device) close_device;
-    __typeof__(&ibv_query_port) query_port;
+    int (*query_port)(struct ibv_context *, uint8_t, struct ibv_port_attr *);
     __typeof__(&ibv_query_gid) query_gid;
     __typeof__(&ibv_alloc_pd) alloc_pd;
     __typeof__(&ibv_dealloc_pd) dealloc_pd;
@@ -34,6 +34,7 @@ struct theta_tb {
     struct ibv_context *context;
     struct ibv_pd *pd;
     struct ibv_mr *mr;
+    struct ibv_mr *shared[32];
     struct ibv_cq *cq;
     struct ibv_qp *qp;
     unsigned char *buffer;
@@ -46,17 +47,27 @@ struct theta_tb {
     bool rx_live;
 };
 
-void theta_tb_close(struct theta_tb *peer) {
-    if (!peer) return;
+int theta_tb_quiesce(struct theta_tb *peer) {
+    if (peer->qp && peer->api.destroy_qp(peer->qp) != 0) return EIO;
+    peer->qp = NULL;
+    return 0;
+}
+
+int theta_tb_close(struct theta_tb *peer) {
+    if (!peer) return 0;
     // Do not release registered storage if the driver cannot stop DMA.
-    if (peer->qp && peer->api.destroy_qp(peer->qp) != 0) return;
-    if (peer->mr && peer->api.dereg_mr(peer->mr) != 0) return;
+    if (theta_tb_quiesce(peer)) return EIO;
+    for (unsigned i = 0; i < 32; ++i) {
+        if (peer->shared[i] && peer->api.dereg_mr(peer->shared[i]) != 0) return EIO;
+    }
+    if (peer->mr && peer->api.dereg_mr(peer->mr) != 0) return EIO;
     if (peer->cq) peer->api.destroy_cq(peer->cq);
     if (peer->pd) peer->api.dealloc_pd(peer->pd);
     if (peer->context) peer->api.close_device(peer->context);
     if (peer->driver) dlclose(peer->driver);
     free(peer->buffer);
     free(peer);
+    return 0;
 }
 
 static void put32(unsigned char *out, uint32_t value) {
@@ -207,4 +218,35 @@ int theta_tb_received(struct theta_tb *peer, void *header, size_t head, void *bo
     memcpy(header, peer->buffer, head);
     memcpy(body, peer->buffer+head, len);
     return 0;
+}
+
+
+int theta_tb_register(struct theta_tb *peer, unsigned index, void *address, size_t bytes) {
+    if (index >= 32 || peer->shared[index] || !address || !bytes) return EINVAL;
+    peer->shared[index] = peer->api.reg_mr(peer->pd, address, bytes, IBV_ACCESS_LOCAL_WRITE);
+    return peer->shared[index] ? 0 : EIO;
+}
+
+int theta_tb_post_shared(struct theta_tb *peer, unsigned index, size_t offset,
+                         size_t len, bool receive) {
+    if (!peer->qp || index >= 32 || !peer->shared[index] || !len || len > peer->size) return EINVAL;
+    struct ibv_mr *mr = peer->shared[index];
+    if (offset > mr->length || len > mr->length-offset) return EINVAL;
+    struct ibv_sge segment = {
+        .addr=(uintptr_t)mr->addr+offset, .length=len, .lkey=mr->lkey
+    };
+    int rc;
+    if (receive) {
+        if (peer->rx_live) return EBUSY;
+        struct ibv_recv_wr item = {.wr_id=1, .sg_list=&segment, .num_sge=1}, *bad = NULL;
+        rc = ibv_post_recv(peer->qp, &item, &bad);
+        if (!rc) peer->rx_live = true;
+    } else {
+        if (peer->tx_live) return EBUSY;
+        struct ibv_send_wr item = {.wr_id=2, .sg_list=&segment, .num_sge=1,
+            .opcode=IBV_WR_SEND, .send_flags=IBV_SEND_SIGNALED}, *bad = NULL;
+        rc = ibv_post_send(peer->qp, &item, &bad);
+        if (!rc) peer->tx_live = true;
+    }
+    return rc;
 }

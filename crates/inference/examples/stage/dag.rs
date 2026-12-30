@@ -552,10 +552,24 @@ impl Drop for Queue {
 pub struct Workers {
     cpu: Queue,
     gpu: Option<Queue>,
+    ane: Option<Queue>,
+    ane_layers: [bool; 256],
 }
 impl Workers {
     fn new(stage: &Stage) -> Result<Self> {
+        let mut ane_layers = [false; 256];
+        if let Some(engine) = &stage.ane {
+            for &layer in engine.lock().unwrap().layers() {
+                ane_layers[layer] = true;
+            }
+        }
         Ok(Self {
+            ane: if stage.ane.is_some() {
+                Some(Queue::new(stage, "ane", 1, 0)?)
+            } else {
+                None
+            },
+            ane_layers,
             cpu: Queue::new(stage, "cpu", 2, usize::from(stage.gpu))?,
             gpu: stage
                 .gpu
@@ -1149,8 +1163,14 @@ impl Window<'_> {
                 }
             }
             _ => {
-                let gpu = matches!(op, Op::Project(_) | Op::Decoder) && self.workers.gpu.is_some();
-                let queue = if gpu {
+                let ane = matches!(op, Op::Project(Phase::Ffn(layer))
+                    if self.workers.ane_layers[layer]);
+                let gpu = !ane
+                    && matches!(op, Op::Project(_) | Op::Decoder)
+                    && self.workers.gpu.is_some();
+                let queue = if ane {
+                    self.workers.ane.as_ref().context("missing ANE queue")?
+                } else if gpu {
                     self.workers.gpu.as_ref().unwrap()
                 } else {
                     &self.workers.cpu
@@ -1168,7 +1188,8 @@ impl Window<'_> {
                     unreachable!("compute request returned admission");
                 };
                 out = computed;
-                out.timing.cpu_jobs = u64::from(!gpu);
+                out.timing.cpu_jobs = u64::from(!gpu && !ane);
+                out.timing.ane_jobs = u64::from(ane);
                 if let Some(batch) = out.resident.as_mut() {
                     if let Some(pending) = batch.pending.take() {
                         let wait = Instant::now();
@@ -1717,6 +1738,7 @@ impl Stage {
             timing.steps += t.steps;
             timing.compute += t.compute;
             timing.cpu_jobs += t.cpu_jobs;
+            timing.ane_jobs += t.ane_jobs;
             timing.attention_batches += t.attention_batches;
             timing.attention_rows += t.attention_rows;
             timing.gpu_batches += t.gpu_batches;

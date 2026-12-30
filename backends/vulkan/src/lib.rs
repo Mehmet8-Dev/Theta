@@ -3,6 +3,8 @@ mod activation;
 #[cfg(target_os = "android")]
 mod android;
 mod attention;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod metal_memory;
 mod pages;
 mod pool;
 mod profile;
@@ -23,6 +25,7 @@ struct Vulkan {
     book: std::cell::RefCell<Option<profile::Book>>,
     driver: String,
     decoder: Option<activation::Decoder>,
+    shared_rdma: bool,
     reduction: Option<reduction::Reduction>,
     completion: std::cell::OnceCell<pool::Completion>,
     kv_pool: pool::Pool,
@@ -237,6 +240,7 @@ fn open_compute(index: usize, backend: wgpu::Backends, kind: &str) -> Result<Box
     }
     Ok(Box::new(Vulkan {
         decoder: None,
+        shared_rdma: false,
         reduction: None,
         completion: Default::default(),
         banks: Default::default(),
@@ -286,6 +290,14 @@ impl Backend for Vulkan {
         step: infer_backend::TensorStep<'_>,
     ) -> Result<infer_backend::TensorOutput> {
         self.run_tensor(step)
+    }
+    fn require_shared_decoder(&mut self) -> Result<()> {
+        anyhow::ensure!(
+            self.name.starts_with("metal:") && self.decoder.is_none(),
+            "direct Thunderbolt requires Metal with uninitialized decoder buffers"
+        );
+        self.shared_rdma = true;
+        Ok(())
     }
     fn configure_reduction(&mut self, width: usize) -> Result<bool> {
         self.reduction = reduction::Reduction::new(self, width)?;

@@ -16,6 +16,8 @@ struct State {
 
 pub(super) struct Ring {
     pub buffers: Vec<Buffer>,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    metal_regions: Vec<Arc<infer_transport::SharedRegion>>,
     #[cfg(target_os = "android")]
     allocations: Vec<Arc<super::android::Allocation>>,
     state: Arc<Mutex<State>>,
@@ -27,6 +29,8 @@ pub(super) struct Slot {
     pub bytes: u64,
     state: Arc<Mutex<State>>,
     mapped: bool,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    metal_region: Option<Arc<infer_transport::SharedRegion>>,
     pooled: Option<super::pool::Lease>,
     #[cfg(target_os = "android")]
     allocation: Option<Arc<super::android::Allocation>>,
@@ -67,9 +71,31 @@ impl Ring {
             .collect();
         Self {
             buffers,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            metal_regions: Vec::new(),
             #[cfg(target_os = "android")]
             allocations: Vec::new(),
             state: Default::default(),
+        }
+    }
+
+    pub fn metal_shared(device: &wgpu::Device, bytes: u64) -> Result<Self> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let pairs = (0..SLOTS)
+                .map(|_| super::metal_memory::import(device, bytes))
+                .collect::<Result<Vec<_>>>()?;
+            let (buffers, metal_regions) = pairs.into_iter().unzip();
+            Ok(Self {
+                buffers,
+                metal_regions,
+                state: Default::default(),
+            })
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            let _ = (device, bytes);
+            anyhow::bail!("Metal shared slots are unavailable on this platform")
         }
     }
 
@@ -102,6 +128,8 @@ impl Ring {
             bytes,
             state: self.state.clone(),
             mapped: false,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            metal_region: self.metal_regions.get(index).cloned(),
             pooled: None,
             #[cfg(target_os = "android")]
             allocation: self.allocations.get(index).cloned(),
@@ -121,6 +149,8 @@ impl Slot {
             bytes,
             state: Default::default(),
             mapped: false,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            metal_region: None,
             pooled: Some(lease),
             #[cfg(target_os = "android")]
             allocation: None,
@@ -130,20 +160,35 @@ impl Slot {
     pub fn external(&self) -> bool {
         #[cfg(target_os = "android")]
         return self.allocation.is_some();
-        #[cfg(not(target_os = "android"))]
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        return self.metal_region.is_some();
+        #[cfg(not(any(
+            target_os = "android",
+            all(target_os = "macos", target_arch = "aarch64")
+        )))]
         false
     }
 
-    #[cfg(target_os = "android")]
+    #[cfg(any(
+        target_os = "android",
+        all(target_os = "macos", target_arch = "aarch64")
+    ))]
+    fn host_pointer(&self) -> *mut f32 {
+        #[cfg(target_os = "android")]
+        // SAFETY: the ring lease retains and bounds the hardware allocation.
+        return unsafe { self.allocation.as_ref().unwrap().ptr(self.bytes) };
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        return self.metal_region.as_ref().unwrap().address().cast();
+    }
+
+    #[cfg(any(
+        target_os = "android",
+        all(target_os = "macos", target_arch = "aarch64")
+    ))]
     fn host_data(&self) -> &[f32] {
-        // SAFETY: only available through a completed read lease. The allocation
-        // is kept alive and the ring forbids writers until the final drop.
-        unsafe {
-            std::slice::from_raw_parts(
-                self.allocation.as_ref().unwrap().ptr(self.bytes),
-                self.bytes as usize / 4,
-            )
-        }
+        // SAFETY: only available through a completed read lease. The
+        // allocation stays alive and the ring forbids competing writers.
+        unsafe { std::slice::from_raw_parts(self.host_pointer(), self.bytes as usize / 4) }
     }
 
     pub fn host_barrier(&self, _encoder: &mut wgpu::CommandEncoder) {
@@ -207,17 +252,23 @@ impl AsRef<[f32]> for ReadView<'_> {
 }
 impl infer_backend::DecoderInput for Slot {
     fn hardware_buffer(&self) -> bool {
-        self.external()
+        #[cfg(target_os = "android")]
+        return self.external();
+        #[cfg(not(target_os = "android"))]
+        false
     }
     fn index(&self) -> usize {
         self.index
     }
     fn write(&mut self) -> Box<dyn AsMut<[f32]> + '_> {
-        #[cfg(target_os = "android")]
-        if let Some(a) = &self.allocation {
+        #[cfg(any(
+            target_os = "android",
+            all(target_os = "macos", target_arch = "aarch64")
+        ))]
+        if self.external() {
             // SAFETY: the exclusive write lease precedes command submission.
             return Box::new(unsafe {
-                std::slice::from_raw_parts_mut(a.ptr(self.bytes), self.bytes as usize / 4)
+                std::slice::from_raw_parts_mut(self.host_pointer(), self.bytes as usize / 4)
             });
         }
         Box::new(WriteView(
@@ -226,9 +277,15 @@ impl infer_backend::DecoderInput for Slot {
     }
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(
+    target_os = "android",
+    all(target_os = "macos", target_arch = "aarch64")
+))]
 struct HardwareBytes(Box<Slot>);
-#[cfg(target_os = "android")]
+#[cfg(any(
+    target_os = "android",
+    all(target_os = "macos", target_arch = "aarch64")
+))]
 impl AsRef<[u8]> for HardwareBytes {
     fn as_ref(&self) -> &[u8] {
         bytemuck::cast_slice(self.0.host_data())
@@ -248,7 +305,10 @@ impl AsRef<[u8]> for Frozen {
 
 impl infer_backend::DecoderRead for Slot {
     fn into_bytes(self: Box<Self>) -> infer_backend::Bytes {
-        #[cfg(target_os = "android")]
+        #[cfg(any(
+            target_os = "android",
+            all(target_os = "macos", target_arch = "aarch64")
+        ))]
         if self.external() {
             return infer_backend::Bytes::from_owner(HardwareBytes(self));
         }
@@ -261,7 +321,10 @@ impl infer_backend::DecoderRead for Slot {
         infer_backend::Bytes::from_owner(Frozen { view, _slot: slot })
     }
     fn read(&self) -> Box<dyn AsRef<[f32]> + '_> {
-        #[cfg(target_os = "android")]
+        #[cfg(any(
+            target_os = "android",
+            all(target_os = "macos", target_arch = "aarch64")
+        ))]
         if self.external() {
             return Box::new(self.host_data());
         }

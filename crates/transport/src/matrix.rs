@@ -161,7 +161,7 @@ pub(super) enum Fold<'a> {
 impl MatrixLink {
     /// Enable a dedicated FP32 two-rank RDMA data lane. The existing mTLS
     /// connection continues to carry lifecycle control and receive credits.
-    pub async fn enable_thunderbolt(&mut self, port: &str) -> Result<()> {
+    pub async fn enable_thunderbolt(&mut self, port: &str, direct: bool) -> Result<()> {
         let plan = self.transfer_plan();
         ensure!(
             plan.peers.len() == 2 && !self.compact() && self.rdma.is_none(),
@@ -172,22 +172,47 @@ impl MatrixLink {
         let capacity = (plan.payload_bytes as usize)
             .checked_add(72)
             .context("RDMA capacity overflow")?;
-        let (lane, local) = super::rdma::Lane::open(port, capacity, timeout)?;
-        self.send_control(peer, super::rdma::HELLO_TAG, &local)
+        let (lane, local) = super::rdma::Lane::open(port, capacity, timeout, direct)?;
+        let mut offer = [0; 33];
+        offer[..32].copy_from_slice(&local);
+        offer[32] = u8::from(direct);
+        self.send_control(peer, super::rdma::HELLO_TAG, &offer)
             .await?;
-        let mut remote = [0; 32];
+        let mut remote = [0; 33];
         self.control_exact(peer, super::rdma::HELLO_TAG, &mut remote)
             .await?;
-        lane.connect(&remote)?;
+        ensure!(remote[32] == offer[32], "Thunderbolt data modes disagree");
+        lane.connect(remote[..32].try_into()?)?;
         self.rdma = Some(lane);
         Ok(())
     }
 
     pub fn data_transport(&self) -> &'static str {
-        if self.rdma.is_some() {
-            "tb-rdma-staged"
+        match &self.rdma {
+            Some(lane) if lane.direct => "tb-rdma-direct",
+            Some(_) => "tb-rdma-staged",
+            None => "tcp-mtls",
+        }
+    }
+
+    /// Application payload bytes only. The direct tag describes the
+    /// forward pipeline edge; its return edge uses authenticated TCP.
+    pub fn rdma_bytes(&self) -> Option<[u64; 2]> {
+        use std::sync::atomic::Ordering;
+        self.rdma.as_ref().map(|lane| {
+            [
+                lane.sent.load(Ordering::Relaxed),
+                lane.received.load(Ordering::Relaxed),
+            ]
+        })
+    }
+
+    fn rdma_for(&self, step: u32, outgoing: bool) -> Option<&super::rdma::Lane> {
+        let lane = self.rdma.as_ref()?;
+        if !lane.direct || (step % 16 == 3 && (self.channel.plan.rank == 0) == outgoing) {
+            Some(lane)
         } else {
-            "tcp-mtls"
+            None
         }
     }
 
@@ -209,7 +234,17 @@ impl MatrixLink {
             credit == frame,
             "RDMA credit does not match the outgoing activation"
         );
-        transfer.send(&frame, bytes).await?;
+        if lane.direct {
+            transfer.send_direct(bytes).await?;
+            // One SGE in Apple's Verbs provider. Keep all metadata on the
+            // authenticated control lane so the GPU span is sent verbatim.
+            self.send_control(peer, super::rdma::RECEIPT_TAG, &frame)
+                .await?;
+        } else {
+            transfer.send(&frame, bytes).await?;
+        }
+        lane.sent
+            .fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
         self.stats.record(0, bytes.len() / 4, bytes.len());
         Ok(())
     }
@@ -343,7 +378,7 @@ impl MatrixLink {
             elements(p, step, shape)? == part.len() && part.iter().all(|v| v.is_finite()),
             "invalid contribution"
         );
-        if let Some(lane) = &self.rdma {
+        if let Some(lane) = self.rdma_for(step, true) {
             self.send_rdma(lane, peer, step, shape, bytemuck::cast_slice(part))
                 .await?;
             if let Some(accepted) = accepted {
@@ -861,7 +896,7 @@ impl MatrixLink {
                 .all(|b| f32::from_le_bytes(b.try_into().unwrap()).is_finite()),
             "invalid matrix value"
         );
-        if let Some(lane) = &self.rdma {
+        if let Some(lane) = self.rdma_for(step, true) {
             self.send_rdma(lane, peer, step, shape, &payload).await?;
             return Ok(None);
         }
@@ -924,7 +959,7 @@ impl MatrixLink {
         shape: [usize; 2],
         values: &[f32],
     ) -> Result<()> {
-        if let Some(lane) = &self.rdma {
+        if let Some(lane) = self.rdma_for(step, true) {
             return self
                 .send_rdma(lane, peer, step, shape, bytemuck::cast_slice(values))
                 .await;
@@ -1075,16 +1110,27 @@ impl MatrixLink {
         }
         let values = buffer.as_mut();
         ensure!(values.len() == n, "incorrect receive buffer size");
-        if let Some(lane) = &self.rdma {
+        if let Some(lane) = self.rdma_for(step, false) {
             let expected = header(p, peer, step, peer != 0, shape, 0, n);
             let mut frame = [0; 72];
-            let transfer = lane.begin_receive(frame.len() + n * 4).await?;
-            self.send_control(peer, super::rdma::CREDIT_TAG, &expected)
-                .await?;
             let start = Instant::now();
-            transfer
-                .receive(&mut frame, bytemuck::cast_slice_mut(values))
-                .await?;
+            if lane.direct {
+                let transfer = lane
+                    .begin_receive_direct(bytemuck::cast_slice_mut(values))
+                    .await?;
+                self.send_control(peer, super::rdma::CREDIT_TAG, &expected)
+                    .await?;
+                transfer.receive_direct(n * 4).await?;
+                self.control_exact(peer, super::rdma::RECEIPT_TAG, &mut frame)
+                    .await?;
+            } else {
+                let transfer = lane.begin_receive(frame.len() + n * 4).await?;
+                self.send_control(peer, super::rdma::CREDIT_TAG, &expected)
+                    .await?;
+                transfer
+                    .receive(&mut frame, bytemuck::cast_slice_mut(values))
+                    .await?;
+            }
             ensure!(
                 frame == expected && values.iter().all(|v| v.is_finite()),
                 "invalid Thunderbolt activation"
@@ -1108,6 +1154,8 @@ impl MatrixLink {
                     }
                 }
             }
+            lane.received
+                .fetch_add((n * 4) as u64, std::sync::atomic::Ordering::Relaxed);
             return Ok(buffer);
         }
         let mut stream = self

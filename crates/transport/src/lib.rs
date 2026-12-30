@@ -5,10 +5,12 @@ pub mod collective;
 mod frame;
 mod matrix;
 mod rdma;
+mod shared;
 use anyhow::{Context, Result, ensure};
 use futures_util::future::try_join_all;
 use infer_core::{MAX_PAYLOAD_BYTES, TransferPlan};
 pub use matrix::{MatrixLink, PeerPath};
+pub use shared::SharedRegion;
 mod tcp;
 use rustls::{
     RootCertStore,

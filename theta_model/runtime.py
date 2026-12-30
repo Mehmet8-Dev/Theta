@@ -205,6 +205,13 @@ class Group:
             check(len({rank.host for rank in self.macs}) == len(self.macs)
                   and not ipaddress.ip_address(self.hub).is_loopback,
                   "Use a reachable --hub IPv4 address and distinct Mac SSH hosts")
+        self.mac_ips = [ipaddress.IPv4Address(ip) for ip in getattr(args,"mac_ip",())]
+        if self.mac_ips:
+            check(len(self.mac_ips) == len(self.macs)
+                  and len({*self.mac_ips, ipaddress.IPv4Address(self.hub)}) == len(self.mac_ips) + 1
+                  and not any(ip.is_loopback or ip.is_multicast or ip.is_unspecified
+                              for ip in [*self.mac_ips, ipaddress.IPv4Address(self.hub)]),
+                  "Mac TCP addresses must be distinct, non-loopback IPv4 addresses")
         ane_bundle = getattr(args,"ane_bundle",None)
         if ane_bundle:
             import platform
@@ -227,6 +234,13 @@ class Group:
             check(not self.rdma_ports, "--rdma-port requires explicit --transport tb-rdma")
             check(not getattr(args,"rdma_tcp_recovery",False),
                   "--rdma-tcp-recovery requires explicit --transport tb-rdma")
+        self.rdma_direct = getattr(args,"rdma_direct",False)
+        if self.rdma_direct:
+            check(self.rdma_ports and not args.tensor and not args.hybrid and args.window == 1
+                  and not getattr(args,"also",()) and not getattr(args,"speculate",False)
+                  and getattr(args,"trace_position",None) is None
+                  and all(backend in ("metal","metal:0","metal:1") for backend in args.backends.split(",")),
+                  "--rdma-direct requires explicit Metal backends, one sequence and --window 1")
         check(all(s.strip() for s in args.android), "Empty Android serial")
         self.mobile_only = getattr(args, "android_only", False)
         self.usb_paths = {}
@@ -456,8 +470,11 @@ class Group:
         )
         self.devices = devices
         self.plan["generation"] = getattr(args,"generation",1)
+        if self.mac_ips:
+            self.plan["mac_ips"] = list(map(str, self.mac_ips))
         if self.rdma_ports:
             self.plan["rdma_ports"] = self.rdma_ports
+            self.plan["rdma_direct"] = self.rdma_direct
         if getattr(args,"ane_bundle",None):
             self.plan["ane_bundle"] = str(args.ane_bundle.resolve())
         self.tensor = self.plan["tensor"]
@@ -557,7 +574,8 @@ class Group:
         if getattr(args,"ane_bundle",None):
             check(self.ready[0].get("ane_plan_admitted"), "Core ML plan was not admitted")
         if self.rdma_ports:
-            check(all(s.get("data_transport") == "tb-rdma-staged" for s in self.ready),
+            expected = "tb-rdma-direct" if self.rdma_direct else "tb-rdma-staged"
+            check(all(s.get("data_transport") == expected for s in self.ready),
                   "Each rank must acknowledge its Thunderbolt data lane")
         if self.usb_peer:
             check(all(s.get("usb_bound") for s in self.ready), "Update all USB workers")
@@ -600,6 +618,8 @@ class Group:
 
     def generate(self, prompt, count, batch=(), admit=None, complete=None, *, replay_ids=None):
         check(self.valid, "Restart the group after a failed request")
+        check(not self.rdma_direct or (not batch and admit is None and complete is None),
+              "direct RDMA currently accepts one sequence")
         start = time.monotonic()
         ids = self.tokens.encode(prompt) if replay_ids is None else replay_ids
         check(0 < count and len(ids) + count <= self.spec["context"], "Request exceeds context")

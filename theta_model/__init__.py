@@ -37,10 +37,14 @@ def configure(commands):
             p.add_argument("--mac", action="append", default=[], metavar="SSH_HOST")
             p.add_argument("--transport", choices=("auto", "tcp", "tb-rdma"), default="auto",
                            help="tb-rdma opts in to unencrypted payloads on a trusted direct cable")
+            p.add_argument("--rdma-direct", action="store_true",
+                           help="Require common Verbs/Metal memory on the forward pipeline edge")
             p.add_argument("--rdma-tcp-recovery", action="store_true",
                            help="Rebuild a failed RDMA request from its confirmed prefix over mTLS TCP")
             p.add_argument("--rdma-port", action="append", default=[], metavar="RDMA_EN",
                            help="Thunderbolt Verbs port in rank order, including the coordinator")
+            p.add_argument("--mac-ip", action="append", default=[], metavar="IPV4",
+                           help="Bind and verify a control/TCP address for each Mac SSH worker")
             p.add_argument("--mac-stage", metavar="ABSOLUTE_PATH",
                            help="Installed Apple Silicon stage path on each Mac")
             p.add_argument("--android", action="append", default=[], metavar="SERIAL")

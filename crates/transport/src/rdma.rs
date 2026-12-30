@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use std::{
     sync::{
         Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -28,6 +28,15 @@ mod native {
         pub fn post_tx(&mut self, _: &[u8], _: &[u8]) -> Result<()> {
             match *self {}
         }
+        pub fn post_shared(&mut self, _: *const u8, _: usize, _: bool) -> Result<()> {
+            match *self {}
+        }
+        pub fn prepare_shared(&mut self) -> Result<()> {
+            match *self {}
+        }
+        pub fn quiesce(&mut self) -> bool {
+            match *self {}
+        }
         pub fn poll(&mut self) -> Result<(i32, usize)> {
             match *self {}
         }
@@ -41,6 +50,7 @@ const RX: i32 = 1;
 const TX: i32 = 2;
 pub(super) const CREDIT_TAG: u32 = 32;
 pub(super) const HELLO_TAG: u32 = 33;
+pub(super) const RECEIPT_TAG: u32 = 34;
 
 struct State {
     engine: native::Engine,
@@ -53,6 +63,9 @@ pub(super) struct Lane {
     rx: tokio::sync::Mutex<()>,
     tx: tokio::sync::Mutex<()>,
     timeout: Duration,
+    pub direct: bool,
+    pub sent: AtomicU64,
+    pub received: AtomicU64,
 }
 pub(super) struct Transfer<'a> {
     lane: &'a Lane,
@@ -63,18 +76,31 @@ impl Drop for Transfer<'_> {
     fn drop(&mut self) {
         if !self.finished {
             self.lane.failed.store(true, Ordering::Release);
+            if self.lane.direct && !self.lane.state.lock().unwrap().engine.quiesce() {
+                // A caller could reuse this GPU buffer as soon as its lease
+                // drops. Never continue if the driver cannot stop DMA.
+                std::process::abort();
+            }
         }
     }
 }
 
 impl Lane {
-    pub fn open(port: &str, capacity: usize, timeout: Duration) -> Result<(Self, [u8; 32])> {
+    pub fn open(
+        port: &str,
+        capacity: usize,
+        timeout: Duration,
+        direct: bool,
+    ) -> Result<(Self, [u8; 32])> {
         ensure!(
             port.strip_prefix("rdma_en")
                 .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())),
             "expected a Thunderbolt RDMA port such as rdma_en2"
         );
-        let (engine, info) = native::Engine::open(port, capacity)?;
+        let (mut engine, info) = native::Engine::open(port, capacity)?;
+        if direct {
+            engine.prepare_shared()?;
+        }
         Ok((
             Self {
                 state: Mutex::new(State {
@@ -86,6 +112,9 @@ impl Lane {
                 rx: Default::default(),
                 tx: Default::default(),
                 timeout,
+                direct,
+                sent: Default::default(),
+                received: Default::default(),
             },
             info,
         ))
@@ -98,6 +127,16 @@ impl Lane {
     pub async fn begin_receive(&self, len: usize) -> Result<Transfer<'_>> {
         let ticket = self.begin(&self.rx).await?;
         self.state.lock().unwrap().engine.post_rx(len)?;
+        Ok(ticket)
+    }
+
+    pub async fn begin_receive_direct<'a>(&'a self, buffer: &'a mut [u8]) -> Result<Transfer<'a>> {
+        let ticket = self.begin(&self.rx).await?;
+        self.state
+            .lock()
+            .unwrap()
+            .engine
+            .post_shared(buffer.as_ptr(), buffer.len(), true)?;
         Ok(ticket)
     }
 
@@ -161,6 +200,27 @@ impl Transfer<'_> {
             .engine
             .post_tx(header, bytes)?;
         self.lane.wait(TX).await?;
+        self.finished = true;
+        Ok(())
+    }
+
+    pub async fn send_direct(mut self, bytes: &[u8]) -> Result<()> {
+        self.lane
+            .state
+            .lock()
+            .unwrap()
+            .engine
+            .post_shared(bytes.as_ptr(), bytes.len(), false)?;
+        self.lane.wait(TX).await?;
+        self.finished = true;
+        Ok(())
+    }
+
+    pub async fn receive_direct(mut self, expected: usize) -> Result<()> {
+        ensure!(
+            self.lane.wait(RX).await? == expected,
+            "unexpected direct RDMA receive length"
+        );
         self.finished = true;
         Ok(())
     }

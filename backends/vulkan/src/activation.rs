@@ -128,7 +128,20 @@ impl Vulkan {
         let shared = d
             .features()
             .contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
-        let ring = Ring::new(d, (width * limit * 4) as u64, shared);
+        let bytes = (width * limit * 4) as u64;
+        let ring = if self.shared_rdma {
+            match Ring::metal_shared(d, bytes) {
+                Ok(ring) => ring,
+                Err(error) => {
+                    // Pop both error scopes before returning to the caller.
+                    let _ = pollster::block_on(d.pop_error_scope());
+                    let _ = pollster::block_on(d.pop_error_scope());
+                    return Err(error);
+                }
+            }
+        } else {
+            Ring::new(d, bytes, shared)
+        };
         let init = |contents: &[u8], usage| {
             d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: None,

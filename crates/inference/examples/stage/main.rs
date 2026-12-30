@@ -136,6 +136,7 @@ struct Profile {
     attention_rows: u64,
     batched_rows: u64,
     cpu_jobs: u64,
+    ane_jobs: u64,
     peak_lanes: usize,
     deferred: u64,
     gpu_wait: u128,
@@ -273,6 +274,7 @@ impl Stage {
         let kv_before = self.page_stats();
         let host_before = self.host_pool.stats();
         let before = link.map(MatrixLink::tcp_bytes).unwrap_or_default();
+        let rdma_before = link.and_then(MatrixLink::rdma_bytes);
         let mut timing = Profile::default();
         if self.plan.tensor {
             timing.rx = Some(vec![0.; self.plan.spec.dim]);
@@ -1033,6 +1035,10 @@ impl Stage {
             "trace":self.trace,"gpu_dispatch_ns":self.gpu_ns,"transfer_wait_ns":timing.network,"token_sync_ns":timing.sync,
             "tcp_bytes":tcp,"layers":timing.steps,"reduce":timing.reduce,"all_reduce":timing.all_reduce});
         if let Some(link) = link {
+            if let (Some(start), Some(end)) = (rdma_before, link.rdma_bytes()) {
+                report["rdma_bytes"] = json!([end[0] - start[0], end[1] - start[1]]);
+                report["data_transport"] = json!(link.data_transport());
+            }
             let [fp32, fp16, bf16, int8, bytes, raw] = link.activation_stats();
             report["activation_tx"] = json!({"fp32":fp32,"fp16":fp16,"bf16":bf16,"int8":int8,"bytes":bytes,"fp32_bytes":raw});
         }
@@ -1042,6 +1048,7 @@ impl Stage {
                     "sum_rounds":count-rounds,"clock":"coordinator"});
             }
         }
+        report["ane_jobs"] = json!(timing.ane_jobs);
         report["tcp_borrowed_tx"] = json!(timing.tcp_borrowed_tx);
         report["replicated_attention"] = json!(self.plan.replicated_attention());
         report["ack_with_seal"] = json!(sealed);
@@ -1204,7 +1211,9 @@ async fn main() -> Result<()> {
         let pool = Pool::new(infer_transport::required(&tp)?);
         let paths = &stage.plan.usb_paths;
         let mut hub = stage.plan.hub;
-        let mut bind = None;
+        let mut bind = rank
+            .checked_sub(1)
+            .and_then(|leaf| stage.plan.mac_ips.get(leaf).copied());
         if !paths.is_empty() {
             ensure!(
                 paths.len() == n - 1
@@ -1271,6 +1280,24 @@ async fn main() -> Result<()> {
             "unexpected USB socket route"
         );
     }
+    for (idx, leaf) in stage.plan.mac_ips.iter().enumerate() {
+        let peer = idx + 1;
+        let (peer, local, remote) = if rank == 0 {
+            (peer, stage.plan.hub.ip(), (*leaf).into())
+        } else if rank == peer {
+            (0, (*leaf).into(), stage.plan.hub.ip())
+        } else {
+            continue;
+        };
+        let path = link
+            .as_ref()
+            .context("missing Mac TCP control link")?
+            .peer_path(peer)?;
+        ensure!(
+            path.local == Some(local) && path.remote.ip() == remote,
+            "TCP path does not match the authorized Mac plan"
+        );
+    }
     if let Some(mode) = &stage.plan.activation {
         ensure!(stage.plan.split.is_empty(), "compact hybrid unsupported");
         link.as_mut()
@@ -1287,7 +1314,7 @@ async fn main() -> Result<()> {
             Duration::from_secs(30),
             link.as_mut()
                 .context("missing Thunderbolt control link")?
-                .enable_thunderbolt(port),
+                .enable_thunderbolt(port, stage.plan.rdma_direct),
         )
         .await??;
     }
@@ -1393,6 +1420,16 @@ async fn main() -> Result<()> {
                         && stage.plan.split.is_empty()
                         && (n <= 2 || stage.plan.direct))),
             "invalid stage request"
+        );
+        ensure!(
+            !stage.plan.rdma_direct
+                || (req.window == 1
+                    && req.pipeline_depth == 1
+                    && req.batch.is_empty()
+                    && !req.live
+                    && !req.speculate
+                    && req.trace_position.is_none()),
+            "direct RDMA requires one untraced sequence and window 1"
         );
         epoch = req.epoch;
         if let Some(conn) = link.as_mut() {

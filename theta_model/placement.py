@@ -214,6 +214,7 @@ class Adaptive:
         self.active.stack.close()
         last = None
         rdma_recovery = getattr(self.args, "rdma_tcp_recovery", False)
+        rdma_direct = getattr(self.args, "rdma_direct", False)
         for attempt in range(1, 4):
             if monotonic_ns() - started > 90_000_000_000:
                 break
@@ -222,6 +223,7 @@ class Adaptive:
             if rdma_recovery:
                 cfg.transport = "tcp"
                 cfg.rdma_port = []
+                cfg.rdma_direct = False
                 cfg.rdma_tcp_recovery = False
             if attempt > 1:
                 time.sleep(0.15 * attempt)
@@ -268,7 +270,10 @@ class Adaptive:
                 self.routes = [p.get("route") for p in group.inventory]
             self.setup_ns = monotonic_ns()-started
             if rdma_recovery:
-                row["recovery"].update(previous_transport="tb-rdma-staged", transport="tcp-mtls")
+                row["recovery"].update(
+                    previous_transport=("tb-rdma-direct" if rdma_direct
+                                        else "tb-rdma-staged"), transport="tcp-mtls",
+                )
             return row
         raise ConnectionError("Transport recovery exhausted without a safe placement") from last
 

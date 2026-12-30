@@ -43,6 +43,10 @@ pub struct Plan {
     #[serde(default)]
     pub rdma_ports: Vec<String>,
     #[serde(default)]
+    pub mac_ips: Vec<std::net::Ipv4Addr>,
+    #[serde(default)]
+    pub rdma_direct: bool,
+    #[serde(default)]
     pub usb_bridge: Option<[std::net::Ipv4Addr; 2]>,
     #[serde(default)]
     pub usb_paths: Vec<[std::net::Ipv4Addr; 2]>,
@@ -87,6 +91,34 @@ impl Plan {
     pub fn check(&self, rank: usize) -> Result<()> {
         let a = &self.spec;
         let n = self.weights.len();
+        if !self.mac_ips.is_empty() {
+            ensure!(
+                n >= 2 && self.mac_ips.len() == n - 1 && self.usb_paths.is_empty(),
+                "invalid Mac TCP address plan"
+            );
+            let mut addresses = std::collections::BTreeSet::new();
+            let std::net::IpAddr::V4(hub) = self.hub.ip() else {
+                anyhow::bail!("Mac TCP plans require an IPv4 hub");
+            };
+            for ip in std::iter::once(hub).chain(self.mac_ips.iter().copied()) {
+                ensure!(
+                    !ip.is_loopback()
+                        && !ip.is_multicast()
+                        && !ip.is_unspecified()
+                        && addresses.insert(ip),
+                    "unsafe or duplicate Mac TCP address"
+                );
+            }
+        }
+
+        ensure!(
+            !self.rdma_direct
+                || (!self.rdma_ports.is_empty()
+                    && !self.tensor
+                    && self.head_cut.is_none()
+                    && self.ane_bundle.is_none()),
+            "direct RDMA requires a two-rank resident Metal pipeline"
+        );
         ensure!(
             self.rdma_ports.is_empty()
                 || (cfg!(all(target_os = "macos", target_arch = "aarch64"))
@@ -586,6 +618,9 @@ impl Stage {
                 })
                 .collect(),
         );
+        if plan.rdma_direct {
+            device.require_shared_decoder()?;
+        }
         let mut resident_limit = 0;
         let tensor_candidate =
             plan.replicated_attention() && plan.reduce_block.is_none() && a.dim <= 4096;
@@ -662,6 +697,10 @@ impl Stage {
         }
         // Charge four batched TX and four local projection buffers plus eight
         // extra shared RX rows only on full-vector tensor plans.
+        ensure!(
+            !plan.rdma_direct || resident_limit > 0,
+            "the model could not be configured with shared Metal decoder slots"
+        );
         let gpu_reduction = plan.tensor
             && plan.weights.len() == 2
             && plan.reduce_block.is_none()

@@ -306,6 +306,11 @@ pub trait Backend: Send {
     ) -> Result<usize> {
         Ok(0)
     }
+    /// Require that resident activation slots can also be registered with
+    /// the transport. Unsupported adapters fail before admitting requests.
+    fn require_shared_decoder(&mut self) -> Result<()> {
+        anyhow::bail!("backend has no shared decoder buffers")
+    }
     fn decoder_wait(
         &self,
     ) -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>> {

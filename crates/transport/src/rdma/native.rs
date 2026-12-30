@@ -1,4 +1,6 @@
+use crate::SharedRegion;
 use anyhow::{Context, Result, ensure};
+use std::sync::Arc;
 use std::{
     ffi::{CString, c_char, c_void},
     ptr::NonNull,
@@ -6,7 +8,16 @@ use std::{
 
 unsafe extern "C" {
     fn theta_tb_open(name: *const c_char, size: usize, info: *mut u8) -> *mut c_void;
-    fn theta_tb_close(peer: *mut c_void);
+    fn theta_tb_close(peer: *mut c_void) -> i32;
+    fn theta_tb_quiesce(peer: *mut c_void) -> i32;
+    fn theta_tb_register(peer: *mut c_void, index: u32, addr: *mut u8, len: usize) -> i32;
+    fn theta_tb_post_shared(
+        peer: *mut c_void,
+        index: u32,
+        offset: usize,
+        len: usize,
+        receive: bool,
+    ) -> i32;
     fn theta_tb_connect(peer: *mut c_void, info: *const u8) -> i32;
     fn theta_tb_post_recv(peer: *mut c_void, len: usize) -> i32;
     fn theta_tb_post_send(
@@ -26,7 +37,7 @@ unsafe extern "C" {
     ) -> i32;
 }
 
-pub(super) struct Engine(NonNull<c_void>);
+pub(super) struct Engine(NonNull<c_void>, Vec<Arc<SharedRegion>>);
 
 // SAFETY: the owned Verbs handle can move between worker threads; it is never
 // used concurrently. The caller serializes every FFI operation via a mutex.
@@ -42,6 +53,7 @@ impl Engine {
             Self(
                 NonNull::new(peer)
                     .context("could not open active Thunderbolt Verbs port with IPv4 GID")?,
+                Vec::with_capacity(32),
             ),
             info,
         ))
@@ -78,6 +90,49 @@ impl Engine {
         );
         Ok(())
     }
+    pub fn post_shared(&mut self, address: *const u8, length: usize, receive: bool) -> Result<()> {
+        let (region, offset) = SharedRegion::locate(address, length)
+            .context("activation is not in a shareable Metal allocation")?;
+        let index = self
+            .1
+            .iter()
+            .position(|existing| Arc::ptr_eq(existing, &region))
+            .context("Metal span was not registered at admission")?;
+        // SAFETY: the range was checked against the owning registered allocation.
+        ensure!(
+            unsafe { theta_tb_post_shared(self.0.as_ptr(), index as u32, offset, length, receive) }
+                == 0,
+            "direct Metal RDMA submission failed"
+        );
+        Ok(())
+    }
+
+    pub fn prepare_shared(&mut self) -> Result<()> {
+        let regions = SharedRegion::active();
+        ensure!(
+            !regions.is_empty() && regions.len() <= 32,
+            "invalid number of Metal regions for RDMA"
+        );
+        for region in regions {
+            let index = self.1.len() as u32;
+            // SAFETY: the lane retains this region until deregistration.
+            let status = unsafe {
+                theta_tb_register(self.0.as_ptr(), index, region.address(), region.bytes())
+            };
+            ensure!(
+                status == 0,
+                "Metal region cannot be registered with Thunderbolt Verbs"
+            );
+            self.1.push(region);
+        }
+        Ok(())
+    }
+
+    pub fn quiesce(&mut self) -> bool {
+        // SAFETY: the mutex-owning lane exclusively owns the QP.
+        unsafe { theta_tb_quiesce(self.0.as_ptr()) == 0 }
+    }
+
     pub fn poll(&mut self) -> Result<(i32, usize)> {
         let mut n = 0;
         // SAFETY: the shim writes only one usize to n.
@@ -106,6 +161,9 @@ impl Engine {
 impl Drop for Engine {
     fn drop(&mut self) {
         // SAFETY: this is the sole owner of the QP and registered memory.
-        unsafe { theta_tb_close(self.0.as_ptr()) }
+        if unsafe { theta_tb_close(self.0.as_ptr()) } != 0 {
+            // An error means the driver may still reference these pages.
+            std::mem::forget(std::mem::take(&mut self.1));
+        }
     }
 }

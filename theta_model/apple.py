@@ -1,6 +1,7 @@
 """Read-only inventory for Apple stage placement and Thunderbolt validation."""
 import ipaddress
 import json
+import os
 import platform
 import re
 import shutil
@@ -13,7 +14,8 @@ def _run(*argv):
         return None
     try:
         return subprocess.check_output(
-            [program, *argv[1:]], text=True, stderr=subprocess.DEVNULL, timeout=8
+            [program, *argv[1:]], text=True, stderr=subprocess.DEVNULL, timeout=8,
+            env={**os.environ, "LC_ALL": "C"},
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -52,7 +54,10 @@ def capabilities(peer=None):
         return report
     raw = _run("system_profiler", "SPHardwareDataType", "SPDisplaysDataType", "-json")
     if raw:
-        data = json.loads(raw)
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            data = {}
         hardware = next(iter(data.get("SPHardwareDataType", [])), {})
         report["model"] = hardware.get("machine_model")
         report["chip"] = hardware.get("chip_type")
@@ -63,6 +68,7 @@ def capabilities(peer=None):
         ]
     memory = _run("sysctl", "-n", "hw.memsize")
     report["unified_memory_bytes"] = int(memory) if memory and memory.strip().isdigit() else None
+    report["sdk"] = (_run("xcrun", "--sdk", "macosx", "--show-sdk-version") or "").strip() or None
     report["rdma_ports"] = _rdma_ports(_run("ibv_devinfo"))
     version = tuple(int(n) for n in report["macos"].split(".")[:2] if n.isdigit())
     report["rdma_os_supported"] = version >= (26, 2)

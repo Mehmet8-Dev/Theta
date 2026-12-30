@@ -51,6 +51,10 @@ impl Ane {
         anyhow::bail!("Core ML helper requires Apple Silicon")
     }
 
+    pub fn layers(&self) -> &[usize] {
+        &self.contract.layers
+    }
+
     pub fn contains(&self, layer: usize) -> bool {
         self.contract.layers.binary_search(&layer).is_ok()
     }
@@ -68,7 +72,7 @@ impl Ane {
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         {
             let _ = output;
-            return Err(anyhow::anyhow!("Core ML helper unavailable"));
+            Err(anyhow::anyhow!("Core ML helper unavailable"))
         }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
