@@ -1,4 +1,5 @@
 //! F32 projections. Device resources never escape an implementation.
+pub mod profile;
 use anyhow::{Result, ensure};
 
 /// X[m,k] times W[n,k] transposed. Private dimensions protect device indexing.
@@ -39,6 +40,8 @@ impl<'a> Projection<'a> {
 pub struct DispatchStats {
     pub writes: u64,
     pub readback: u64,
+    /// Explicit device buffer copies, excluding timestamp instrumentation.
+    pub copy_bytes: u64,
     pub submits: u64,
     pub submit_ns: u64,
     pub wait_ns: u64,
@@ -64,11 +67,32 @@ pub type DeviceCache = Box<dyn std::any::Any + Send>;
 /// One GPU-resident projection row. Its lifetime pins the allocation while
 /// the corresponding host values are sent to the peer.
 pub type ReductionRow = Box<dyn std::any::Any + Send>;
+pub enum ProjectionValues {
+    Host(Vec<f32>),
+    Mapped(Box<dyn DecoderRead>),
+}
+impl ProjectionValues {
+    pub fn into_host(self) -> Vec<f32> {
+        match self {
+            Self::Host(v) => v,
+            Self::Mapped(slot) => {
+                let view = slot.read();
+                let values = view.as_ref().as_ref();
+                profile::count(|s| s.host_copy_bytes += std::mem::size_of_val(values) as u64);
+                values.to_vec()
+            }
+        }
+    }
+}
+
 pub type TensorProjection = std::pin::Pin<
-    Box<dyn std::future::Future<Output = Result<(Vec<f32>, Vec<ReductionRow>)>> + Send>,
+    Box<dyn std::future::Future<Output = Result<(ProjectionValues, Vec<ReductionRow>)>> + Send>,
 >;
 
+pub type MappedProjection =
+    std::pin::Pin<Box<dyn Future<Output = Result<Box<dyn DecoderRead>>> + Send>>;
 pub enum Pending {
+    Mapped(MappedProjection),
     Tensor(TensorProjection),
     Ready(Vec<f32>),
     Async(std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<f32>>> + Send>>),
@@ -77,14 +101,17 @@ impl Pending {
     pub fn immediate(self) -> Result<Vec<f32>> {
         match self {
             Self::Ready(v) => Ok(v),
-            Self::Async(_) | Self::Tensor(_) => anyhow::bail!("unexpected deferred projection"),
+            Self::Async(_) | Self::Tensor(_) | Self::Mapped(_) => {
+                anyhow::bail!("unexpected deferred projection")
+            }
         }
     }
     pub async fn complete(self) -> Result<Vec<f32>> {
         match self {
             Self::Ready(v) => Ok(v),
             Self::Async(f) => f.await,
-            Self::Tensor(f) => Ok(f.await?.0),
+            Self::Mapped(f) => Ok(ProjectionValues::Mapped(f.await?).into_host()),
+            Self::Tensor(f) => Ok(f.await?.0.into_host()),
         }
     }
 }
@@ -125,9 +152,14 @@ pub trait DecoderInput: std::any::Any + Send {
 
 pub use bytes::Bytes;
 /// A completed mapping stays pinned through retransmission and final release.
-pub trait DecoderRead: Send {
+pub trait DecoderRead: std::any::Any + Send {
     fn into_bytes(self: Box<Self>) -> Bytes;
     fn read(&self) -> Box<dyn AsRef<[f32]> + '_>;
+}
+
+pub enum Residual<'a> {
+    Host(&'a [f32]),
+    Mapped(Box<dyn DecoderRead>),
 }
 
 pub enum DecoderResult {
@@ -139,9 +171,10 @@ pub enum DecoderResult {
 pub type DecoderOutput =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<DecoderResult>> + Send>>;
 
-/// A single sequence owns its residual and rounded FFN contribution across QUIC.
+/// A single sequence owns its residual and rounded FFN contribution across TCP.
 pub enum TensorInput {
     Start(Vec<f32>),
+    Mapped(Box<dyn DecoderInput>),
     Continue {
         state: ReductionRow,
         peer: Box<dyn DecoderInput>,
@@ -161,11 +194,17 @@ pub enum TensorResult {
         tag: u8,
         data: Bytes,
     },
-    Complete(Vec<f32>),
+    Complete(Box<dyn DecoderRead>),
 }
 pub type TensorOutput =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<TensorResult>> + Send>>;
 pub trait Backend: Send {
+    fn driver(&self) -> &str {
+        self.name()
+    }
+    fn tensor_wait(&self) -> Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send>>> {
+        None
+    }
     fn configure_tensor_chain(&mut self, _format: &str) -> Result<bool> {
         Ok(false)
     }
@@ -184,7 +223,7 @@ pub trait Backend: Send {
         &mut self,
         _local: ReductionRow,
         _remote: Box<dyn DecoderInput>,
-        _residual: &[f32],
+        _residual: Residual<'_>,
         _mirror: Option<&[f32]>,
     ) -> Result<DecoderOutput> {
         anyhow::bail!("shared reduction unavailable")
@@ -241,6 +280,9 @@ pub trait Backend: Send {
     fn batch_limit(&self, _gate: usize, _down: usize) -> usize {
         1
     }
+    fn submit_ffn_rows(&mut self, _gate: usize, _down: usize, _rows: &[&[f32]]) -> Result<Pending> {
+        anyhow::bail!("unsupported disjoint FFN batch")
+    }
     fn submit_batch(
         &mut self,
         _gate: usize,
@@ -276,6 +318,9 @@ pub trait Backend: Send {
         Ok(None)
     }
     /// Greedy vocabulary projection. Equal scores choose the smaller global ID.
+    fn greedy_pair(&mut self, _slot: usize, _x: &[f32]) -> Result<Option<[u32; 2]>> {
+        Ok(None)
+    }
     fn greedy(&mut self, _slot: usize, _x: &[f32]) -> Result<Option<usize>> {
         Ok(None)
     }
