@@ -55,15 +55,26 @@ def tcp_route(peer, run):
         if "Device" in fields:
             hardware[fields["Device"]] = fields.get("Hardware Port", "")
     label = hardware.get(interface, "")
+    members = []
+    if interface and re.fullmatch(r"bridge\d+", interface):
+        members = re.findall(r"^\s*member:\s+(\S+)", run("ifconfig", interface) or "", re.MULTILINE)
+        if members and all(hardware.get(member, "").startswith("Thunderbolt") for member in members):
+            label = "Thunderbolt Bridge"
+        elif members and any(hardware.get(member, "").startswith("Thunderbolt") for member in members):
+            label = "Mixed bridge"
+        elif members:
+            label = hardware.get(members[0], "") if len(members) == 1 else "Bridge"
     if label.startswith("Thunderbolt"):
         kind = "thunderbolt_ip"
     elif "Ethernet" in label:
         kind = "ethernet"
     elif label == "Wi-Fi":
         kind = "wifi"
+    elif label == "Mixed bridge":
+        kind = "mixed_bridge"
     else:
         kind = "other" if interface else "unreachable"
-    return dict(peer=peer, interface=interface, hardware_port=label or None,
+    return dict(peer=peer, interface=interface, hardware_port=label or None, bridge_members=members,
                 gateway=route.get("gateway"), kind=kind,
                 thunderbolt_ip=kind == "thunderbolt_ip")
 

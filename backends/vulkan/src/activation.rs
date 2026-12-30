@@ -1,5 +1,5 @@
 //! A local decoder segment owns the residual stream until its final readback.
-//! The existing packed kernels use x/y as temporary projection storage.
+//! The matrix kernels use x/y as temporary projection storage.
 use super::{
     Usage, Vulkan,
     ring::{Ring, Slot},
@@ -14,6 +14,7 @@ struct Layer {
     output: usize,
     gate: BindGroup,
     gate_kind: u32,
+    separate_gate: bool,
     hidden: usize,
     down: usize,
     norms: [Vec<BindGroup>; 2],
@@ -86,11 +87,21 @@ impl Vulkan {
         let dim = width / heads;
         let mut limit = 4;
         for layer in layers {
-            let Some(&(k, n, kind, true, _)) = self.weights.get(layer.gate) else {
+            let Some(&(k, n, kind, gated, _)) = self.weights.get(layer.gate) else {
                 return Ok(0);
             };
+            let gate_limit = if let Some(up) = layer.up {
+                if gated
+                    || kind != 0
+                    || !matches!(self.weights.get(up), Some(&(a, b, 0, false, _)) if a == k && b == n)
+                {
+                    return Ok(0);
+                }
+                (65536 / k.max(n)).min(4)
+            } else {
+                self.batch_limit(layer.gate, layer.down)
+            };
             if k != width
-                || kind == 0
                 || n > 65535
                 || !matches!(self.weights.get(layer.down), Some((a,b,_,false,_)) if *a==n && *b==width)
                 || !matches!(self.weights.get(layer.output), Some((a,b,_,false,_)) if *a==width && *b==width)
@@ -103,7 +114,7 @@ impl Vulkan {
             }
             limit = limit
                 .min(self.attention_limit(&layer.qkv, layer.output, kv * dim, dim))
-                .min(self.batch_limit(layer.gate, layer.down));
+                .min(gate_limit);
         }
         // Existing projection limits use one as the unsupported sentinel.
         if limit < 2 {
@@ -183,8 +194,7 @@ impl Vulkan {
             let &(k, n, kind, false, _) = self.weights.get(slot)? else {
                 return None;
             };
-            (kind != 0
-                && k == width
+            (k == width
                 && n <= 65535
                 && values.len() == width
                 && values.iter().all(|v| v.is_finite()))
@@ -204,21 +214,25 @@ impl Vulkan {
                     bytemuck::cast_slice(&[n as u32, 1, k as u32, kind]),
                     Usage::UNIFORM,
                 );
-                let gate = bind(
-                    &self.packed,
-                    &[
-                        (0, &self.x),
-                        (1, &self.resident[layer.gate]),
-                        (2, &self.y),
-                        (3, &shape),
-                    ],
-                );
+                let mut buffers = Vec::from([
+                    (0, &self.x),
+                    (1, &self.resident[layer.gate]),
+                    (2, &self.y),
+                    (3, &shape),
+                ]);
+                let gate = if let Some(up) = layer.up {
+                    buffers.push((4, &self.resident[up]));
+                    bind(&self.dense_gate, &buffers)
+                } else {
+                    bind(&self.packed, &buffers)
+                };
                 let norms = layer.norms.map(norm);
                 Layer {
                     qkv: layer.qkv.clone(),
                     output: layer.output,
                     gate,
                     gate_kind: kind,
+                    separate_gate: layer.up.is_some(),
                     hidden: n,
                     down: layer.down,
                     norms,
@@ -318,7 +332,11 @@ impl Vulkan {
             count,
         );
         run("rms", &c.rms, &l.norms[1][index], count, 1);
-        let (gate, gate_rows) = self.projection_rows(l.gate_kind, count);
+        let (gate, gate_rows) = if l.separate_gate {
+            (&self.dense_gate, count)
+        } else {
+            self.projection_rows(l.gate_kind, count)
+        };
         run("gate_up", gate, &l.gate, l.hidden, gate_rows);
         let (down, down_rows) = self.projection_rows(self.weights[l.down].2, count);
         run(
@@ -397,7 +415,7 @@ impl Vulkan {
                 count,
             );
         }
-        // A local, unsharded packed head can consume the residual stream directly.
+        // A local, unsharded head can consume the residual stream directly.
         if let Some(head) = c
             .head
             .as_ref()

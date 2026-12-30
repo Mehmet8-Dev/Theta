@@ -22,7 +22,7 @@ def choose(model, spec, profiles, args):
     modes = ("single", "pipeline", "full", "ffn")
     mac = bool(getattr(args, "mac", ()))
     mac_ring = mac and getattr(args, "mac_topology", "star") == "ring"
-    if mac_ring:
+    if mac_ring or (mac and getattr(args, "transport", "auto") == "tb-rdma" and not args.tensor):
         modes = ("single", "pipeline")
     if args.tensor:
         modes = {"full":("full",), "ffn":("ffn",), "auto":("full","ffn"),

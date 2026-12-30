@@ -49,10 +49,19 @@ private func writeAll(_ buffer: UnsafeRawBufferPointer) throws {
                 MTLGPUFamily(rawValue: 1000 + index).map { device.supportsFamily($0) } ?? false
             }
             var metal4 = false
+            var metal4Queue = false
+            var metal4Compiler = false
             if #available(macOS 26.0, *) {
-                metal4 = MTLGPUFamily(rawValue: 5002).map { device.supportsFamily($0) } ?? false
+                metal4 = device.supportsFamily(.metal4)
+                if metal4 {
+                    metal4Queue = device.makeMTL4CommandQueue() != nil
+                    metal4Compiler = (try? device.makeCompiler(descriptor: MTL4CompilerDescriptor())) != nil
+                }
             }
             return ["name": device.name, "apple_families": families, "metal4": metal4,
+                    "metal4_queue_available": metal4Queue,
+                    "metal4_compiler_available": metal4Compiler,
+                    "gpu_neural_accelerator_family": families.contains(10),
                     "unified_memory": device.hasUnifiedMemory,
                     "working_set_bytes": device.recommendedMaxWorkingSetSize,
                     "max_buffer_bytes": device.maxBufferLength]

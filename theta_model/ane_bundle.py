@@ -10,15 +10,31 @@ from .plan import stage_files
 
 
 def package_digest(path):
-    digest = hashlib.sha256()
     check(path.is_dir() and not path.is_symlink(), "Missing Core ML package")
+    return _directory_digest(path)
+
+
+def _directory_digest(path):
+    digest = hashlib.sha256()
+    files = 0
     for entry in sorted(path.rglob("*")):
-        check(not entry.is_symlink(), "Core ML package contains a symbolic link")
+        check(not entry.is_symlink(), f"{path.name} contains a symbolic link")
         if entry.is_file():
             with entry.open("rb") as source:
                 digest.update(entry.relative_to(path).as_posix().encode() + b"\0")
                 digest.update(hashlib.file_digest(source, "sha256").digest())
+            files += 1
+    check(files > 0, f"{path.name} has no files")
     return digest.hexdigest()
+
+
+def trace_digest(path):
+    check(path.suffix == ".trace" and not path.is_symlink(), "Expected a local Instruments .trace")
+    if path.is_dir():
+        return _directory_digest(path)
+    check(path.is_file() and path.stat().st_size > 0, "Missing Instruments trace data")
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
 
 
 def accepted_bundle(bundle, evidence):
@@ -28,6 +44,7 @@ def accepted_bundle(bundle, evidence):
     trace = json.loads(evidence.read_text())
     manifest = (bundle / "manifest.json").read_bytes()
     contract = json.loads(manifest)
+    check(isinstance(trace, dict) and isinstance(contract, dict), "ANE acceptance requires JSON objects")
     hardware = (_run("sysctl", "-n", "hw.model") or "").strip()
     build = (_run("sw_vers", "-buildVersion") or "").strip()
     check(contract.get("version") == 2 and hardware and build
@@ -37,6 +54,13 @@ def accepted_bundle(bundle, evidence):
           and trace.get("layers") == contract.get("layers")
           and trace.get("accuracy_passed") is True and trace.get("gain_passed") is True,
           "ANE evidence does not cover this bundle, hardware, OS build and acceptance criteria")
+    filename = trace.get("trace_file")
+    check(isinstance(filename, str) and filename and not Path(filename).is_absolute(),
+          "ANE evidence requires a relative Instruments trace path")
+    trace_path = evidence.parent / filename
+    check(trace_path.resolve().is_relative_to(evidence.parent.resolve()),
+          "Keep the Instruments trace inside the acceptance record directory")
+    check(trace_digest(trace_path) == trace.get("trace_sha256"), "Instruments trace digest mismatch")
     check(all(package_digest(bundle / f"{layer}.mlpackage") == contract["packages"][str(layer)]
               for layer in contract["layers"]), "Core ML package digest mismatch")
 

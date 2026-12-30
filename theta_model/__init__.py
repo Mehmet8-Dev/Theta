@@ -17,6 +17,8 @@ def configure(commands):
     apple.add_argument("--peer", metavar="IPV4", help="Inspect the route to a peer")
     apple.add_argument("--rdma-port", metavar="RDMA_EN", help="Explain readiness of this local Verbs port")
     apple.add_argument("--helper", type=Path, help="Path to the packaged theta-ane inventory helper")
+    apple.add_argument("--trace-digest", type=Path, metavar="INSTRUMENTS_TRACE",
+                       help="Print the content digest for an ANE acceptance trace")
     ane = sub.add_parser("prepare-ane", help="Export a local Core ML FFN bundle")
     ane.add_argument("path", type=Path)
     ane.add_argument("output", type=Path)
@@ -154,6 +156,10 @@ def main(args, root, data, kit):
     if args.op == "apple":
         from .apple import capabilities
 
+        if args.trace_digest:
+            from .ane_bundle import trace_digest
+            print(json.dumps(dict(trace_sha256=trace_digest(args.trace_digest))))
+            return
         helper = args.helper
         if helper is None:
             packaged = root / "model" / "theta-ane"

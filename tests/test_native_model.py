@@ -14,7 +14,7 @@ from theta_model.plan import schedule, stage_files, tensor_layout, tensor_parts
 from theta_model.runtime import Group
 
 
-def fixture(path, dim=32, ffn=768, context=32):
+def fixture(path, dim=32, ffn=768, context=32, kind=0):
     fields = {
         "general.architecture": "llama",
         "llama.embedding_length": dim,
@@ -63,12 +63,13 @@ def fixture(path, dim=32, ffn=768, context=32):
     )
     data = bytearray()
     for key, shape in shapes.items():
+        dtype = kind if len(shape) > 1 else 0
         h += name_bytes(key + ".weight") + struct.pack(
-            "<I" + "Q" * len(shape) + "IQ", len(shape), *shape, 0, len(data)
+            "<I" + "Q" * len(shape) + "IQ", len(shape), *shape, dtype, len(data)
         )
         for i in range(shape[-1] if len(shape) > 1 else 1):
             value = 1.0 if len(shape) == 1 else (i + 1) * 0.003 if key == "token_embd" else 0.001
-            data.extend(struct.pack("<f", value) * shape[0])
+            data.extend(struct.pack("<e" if dtype == 1 else "<f", value) * shape[0])
     path.write_bytes(h + bytes(-len(h) % 32) + data)
 
 
@@ -99,6 +100,34 @@ class Native(unittest.TestCase):
         args.activation = "int8"
         with self.assertRaisesRegex(ValueError, "FP32"):
             Group(Path(__file__).resolve().parents[1], binary, None, self.model, args)
+
+    @unittest.skipUnless(
+        os.getenv("THETA_STAGE_BIN") and os.getenv("THETA_TEST_DENSE_GPU"),
+        "requires a stage executable and a Metal or Vulkan device",
+    )
+    def test_dense_resident_chain_matches_cpu_and_releases_kv(self):
+        repo = Path(__file__).resolve().parents[1]
+        binary = Path(os.environ["THETA_STAGE_BIN"]).resolve()
+        options = dict(ranks=1, android=[], hub="127.0.0.1", context=32,
+                       profile=None, memory="64", hybrid=False, window=4, apk=False)
+        for kind in (0, 1):
+            with self.subTest(kind=kind):
+                fixture(self.path, dim=256, ffn=384, kind=kind)
+                model = Model(self.path)
+                batch = [("aa", 2), ("a", 2)]
+                with Group(repo, binary, None, model, argparse.Namespace(**options, backends="cpu")) as g:
+                    cpu = g.generate("aaa", 3, batch)
+                gpu = argparse.Namespace(**options, backends=os.environ["THETA_TEST_DENSE_GPU"])
+                with Group(repo, binary, None, model, gpu) as g:
+                    self.assertGreater(g.ready[0]["pipeline_rows"], 0)
+                    for _ in range(2):
+                        row = g.generate("aaa", 3, batch)
+                        self.assertEqual(row["tokens"], cpu["tokens"])
+                        self.assertEqual(row["batch"], cpu["batch"])
+                        stats = row["profile"][0]
+                        self.assertGreater(stats["gpu_resident_layers"], 0)
+                        self.assertGreater(stats["gpu_resident_tokens"], 0)
+                        self.assertEqual(stats["kv_gpu_pages"]["live"], 0)
 
     @unittest.skipUnless(
         os.getenv("THETA_STAGE_BIN") and os.getenv("THETA_TEST_VULKAN"),

@@ -165,15 +165,17 @@ impl Plan {
         );
         if !self.rdma_edges.is_empty() {
             use std::collections::BTreeSet;
-            let expected: BTreeSet<_> = if self.replicated_attention() && !self.direct {
-                (1..n).map(|peer| (0, peer)).collect()
-            } else if !self.tensor && self.direct {
+            let expected: BTreeSet<_> = if !self.tensor && self.direct {
                 (0..n - 1)
                     .map(|rank| (rank, rank + 1))
                     .chain([(0, n - 1)])
                     .collect()
+            } else if (!self.tensor || self.replicated_attention()) && !self.direct {
+                (1..n).map(|peer| (0, peer)).collect()
             } else {
-                anyhow::bail!("multi-rank Thunderbolt requires an FFN star or pipeline ring");
+                anyhow::bail!(
+                    "multi-rank Thunderbolt requires an FFN star, pipeline star or pipeline ring"
+                );
             };
             let mut pairs = BTreeSet::new();
             let mut ports = BTreeSet::new();
@@ -298,7 +300,21 @@ struct Matrix {
     tile_rows: usize,
 }
 impl Matrix {
-    fn read(t: &Tensor, b: &mut Vec<u8>, dev: &mut dyn Backend, gpu: bool) -> Result<Self> {
+    fn dense_tile(dev: &dyn Backend, columns: usize, staging_bytes: usize) -> Result<usize> {
+        let rows = dev
+            .dense_stripe_rows(columns)
+            .min(infer_backend::dense_stripe_rows(columns).max(staging_bytes / 4 / columns));
+        ensure!(rows > 0, "dense matrix row exceeds device binding capacity");
+        Ok(rows)
+    }
+
+    fn read(
+        t: &Tensor,
+        b: &mut Vec<u8>,
+        dev: &mut dyn Backend,
+        gpu: bool,
+        staging_bytes: usize,
+    ) -> Result<Self> {
         let (k, n) = (t.cols, t.rows);
         let stride = packed::stride(t.kind, k)?;
         let mut tile_rows = n;
@@ -322,7 +338,7 @@ impl Matrix {
                 tile_rows: if gated { n / 2 } else { tile },
             });
         } else if gpu {
-            let tile = (4 * 1024 * 1024 / k).min(65536);
+            let tile = Self::dense_tile(dev, k, staging_bytes)?;
             tile_rows = tile;
             let mut slots = vec![];
             for block in b.chunks(tile * stride) {
@@ -598,7 +614,7 @@ impl Stage {
                     Ok(values)
                 };
                 let tile_rows = if on_gpu {
-                    (4 * 1024 * 1024 / k).min(65536)
+                    Matrix::dense_tile(device.as_ref(), k, budget.saturating_sub(used))?
                 } else {
                     n
                 };
@@ -634,13 +650,14 @@ impl Stage {
                 used = used.checked_add(bytes).context("overflow")?;
                 ensure!(used <= budget, "tied output budget exceeded");
                 uploads += bytes;
-                let head = Matrix::read(t, &mut b, device.as_mut(), true)?;
+                let head = Matrix::read(t, &mut b, device.as_mut(), true, 0)?;
                 ensure!(
                     weights.insert("output".into(), head).is_none(),
                     "duplicate output"
                 );
             }
-            let mat = Matrix::read(t, &mut b, device.as_mut(), on_gpu)?;
+            let staging_bytes = budget.saturating_sub(used).saturating_sub(bytes);
+            let mat = Matrix::read(t, &mut b, device.as_mut(), on_gpu, staging_bytes)?;
             ensure!(
                 weights.insert(t.name.clone(), mat).is_none(),
                 "duplicate tensor"
@@ -650,6 +667,43 @@ impl Stage {
             input.read(&mut [0])? == 0 && hex::encode(hash.finalize()) == plan.hashes[rank],
             "weight integrity failure"
         );
+        let layers = attention_layers.len();
+        // Charge the duplicate scales and four activation slots of up to four rows.
+        let decoder_extra = (2 * layers + 16) * a.dim * 4 + 16 * (1 + layers);
+        if shader_gpu && plan.weights.len() == 1 && a.tied && !weights.contains_key("output") {
+            let embedding = weights
+                .get("token_embd")
+                .context("missing tied embedding")?;
+            let values = embedding.n * embedding.k;
+            let bytes = values * 4;
+            // Keep the host lookup table and pin a separate head only when a
+            // single checked stripe and its upload staging fit the budget.
+            if embedding.n <= 65535
+                && embedding.n <= device.dense_stripe_rows(embedding.k)
+                && 2 * bytes + decoder_extra + a.dim * 4 <= budget.saturating_sub(used)
+            {
+                let slot = match &embedding.w {
+                    Weights::Dense(row) => Some(device.pin_rows(row, embedding.k)?),
+                    Weights::Packed(1, row) => {
+                        let mut dense = vec![0.; values];
+                        packed::unpack(1, row, &mut dense)?;
+                        Some(device.pin_rows(&dense, embedding.k)?)
+                    }
+                    _ => None,
+                };
+                if let Some(slot) = slot {
+                    let head = Matrix {
+                        n: embedding.n,
+                        k: embedding.k,
+                        w: Weights::Resident(vec![slot]),
+                        tile_rows: embedding.n,
+                    };
+                    weights.insert("output".into(), head);
+                    used += bytes;
+                    uploads += bytes;
+                }
+            }
+        }
         let batch_limits = Arc::new(
             (0..a.layers)
                 .map(|l| {
@@ -690,8 +744,7 @@ impl Stage {
                 plan.cuts[rank]..plan.cuts[rank + 1]
             };
             // Keep the host path available for traces and shared-sequence prefill.
-            // Charge the duplicate scales and four slots of up to four rows each.
-            let extra = (2 * range.len() + 16) * a.dim * 4 + 16 * (1 + range.len());
+            let extra = decoder_extra;
             if extra
                 + if tensor_candidate {
                     44 * a.dim * 4 + 80
@@ -713,10 +766,16 @@ impl Stage {
                             }
                             _ => None,
                         };
+                        let (gate, up) = if let Some(gate) = slot("ffn_swiglu") {
+                            (gate, None)
+                        } else {
+                            (slot("ffn_gate")?, Some(slot("ffn_up")?))
+                        };
                         Some(infer_backend::DecoderLayer {
                             qkv: qkv_slots(&weights, l)?,
                             output: slot("attn_output")?,
-                            gate: slot("ffn_swiglu")?,
+                            gate,
+                            up,
                             down: slot("ffn_down")?,
                             norms: [norm("attn_norm")?, norm("ffn_norm")?],
                         })

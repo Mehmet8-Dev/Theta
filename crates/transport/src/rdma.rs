@@ -79,9 +79,10 @@ pub struct Observation {
     pub completions: u64,
     pub host_copy_bytes: u64,
     pub last_shared_span: Option<SharedSpan>,
+    pub last_completion: Option<Instant>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SharedSpan {
     pub allocation: u64,
     pub offset: usize,
@@ -170,6 +171,7 @@ impl Lane {
             record.host_copy_bytes += bytes.len() as u64;
         }
         record.completions += 1;
+        record.last_completion = Some(Instant::now());
         Ok(())
     }
 

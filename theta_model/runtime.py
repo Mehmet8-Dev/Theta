@@ -262,11 +262,12 @@ class Group:
             else:
                 ranks = 1 + len(self.macs)
                 pinned = getattr(args, "pin_workers", None) == tuple(range(ranks))
-                ffn_star = args.tensor and args.tensor_sync == "ffn" and getattr(args, "optimize", False) and pinned
-                pipeline_ring = self.mac_ring and (not getattr(args, "optimize", False) or pinned)
-                check(not self.rdma_ports and (ffn_star or pipeline_ring),
-                      "Multi-rank RDMA needs a pipeline ring or an FFN star with all workers pinned")
-                self.rdma_edges = cable_edges(rdma_edges, ranks, ring=pipeline_ring)
+                optimize = getattr(args, "optimize", False)
+                ffn_star = args.tensor and args.tensor_sync == "ffn" and optimize and pinned
+                pipeline = not args.tensor and (not optimize or pinned)
+                check(not self.rdma_ports and (ffn_star or pipeline),
+                      "Multi-rank RDMA needs a fixed pipeline or an FFN star with all workers pinned")
+                self.rdma_edges = cable_edges(rdma_edges, ranks, ring=self.mac_ring)
         else:
             check(not (self.rdma_ports or rdma_edges),
                   "--rdma-port and --rdma-edge require explicit --transport tb-rdma")
@@ -414,6 +415,7 @@ class Group:
             fixed = self.n == 1 and names[i] != "auto" and not apps
             apple_local = (platform.system() == "Darwin" and platform.machine() == "arm64"
                            and not args.android and self.n == 1)
+            working_set = None
             if self.macs or (apple_local and names[i] == "auto"):
                 # Do not invoke the timing probe for Apple group admission.
                 probe = stage_probe(self.command(serial, d, ["identity", names[i]]))
@@ -421,6 +423,7 @@ class Group:
                     check(probe.get("thunderbolt_compiled") is True,
                           f"Rank {i} stage was built without Apple Thunderbolt Verbs")
                 names[i] = probe["backend"].split()[0]
+                working_set = probe.get("recommended_working_set_bytes")
                 gpu = not names[i].startswith("cpu:")
                 names[i] = names[i] if gpu else "cpu"
                 cost = 1
@@ -445,6 +448,8 @@ class Group:
                 network = wireless_rtt(serial, self.hub)
 
             profile = dict(gpu=gpu, ns=cost, network_ns=network, budget=mem[i], capacity=mem[i])
+            if working_set:
+                profile["recommended_working_set_bytes"] = working_set
             if self.mac_ips:
                 profile["route"] = ["mac-tcp", self.hub,
                                     self.hub if i == 0 else str(self.mac_ips[i-1])]
@@ -607,6 +612,8 @@ class Group:
         if self.macs:
             self.plan["tcp_topology"] = ("local" if self.n == 1 else "ring"
                                          if self.plan["direct"] else "star")
+            if not (self.plan["direct"] or self.tensor):
+                self.plan["pipeline_relays"] = [[rank, 0, rank + 1] for rank in range(1, self.n - 1)]
         raw = json.dumps(self.plan, separators=(",", ":"), allow_nan=False).encode()
         (root / "plan.json").write_bytes(raw)
         digest = hashlib.sha256(raw).hexdigest()
@@ -664,6 +671,8 @@ class Group:
         if self.macs:
             for stage in self.ready:
                 stage["tcp_topology"] = self.plan["tcp_topology"]
+            if self.plan.get("pipeline_relays"):
+                self.ready[0]["pipeline_relays"] = self.plan["pipeline_relays"]
         if self.usb_peer:
             check(all(s.get("usb_bound") for s in self.ready), "Update all USB workers")
         if activation != "fp32":

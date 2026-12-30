@@ -192,17 +192,10 @@ impl Vulkan {
                 return Ok(false);
             }
             for (&slot, rows) in op.slots.iter().zip(sizes) {
-                let (k, m, kind, gated, _) = self.weights.get(slot).context("invalid QKV slot")?;
-                if *kind == 0 {
-                    return Ok(false);
-                }
+                let (k, m, _, gated, _) = self.weights.get(slot).context("invalid QKV slot")?;
                 ensure!(*k == len && *m == rows && !gated, "invalid QKV shape");
             }
-            let (k, m, kind, gated, _) =
-                self.weights.get(op.output).context("invalid output slot")?;
-            if *kind == 0 {
-                return Ok(false);
-            }
+            let (k, m, _, gated, _) = self.weights.get(op.output).context("invalid output slot")?;
             ensure!(*k == n && *m == len && !gated, "invalid output shape");
             *cache = Some(Box::new(self.attention_state(op, geometry)?));
         }
@@ -537,6 +530,7 @@ mod tests {
             qkv: vec![dev.pin_quant(&identity(128, 384), 128, 8, false)?],
             output,
             gate: dev.pin_quant(&identity(128, 256), 128, 8, true)?,
+            up: None,
             down: output,
             norms: [&[1.; 128], &[1.; 128]],
         };
@@ -715,6 +709,7 @@ mod tests {
                 qkv,
                 output,
                 gate,
+                up: None,
                 down: output,
                 norms: [&[1.; 256]; 2],
             };
@@ -773,6 +768,7 @@ mod tests {
             qkv: vec![dev.pin_quant(&identity(128, 384), 128, 8, false)?],
             output,
             gate: dev.pin_quant(&identity(128, 256), 128, 8, true)?,
+            up: None,
             down: output,
             norms: [&[1.; 128]; 2],
         };
@@ -832,6 +828,64 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a physical Metal or Vulkan adapter"]
+    fn dense_decoder_applies_silu_only_to_the_gate_projection() -> Result<()> {
+        use infer_backend::{DecoderLayer, DecoderResult, DecoderRow};
+        let mut dev = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            crate::open_metal(0)?
+        } else {
+            crate::open(0)?
+        };
+        dev.set_kv_context(16);
+        let diagonal = |rows, coefficient| {
+            (0..128 * rows)
+                .map(|i| {
+                    if i / 128 % 128 == i % 128 {
+                        coefficient
+                    } else {
+                        0.
+                    }
+                })
+                .collect::<Vec<f32>>()
+        };
+        let identity = dev.pin_rows(&diagonal(128, 1.), 128)?;
+        let layer = DecoderLayer {
+            qkv: vec![dev.pin_rows(&diagonal(384, 1.), 128)?],
+            output: identity,
+            gate: dev.pin_rows(&diagonal(128, 0.5), 128)?,
+            up: Some(dev.pin_rows(&diagonal(128, 2.), 128)?),
+            down: identity,
+            norms: [&[1.; 128]; 2],
+        };
+        let eps = 1e-5;
+        assert_eq!(dev.configure_decoder(&[layer], 2, 2, 10000., eps, None)?, 4);
+        let mut cache = None;
+        let x: Vec<_> = (0..128).map(|i| (i as f32 - 55.) / 32.).collect();
+        let rms = |row: &[f32]| (row.iter().map(|v| v * v).sum::<f32>() / 128. + eps).sqrt();
+        let scale = rms(&x);
+        let residual: Vec<_> = x.iter().map(|v| v + v / scale).collect();
+        let scale = rms(&residual);
+        let row = DecoderRow {
+            input: x,
+            pos: 0,
+            capacity: 4,
+            caches: vec![&mut cache],
+        };
+        let DecoderResult::Activations(outputs) =
+            pollster::block_on(dev.submit_decoder(vec![row], false)?)?
+        else {
+            anyhow::bail!("missing dense activation");
+        };
+        for (&actual, residual) in outputs[0].iter().zip(residual) {
+            let hidden = residual / scale;
+            let gate = 0.5 * hidden;
+            let expected = residual + gate / (1. + (-gate).exp()) * (2. * hidden);
+            assert!((actual - expected).abs() < 2e-5 * (1. + expected.abs()));
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires a physical Vulkan adapter"]
     fn resident_chain_matches_two_cpu_blocks_and_reuses_rows() -> Result<()> {
         use infer_backend::{DecoderLayer, DecoderRow};
@@ -849,6 +903,7 @@ mod tests {
                 qkv: vec![dev.pin_quant(&identity(128, 384), 128, 8, false)?],
                 output,
                 gate: dev.pin_quant(&identity(128, 256), 128, 8, true)?,
+                up: None,
                 down: output,
                 norms: [&pair[0], &pair[1]],
             });

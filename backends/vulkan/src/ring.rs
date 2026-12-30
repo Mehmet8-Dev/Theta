@@ -260,6 +260,10 @@ impl infer_backend::DecoderInput for Slot {
     fn index(&self) -> usize {
         self.index
     }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn metal_allocation(&self) -> Option<u64> {
+        self.metal_region.as_ref().map(|region| region.id())
+    }
     fn write(&mut self) -> Box<dyn AsMut<[f32]> + '_> {
         #[cfg(any(
             target_os = "android",
@@ -304,6 +308,11 @@ impl AsRef<[u8]> for Frozen {
 }
 
 impl infer_backend::DecoderRead for Slot {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn metal_allocation(&self) -> Option<u64> {
+        infer_backend::DecoderInput::metal_allocation(self)
+    }
+
     fn into_bytes(self: Box<Self>) -> infer_backend::Bytes {
         #[cfg(any(
             target_os = "android",

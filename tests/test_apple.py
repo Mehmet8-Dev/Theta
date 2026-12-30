@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from tests.test_groups import options
 from tests.test_native_model import fixture
-from theta_model.ane_bundle import accepted_bundle, package_digest
+from theta_model.ane_bundle import accepted_bundle, package_digest, trace_digest
 from theta_model.apple import _rdma_ports, cable_edges, capabilities, rdma_status, tcp_route
 from theta_model.gguf import Model
 from theta_model.mac_rank import MacRank
@@ -62,7 +62,20 @@ hca_id: rdma_en6
         self.assertEqual(rdma_status("rdma_en4", mac), "port_missing")
         self.assertEqual(rdma_status("rdma_en2", lambda *_: "26.1"), "macos_26_2_required")
 
-    def test_ane_evidence_rejects_a_replaced_package(self):
+    def test_bridge_route_requires_only_thunderbolt_member_ports(self):
+        def route(members):
+            return tcp_route("192.0.2.2", lambda cmd, *_: {
+                "route": "interface: bridge0\n",
+                "networksetup": "Hardware Port: Thunderbolt 1\nDevice: en2\n\n"
+                                "Hardware Port: Ethernet\nDevice: en0\n",
+                "ifconfig": "".join(f"\tmember: {interface} flags=3\n" for interface in members),
+            }[cmd])
+
+        self.assertEqual(route(["en2"])["kind"], "thunderbolt_ip")
+        self.assertEqual(route(["en2", "en0"])["kind"], "mixed_bridge")
+        self.assertEqual(route(["en0"])["kind"], "ethernet")
+
+    def test_ane_evidence_rejects_a_replaced_package_or_instruments_trace(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             package = root / "1.mlpackage"
@@ -71,16 +84,25 @@ hca_id: rdma_en6
             weights.write_bytes(b"original")
             manifest = json.dumps(dict(version=2, layers=[1], packages={"1": package_digest(package)}))
             (root / "manifest.json").write_text(manifest)
+            trace = root / "run.trace"
+            trace.mkdir()
+            sample = trace / "data"
+            sample.write_bytes(b"original trace")
             evidence = root / "evidence.json"
             evidence.write_text(json.dumps(dict(
                 bundle_sha256=hashlib.sha256(manifest.encode()).hexdigest(),
                 hardware="Mac16,9", os_build="25C56", observed_device="ane",
                 layers=[1], accuracy_passed=True, gain_passed=True,
+                trace_file=trace.name, trace_sha256=trace_digest(trace),
             )))
             with patch("theta_model.apple._run", side_effect=lambda cmd, *_: {
                 "sysctl": "Mac16,9", "sw_vers": "25C56",
             }[cmd]):
                 accepted_bundle(root, evidence)
+                sample.write_bytes(b"replaced trace")
+                with self.assertRaisesRegex(ValueError, "Instruments trace digest mismatch"):
+                    accepted_bundle(root, evidence)
+                sample.write_bytes(b"original trace")
                 weights.write_bytes(b"replacement")
                 with self.assertRaisesRegex(ValueError, "digest mismatch"):
                     accepted_bundle(root, evidence)
@@ -95,6 +117,26 @@ hca_id: rdma_en6
             cable_edges(ring[:-1], 4, ring=True)
         with self.assertRaisesRegex(ValueError, "duplicate RDMA cable or port"):
             cable_edges(ring[:-1] + ["0:rdma_en1,3:rdma_en7"], 4, ring=True)
+
+    def test_rdma_pipeline_can_relay_between_workers_on_a_cable_star(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            gguf = root / "fixture.gguf"
+            fixture(gguf)
+            args = options("run", "--mac", "studio-a.local", "--mac", "studio-b.local",
+                           "--hub", "192.0.2.1", "--mac-ip", "192.0.2.2", "--mac-ip", "192.0.2.3",
+                           "--mac-stage", "/opt/theta/model/stage", "--transport", "tb-rdma",
+                           "--rdma-edge", "0:rdma_en1,1:rdma_en2", "--rdma-edge", "0:rdma_en3,2:rdma_en2")
+            with (patch("theta_model.runtime.platform.system", return_value="Darwin"),
+                  patch("theta_model.runtime.platform.machine", return_value="arm64")):
+                group = Group(root, root / "stage", None, Model(gguf), args)
+                self.assertEqual(group.rdma_edges, [
+                    ((0, "rdma_en1"), (1, "rdma_en2")),
+                    ((0, "rdma_en3"), (2, "rdma_en2")),
+                ])
+                args.mac_topology = "ring"
+                with self.assertRaisesRegex(ValueError, r"Missing direct Thunderbolt edges: \[\(1, 2\)\]"):
+                    Group(root, root / "stage", None, Model(gguf), args)
 
     def test_mac_addresses_are_unique_and_rdma_is_opt_in(self):
         with tempfile.TemporaryDirectory() as directory:

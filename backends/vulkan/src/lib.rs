@@ -41,6 +41,7 @@ struct Vulkan {
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipeline: wgpu::ComputePipeline,
+    dense_gate: wgpu::ComputePipeline,
     packed: wgpu::ComputePipeline,
     pairs: wgpu::ComputePipeline,
     q4: wgpu::ComputePipeline,
@@ -113,20 +114,12 @@ fn open_compute(index: usize, backend: wgpu::Backends, kind: &str) -> Result<Box
     #[cfg(not(target_os = "android"))]
     let (device, queue) = standard()?;
     device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let module = device.create_shader_module(wgpu::include_wgsl!("project.wgsl"));
-    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some("Theta F32 projection"),
-        layout: None,
-        module: &module,
-        entry_point: Some("project"),
-        compilation_options: Default::default(),
-        cache: None,
-    });
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("Theta packed"),
         source: wgpu::ShaderSource::Wgsl(
             concat!(
                 include_str!("packed.wgsl"),
+                include_str!("dense_gate.wgsl"),
                 "\nfn publish(i:u32,v:f32) { y[i]=v; }"
             )
             .into(),
@@ -135,7 +128,7 @@ fn open_compute(index: usize, backend: wgpu::Backends, kind: &str) -> Result<Box
     // Both kernels consume exactly the same resident weight bindings.
     // A separate entry keeps single-row register use and dispatch unchanged.
     let bindings = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("packed matrix bindings"),
+        label: Some("matrix projection bindings"),
         entries: &std::array::from_fn::<_, 4, _>(|i| wgpu::BindGroupLayoutEntry {
             binding: i as u32,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -170,6 +163,22 @@ fn open_compute(index: usize, backend: wgpu::Backends, kind: &str) -> Result<Box
     let pairs = projection("packed_pairs");
     let q4 = projection("packed_q4");
     let q6 = projection("packed_q6");
+    let dense_gate = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("Theta dense SwiGLU"),
+        layout: None,
+        module: &module,
+        entry_point: Some("dense_gate"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("Theta F32 projection"),
+        layout: Some(&layout),
+        module: &device.create_shader_module(wgpu::include_wgsl!("project.wgsl")),
+        entry_point: Some("project"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
     let attention = attention::Pipelines::new(&device);
     let greedy = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some("Theta greedy projection"),
@@ -247,6 +256,7 @@ fn open_compute(index: usize, backend: wgpu::Backends, kind: &str) -> Result<Box
         return Err(e.into());
     }
     Ok(Box::new(Vulkan {
+        dense_gate,
         decoder: None,
         shared_rdma: false,
         reduction: None,
@@ -404,7 +414,7 @@ impl Backend for Vulkan {
     fn greedy_pair(&mut self, slot: usize, x: &[f32]) -> Result<Option<[u32; 2]>> {
         let (k, n, kind, gated, group) =
             self.weights.get(slot).context("invalid vocabulary slot")?;
-        if *kind == 0 || *n > 32768 || *k > 32768 {
+        if *n > 32768 || *k > 32768 {
             return Ok(None);
         }
         anyhow::ensure!(
@@ -442,8 +452,21 @@ impl Backend for Vulkan {
             .replace(self.stats.get().map(|_| DispatchStats::default()))
     }
     fn pin_rows(&mut self, w: &[f32], k: usize) -> Result<usize> {
-        let n = infer_backend::stripe(w, k)?;
+        let n = infer_backend::stripe_with_row_limit(w, k, self.dense_stripe_rows(k))?;
         self.store(bytemuck::cast_slice(w), k, n, 0, false)
+    }
+    fn dense_stripe_rows(&self, columns: usize) -> usize {
+        if !self.name.starts_with("metal:") {
+            return infer_backend::dense_stripe_rows(columns);
+        }
+        let limits = self.device.limits();
+        let bytes = limits
+            .max_buffer_size
+            .min(limits.max_storage_buffer_binding_size.into());
+        (bytes as usize / 4)
+            .checked_div(columns)
+            .unwrap_or(0)
+            .min(65535)
     }
     fn pin_quant(&mut self, b: &[u8], k: usize, kind: u32, gated: bool) -> Result<usize> {
         let n = infer_backend::quant_rows(b.len(), k, kind, gated)?;
@@ -461,11 +484,10 @@ impl Backend for Vulkan {
         self.store(b, k, n, kind, gated)
     }
     fn attention_limit(&self, qkv: &[usize], out: usize, width: usize, dim: usize) -> usize {
-        let Some(&(local, output, out_kind, false, _)) = self.weights.get(out) else {
+        let Some(&(local, output, _, false, _)) = self.weights.get(out) else {
             return 1;
         };
-        if out_kind == 0
-            || !matches!(dim, 64 | 128)
+        if !matches!(dim, 64 | 128)
             || !(1..=65536).contains(&width)
             || !(1..=2048).contains(&self.banks.context)
             || self.banks.context * width * 8
@@ -475,8 +497,8 @@ impl Backend for Vulkan {
         }
         let stride = local + 2 * width;
         let valid = |slot: usize, rows: usize| {
-            matches!(self.weights.get(slot), Some(&(k, n, kind, false, _))
-                if k == output && n == rows && kind != 0)
+            matches!(self.weights.get(slot), Some(&(k, n, _, false, _))
+                if k == output && n == rows)
         };
         let supported = match qkv {
             [all] => valid(*all, stride),
@@ -576,6 +598,17 @@ impl Backend for Vulkan {
     fn driver(&self) -> &str {
         &self.driver
     }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn recommended_working_set_bytes(&self) -> Option<u64> {
+        // SAFETY: this only queries an immutable property of the Metal device.
+        unsafe {
+            self.device.as_hal::<wgpu::hal::api::Metal, _, _>(|hal| {
+                hal.map(|metal| metal.raw_device().lock().recommended_max_working_set_size())
+                    .filter(|&bytes| bytes != 0)
+            })
+        }
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
@@ -631,7 +664,7 @@ impl Vulkan {
     fn best_row(&self, slot: usize, x: &[f32], score: bool) -> Result<Option<(usize, f32)>> {
         let (k, n, kind, gated, group) =
             self.weights.get(slot).context("invalid vocabulary slot")?;
-        if *kind == 0 {
+        if *n > 65535 {
             return Ok(None);
         }
         anyhow::ensure!(
@@ -744,7 +777,8 @@ impl Vulkan {
         {
             let mut pass = encoder.begin_compute_pass(&pass_desc(true, next.is_none()));
             let (pipe, groups) = self.projection_rows(args[3], batch as usize);
-            pass.set_pipeline(if args[3] >= 6 { pipe } else { &self.pipeline });
+            let row_kernel = args[3] >= 6 || next.is_some();
+            pass.set_pipeline(if row_kernel { pipe } else { &self.pipeline });
             pass.set_bind_group(0, group, &[]);
             let label = match next {
                 Some(Tail::Down(..)) => "gate_up",
@@ -753,7 +787,7 @@ impl Vulkan {
             };
             self.mark(&mut pass, Some((label, args[0] as usize)));
             pass.dispatch_workgroups(
-                if args[3] >= 6 {
+                if row_kernel {
                     args[0]
                 } else {
                     infer_backend::threads(args[0], args[3]).div_ceil(64)
@@ -886,16 +920,11 @@ impl Vulkan {
             .collect();
         let group = d.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
-            layout: &if kind == 0 {
-                &self.pipeline
-            } else {
-                &self.packed
-            }
-            .get_bind_group_layout(0),
+            layout: &self.packed.get_bind_group_layout(0),
             entries: &entries,
         });
         let mut output_shape = None;
-        let reverse = if kind != 0 && !gated {
+        let reverse = if !gated {
             let shape = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("Theta down shape"),
                 contents: bytemuck::cast_slice(&[n as u32, 0, k as u32, kind]),

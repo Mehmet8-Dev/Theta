@@ -135,12 +135,14 @@ pub struct PageStats {
     pub reused: u64,
     pub alloc_ns: u64,
 }
-/// Immutable packed projection handles and the two host RMSNorm scales.
+/// Immutable projection handles and the two host RMSNorm scales.
 pub struct DecoderLayer<'a> {
     /// One fused slot or three independent Q, K and V slots, in that order.
     pub qkv: Vec<usize>,
     pub output: usize,
+    /// The packed SwiGLU handle or the independent dense gate handle.
     pub gate: usize,
+    pub up: Option<usize>,
     pub down: usize,
     pub norms: [&'a [f32]; 2],
 }
@@ -194,6 +196,9 @@ pub trait DecoderInput: std::any::Any + Send {
     fn hardware_buffer(&self) -> bool {
         false
     }
+    fn metal_allocation(&self) -> Option<u64> {
+        None
+    }
     fn index(&self) -> usize;
     fn write(&mut self) -> Box<dyn AsMut<[f32]> + '_>;
 }
@@ -201,6 +206,9 @@ pub trait DecoderInput: std::any::Any + Send {
 pub use bytes::Bytes;
 /// A completed mapping stays pinned through retransmission and final release.
 pub trait DecoderRead: std::any::Any + Send {
+    fn metal_allocation(&self) -> Option<u64> {
+        None
+    }
     fn into_bytes(self: Box<Self>) -> Bytes;
     fn read(&self) -> Box<dyn AsRef<[f32]> + '_>;
 }
@@ -249,6 +257,9 @@ pub type TensorOutput =
 pub trait Backend: Send {
     fn driver(&self) -> &str {
         self.name()
+    }
+    fn recommended_working_set_bytes(&self) -> Option<u64> {
+        None
     }
     fn tensor_wait(&self) -> Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send>>> {
         None
@@ -428,6 +439,9 @@ pub trait Backend: Send {
     fn pin_rows(&mut self, _w: &[f32], _k: usize) -> Result<usize> {
         anyhow::bail!("resident weights unavailable")
     }
+    fn dense_stripe_rows(&self, columns: usize) -> usize {
+        dense_stripe_rows(columns)
+    }
     /// Packed GGUF rows, optionally gate rows followed by matching up rows.
     fn pin_quant(&mut self, _bytes: &[u8], _k: usize, _kind: u32, _gated: bool) -> Result<usize> {
         anyhow::bail!("packed weights unavailable")
@@ -582,14 +596,24 @@ mod kernel_tests {
     }
 }
 
-/// One bounded matrix stripe, valid on both GPU adapters.
+/// Default upload bound used by backends that retain the baseline staging size.
+pub fn dense_stripe_rows(columns: usize) -> usize {
+    (4usize * 1024 * 1024)
+        .checked_div(columns)
+        .unwrap_or(0)
+        .min(65536)
+}
+
 pub fn stripe(w: &[f32], k: usize) -> Result<usize> {
+    stripe_with_row_limit(w, k, dense_stripe_rows(k))
+}
+
+pub fn stripe_with_row_limit(w: &[f32], k: usize, max_rows: usize) -> Result<usize> {
     ensure!(
         (1..=65536).contains(&k)
             && !w.is_empty()
             && w.len() % k == 0
-            && w.len() <= 4 * 1024 * 1024
-            && w.len() / k <= 65536
+            && w.len() / k <= max_rows
             && w.iter().all(|x| x.is_finite()),
         "invalid resident matrix"
     );

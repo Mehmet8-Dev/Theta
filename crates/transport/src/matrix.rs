@@ -12,7 +12,7 @@ use std::{collections::BTreeMap, time::Instant};
 
 const CHUNK: usize = 4096; // F32 elements
 pub struct MatrixLink {
-    relay: tokio::sync::Mutex<Vec<u8>>,
+    relay: tokio::sync::Mutex<Vec<f32>>,
     pub(super) partial: tokio::sync::Mutex<Vec<f32>>,
     mode: Mode,
     stats: activation::Stats,
@@ -1027,8 +1027,8 @@ impl MatrixLink {
         Ok(())
     }
 
-    /// Authenticate every block and FIN before forwarding any payload.
-    /// Reuse a bounded receive slot until the final outgoing write completes.
+    /// Verify a complete incoming activation before forwarding it on the
+    /// next lane. Hold the bounded relay slot through the outgoing completion.
     pub async fn relay_f32(
         &self,
         source: usize,
@@ -1045,45 +1045,11 @@ impl MatrixLink {
         let n = elements(p, rx_step, shape)?;
         elements(p, tx_step, shape)?;
         let dest = self.peers.get(&target).context("unknown relay target")?;
-        let mut rx = self
-            .peers
-            .get(&source)
-            .context("unknown relay source")?
-            .accept_uni()
-            .await?;
         let mut payload = self.relay.lock().await;
-        payload.resize(n * 4, 0);
-        for (index, start) in (0..n).step_by(self.block).enumerate() {
-            let len = self.block.min(n - start);
-            let mut h = [0; 72];
-            rx.read_exact(&mut h).await?;
-            ensure!(
-                h == header(p, source, rx_step, true, shape, index, len),
-                "wrong relay frame"
-            );
-            let block = &mut payload[start * 4..(start + len) * 4];
-            rx.read_exact(block).await?;
-            ensure!(
-                block
-                    .chunks_exact(4)
-                    .all(|b| f32::from_le_bytes(b.try_into().unwrap()).is_finite()),
-                "invalid relay value"
-            );
-        }
-        ensure!(
-            rx.read_chunk(1, true).await?.is_none(),
-            "trailing relay data"
-        );
-        let mut stream = dest.open_uni().await?;
-        for (index, start) in (0..n).step_by(self.block).enumerate() {
-            let len = self.block.min(n - start);
-            let h = header(p, target, tx_step, false, shape, index, len);
-            stream
-                .block(&h, &payload[start * 4..(start + len) * 4], start + len == n)
-                .await?;
-            self.stats.record(activation::F32, len, len * 4);
-        }
-        Ok(())
+        payload.resize(n, 0.);
+        self.receive_into(source, rx_step, shape, payload.as_mut_slice(), None)
+            .await?;
+        self.send_peer(target, dest, tx_step, shape, &payload).await
     }
 
     pub async fn receive_from(
@@ -1337,6 +1303,13 @@ mod tests {
         )?;
         assert_eq!([h.sum, x.sum, y.sum], [&[1.][..]; 3]);
         assert_eq!(hub.rdma_bytes(), Some([8, 8]));
+        let (_, _, relayed) = tokio::try_join!(
+            a.send_to(0, 20, shape, &[7.]),
+            hub.relay_f32(1, 2, 20, 19, shape),
+            b.receive_from(0, 19, shape)
+        )?;
+        assert_eq!(relayed, [7.]);
+        assert_eq!(hub.rdma_bytes(), Some([12, 12]));
         let scopes = [[0, 4], [1, 7]];
         let (h, x, y) = tokio::try_join!(
             hub.agree_window(4, &scopes, Some(vec![9, 2]), 10),

@@ -123,6 +123,8 @@ struct Profile {
     resident_tokens: u64,
     shared_slots: [u64; 4],
     shared_rx: u64,
+    rdma_gpu_completion: Option<(infer_transport::SharedSpan, Instant)>,
+    rdma_gpu_completions: u64,
     host_rows: Vec<Vec<f32>>,
     pipeline_peak: usize,
     pipeline_rounds: u64,
@@ -153,6 +155,31 @@ struct Profile {
     rx: Option<Vec<f32>>,
 }
 impl Profile {
+    fn verified_rdma_completion(
+        &self,
+        gpu_produces: bool,
+        verbs: infer_transport::RdmaObservation,
+    ) -> Result<(infer_transport::SharedSpan, Instant, Instant)> {
+        let (span, gpu_at) = self
+            .rdma_gpu_completion
+            .context("missing Metal completion")?;
+        let verbs_at = verbs
+            .last_completion
+            .context("missing Verbs completion timestamp")?;
+        let ordered = if gpu_produces {
+            gpu_at <= verbs_at
+        } else {
+            verbs_at <= gpu_at
+        };
+        ensure!(
+            verbs.completions == self.rdma_gpu_completions
+                && verbs.last_shared_span == Some(span)
+                && ordered,
+            "Metal and Verbs completion evidence disagrees"
+        );
+        Ok((span, gpu_at, verbs_at))
+    }
+
     async fn exchange_row(
         &mut self,
         link: &MatrixLink,
@@ -1042,6 +1069,21 @@ impl Stage {
             if let (Some(start), Some(end)) = (rdma_before, link.rdma_bytes()) {
                 report["rdma_bytes"] = json!([end[0] - start[0], end[1] - start[1]]);
                 report["data_transport"] = json!(link.data_transport());
+                if self.plan.rdma_direct {
+                    let (_, directions) = link
+                        .rdma_observations()
+                        .next()
+                        .context("missing RDMA completion")?;
+                    let (span, gpu_at, verbs_at) = timing
+                        .verified_rdma_completion(rank == 0, directions[usize::from(rank != 0)])?;
+                    report["rdma_gpu"] = json!({
+                        "completions": timing.rdma_gpu_completions,
+                        "allocation": span.allocation, "offset": span.offset,
+                        "bytes": span.bytes, "step": span.step,
+                        "gpu_completion_ns": gpu_at.duration_since(begin).as_nanos(),
+                        "verbs_completion_ns": verbs_at.duration_since(begin).as_nanos()
+                    });
+                }
                 let edges: Vec<_> = link
                     .rdma_observations()
                     .map(|(peer, observations)| {
@@ -1194,6 +1236,7 @@ async fn main() -> Result<()> {
             println!(
                 "{}",
                 json!({"backend":d.name(),"driver":d.driver(),
+                       "recommended_working_set_bytes":d.recommended_working_set_bytes(),
                        "thunderbolt_compiled":infer_transport::thunderbolt_compiled()})
             );
             return Ok(());
@@ -1504,4 +1547,36 @@ async fn main() -> Result<()> {
         conn.verified().await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use infer_transport::{RdmaObservation, SharedSpan};
+
+    #[test]
+    fn rejects_wrong_rdma_buffer_range_or_completion_order() {
+        let gpu_at = Instant::now();
+        let span = SharedSpan {
+            allocation: 1,
+            offset: 0,
+            bytes: 256,
+            step: 3,
+        };
+        let profile = Profile {
+            rdma_gpu_completion: Some((span, gpu_at)),
+            rdma_gpu_completions: 1,
+            ..Profile::default()
+        };
+        let mut verbs = RdmaObservation {
+            completions: 1,
+            last_shared_span: Some(span),
+            last_completion: Some(gpu_at + Duration::from_millis(1)),
+            ..RdmaObservation::default()
+        };
+        assert!(profile.verified_rdma_completion(true, verbs).is_ok());
+        assert!(profile.verified_rdma_completion(false, verbs).is_err());
+        verbs.last_shared_span = Some(SharedSpan { offset: 4, ..span });
+        assert!(profile.verified_rdma_completion(true, verbs).is_err());
+    }
 }

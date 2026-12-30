@@ -7,6 +7,7 @@ fn byte_at(p:u32)->u32 {return (w[p/4u] >> (8u*(p%4u))) & 255u;}
 fn signed_at(p:u32)->f32 {return f32(i32(byte_at(p)^128u)-128);}
 fn scale16(p:u32)->f32 {return unpack2x16float(w[p/4u])[(p%4u)/2u];}
 fn weight(i:u32)->f32 {
+    if shape.w==0u {return bitcast<f32>(w[i]);}
     let j=i%256u;
 
     if shape.w==6u {
@@ -57,6 +58,15 @@ fn accumulate(v:f32,inputs:vec4<f32>,weights:vec4<f32>)->f32 {
     return (((v+p.x)+p.y)+p.z)+p.w;
 }
 var<workgroup> sums: array<vec2<f32>,64>;
+fn publish_sum(batch:u32,row:u32,lane:u32,total:vec2<f32>) {
+    sums[lane]=total;
+    for(var d=32u;d>0u;d/=2u) {
+        workgroupBarrier();
+        if lane<d {sums[lane]+=sums[lane+d];}
+    }
+    if lane==0u {store_pair(batch,row,sums[0]);}
+}
+
 @compute @workgroup_size(64)
 fn packed_rows(@builtin(workgroup_id) group:vec3<u32>, @builtin(local_invocation_index) lane:u32) {
     let row=group.x;
@@ -79,15 +89,7 @@ fn packed_rows(@builtin(workgroup_id) group:vec3<u32>, @builtin(local_invocation
         if (shape.y&1u)!=0u {total.y+=x[input_start+i]*weight((row+shape.x)*k+i);}
     }
     }
-    sums[lane]=total;
-    for(var d=32u;d>0u;d/=2u) {
-        workgroupBarrier();
-        if lane<d {sums[lane]+=sums[lane+d];}
-    }
-    if lane==0u {
-        let v=sums[0];
-        store_pair(group.y,row,v);
-    }
+    publish_sum(group.y,row,lane,total);
 }
 
 // The two rows share the same weights and retain independent accumulation

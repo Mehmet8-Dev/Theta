@@ -585,6 +585,7 @@ pub(super) struct ResidentRow {
 struct Resident {
     rows: ArrayVec<ResidentRow, 4>,
     input: Option<Box<dyn infer_backend::DecoderInput>>,
+    rdma_input: Option<u64>,
     predict: bool,
     pending: Option<infer_backend::DecoderOutput>,
     result: Option<infer_backend::DecoderResult>,
@@ -622,6 +623,13 @@ impl Resident {
         let dim = window.dim;
         let conn = window.link.context("missing pipeline")?;
         let peer = if window.direct { window.rank - 1 } else { 0 };
+        if window.rdma_direct {
+            self.rdma_input = self.input.as_ref().and_then(|slot| slot.metal_allocation());
+            ensure!(
+                self.rdma_input.is_some(),
+                "RDMA receive requires a Metal allocation"
+            );
+        }
         let mut mapping = self.input.as_mut().map(|slot| slot.write());
         for (lane, row) in self.rows.iter_mut().enumerate() {
             let dst = if let Some(view) = &mut mapping {
@@ -677,7 +685,30 @@ impl Resident {
                 }
             }
         } else {
-            match self.result.take().context("missing resident completion")? {
+            let result = self.result.take().context("missing resident completion")?;
+            if window.rdma_direct {
+                let DecoderResult::Mapped(slot) = &result else {
+                    anyhow::bail!("rdma-direct requires a completed Metal buffer");
+                };
+                let allocation = slot
+                    .metal_allocation()
+                    .context("missing Metal completion allocation")?;
+                ensure!(
+                    width == 1 && (window.rank == 0 || self.rdma_input == Some(allocation)),
+                    "Metal decoder did not consume its RDMA input allocation"
+                );
+                timing.rdma_gpu_completions += 1;
+                timing.rdma_gpu_completion = Some((
+                    infer_transport::SharedSpan {
+                        allocation,
+                        offset: 0,
+                        bytes: dim * 4,
+                        step: (window.tick * 16 + 3) as u32,
+                    },
+                    Instant::now(),
+                ));
+            }
+            match result {
                 DecoderResult::Mapped(slot) => {
                     #[cfg(target_endian = "little")]
                     {
@@ -928,6 +959,7 @@ struct Window<'a> {
     rank: usize,
     peers: usize,
     direct: bool,
+    rdma_direct: bool,
     dim: usize,
     tick: usize,
     phases: usize,
@@ -1501,6 +1533,7 @@ impl Stage {
                 batches[index] = Some(Resident {
                     rows,
                     input: None,
+                    rdma_input: None,
                     predict: chunk.iter().all(|w| w.predict),
                     pending: None,
                     result: None,
@@ -1516,6 +1549,7 @@ impl Stage {
             rank: self.rank,
             peers: self.plan.weights.len(),
             direct: self.plan.direct && self.plan.weights.len() >= 3,
+            rdma_direct: self.plan.rdma_direct,
             dim: self.plan.spec.dim,
             tick,
             phases: graph.phases,

@@ -10,6 +10,7 @@ use anyhow::{Context, Result, ensure};
 use futures_util::future::try_join_all;
 use infer_core::{MAX_PAYLOAD_BYTES, TransferPlan};
 pub use matrix::{MatrixLink, PeerPath};
+pub use rdma::{Observation as RdmaObservation, SharedSpan};
 pub use shared::SharedRegion;
 
 /// Whether the stage was built against an Apple SDK with the Verbs ABI.
