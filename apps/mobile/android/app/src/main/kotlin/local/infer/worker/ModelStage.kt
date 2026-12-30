@@ -108,7 +108,7 @@ internal class ModelStage(private val ctx: Context, private val ledger: MemoryLe
             require(rank in 1..3 && hash.matches(Regex("[a-f0-9]{64}")))
             require(backend in setOf("cpu", "vulkan:0"))
             require(preference == "auto" || preference == backend.substringBefore(':'))
-            require(job.getInt("version") == 2)
+            require(job.getInt("version") == 3)
             val parts = job.getJSONObject("allocation")
             val allocation = Allocation(weights = parts.getLong("weights"), kv = parts.getLong("kv"),
                 workspace = parts.getLong("workspace"), tx = parts.getLong("tx"), rx = parts.getLong("rx"))
@@ -148,7 +148,7 @@ internal class ModelStage(private val ctx: Context, private val ledger: MemoryLe
             result = "accepted"
             refresh(ledger.view())
         } catch (_: Exception) {
-            // The controller can report refusal without waiting for QUIC timeout.
+            // The controller can report refusal without waiting for TCP timeout.
             if (lease != 0L) {
                 child?.destroy()
                 child?.waitFor()

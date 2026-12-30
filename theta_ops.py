@@ -111,7 +111,7 @@ def doctor(t, args):
     if active:
         report("C2 kontrol kanalı", True)
     if ip:
-        ports = [(ip, 18443, socket.SOCK_STREAM), (ip, 19444, socket.SOCK_DGRAM)]
+        ports = [(ip, 18443, socket.SOCK_STREAM), (ip, 19444, socket.SOCK_STREAM)]
         if not active:
             ports += [(ip, 18444, socket.SOCK_STREAM)]
             ports += [("127.0.0.1", int(os.getenv(key, default)), socket.SOCK_STREAM)
@@ -126,7 +126,7 @@ def doctor(t, args):
                 free = True
             except OSError:
                 free = False
-            report(f"{host}:{port} {'UDP' if kind == socket.SOCK_DGRAM else 'TCP'} boş", free, active)
+            report(f"{host}:{port} TCP boş", free, active)
     for name in FILES[:-1]:
         path = t.DATA / name
         if path.exists():

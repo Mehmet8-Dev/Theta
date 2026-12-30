@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Isolated ADB stand-in. Exercise staging and QUIC with real Linux rank processes."""
+"""Isolated ADB stand-in. Exercise staging and TCP with real Linux rank processes."""
 import os
 from pathlib import Path
 import shutil

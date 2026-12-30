@@ -227,7 +227,7 @@ def up(args):
         (DATA / "server-ip").write_text(ip + "\n")
         local_worker()
         with child([WORKER, ip + ":18444", DATA / "worker.pem"],
-                   env={**public_env(), "THETA_BACKEND": backend, "WORKER_QUIC_ADDR": ip + ":19444"}) as worker:
+                   env={**public_env(), "THETA_BACKEND": backend, "WORKER_TCP_ADDR": ip + ":19444"}) as worker:
             print(f"Theta {ip} · Panel http://127.0.0.1:{env.get('C2_WEB_PORT', '18081')} · Anahtar {DATA/'operator'}",
                   flush=True)
             while server.poll() is None and runner.poll() is None and worker.poll() is None:
