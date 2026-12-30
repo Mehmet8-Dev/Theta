@@ -1,4 +1,4 @@
-//! One compute rank, pinned C3 plan and QUIC link per request.
+//! One compute rank, pinned C3 plan and TCP link per request.
 use super::*;
 use anyhow::Context;
 use infer_model_manager::sharding::Plan;

@@ -6,6 +6,7 @@ use std::{
     collections::{HashMap, VecDeque},
     fs,
     path::{Path, PathBuf},
+    sync::mpsc,
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -247,9 +248,51 @@ impl Policy {
     }
 }
 
+struct Sampler {
+    command: Option<mpsc::SyncSender<()>>,
+    readings: mpsc::Receiver<(Instant, Reading)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Sampler {
+    fn start(source: Source) -> Option<Self> {
+        if matches!(source, Source::Unavailable) {
+            return None;
+        }
+        let (command, requests) = mpsc::sync_channel(1);
+        let (results, readings) = mpsc::sync_channel(1);
+        let thread = thread::Builder::new()
+            .name("theta-thermal".into())
+            .spawn(move || {
+                while requests.recv().is_ok() {
+                    let sample = source.read();
+                    if results.try_send((Instant::now(), sample)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self {
+            command: Some(command),
+            readings,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for Sampler {
+    fn drop(&mut self) {
+        self.command.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 pub struct Monitor {
     source: Source,
-    task: Option<JoinHandle<(Instant, Reading)>>,
+    sampler: Option<Sampler>,
+    pending: bool,
     last_start: Option<Instant>,
     last_stamp: Option<u64>,
     latest: Option<(Instant, Reading)>,
@@ -268,8 +311,9 @@ impl Monitor {
             Source::Unavailable
         };
         let mut monitor = Self {
+            sampler: Sampler::start(source.clone()),
             source,
-            task: None,
+            pending: false,
             last_start: None,
             last_stamp: None,
             latest: None,
@@ -300,17 +344,17 @@ impl Monitor {
         }
         self.poll();
     }
+    pub fn performance_cores(&self) -> bool {
+        !self.policy.limited
+            && self.latest.is_some_and(|(t, r)| {
+                t.elapsed() < Duration::from_secs(12) && r.status.is_some_and(|s| s <= 1)
+            })
+    }
+
     fn poll(&mut self) {
-        if matches!(self.source, Source::Unavailable) {
-            return;
-        }
-        if self.task.as_ref().is_some_and(JoinHandle::is_finished) {
-            let (sampled, r) = self
-                .task
-                .take()
-                .unwrap()
-                .join()
-                .unwrap_or_else(|_| (Instant::now(), Reading::default()));
+        let Some(sampler) = &self.sampler else { return };
+        if let Ok((sampled, r)) = sampler.readings.try_recv() {
+            self.pending = false;
             if sampled.elapsed() < Duration::from_secs(12)
                 && (r.timestamp_ms.is_none() || r.timestamp_ms != self.last_stamp)
             {
@@ -321,22 +365,16 @@ impl Monitor {
                 self.policy.vote(r, self.ratio);
             }
         }
-        if self.task.is_none()
+        if !self.pending
             && self
                 .last_start
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
         {
-            let source = self.source.clone();
             self.last_start = Some(Instant::now());
-            self.task = thread::Builder::new()
-                .name("theta-thermal".into())
-                .spawn(move || {
-                    let r = source.read();
-                    (Instant::now(), r)
-                })
-                .ok();
+            self.pending = sampler.command.as_ref().unwrap().try_send(()).is_ok();
         }
     }
+
     pub fn observe(&mut self, width: usize, pos: usize, decode: bool, ns: u128) {
         let cost = (ns / width as u128) as u64;
         if cost > 0 {

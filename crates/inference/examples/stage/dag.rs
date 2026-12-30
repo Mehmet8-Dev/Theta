@@ -1,18 +1,42 @@
 //! Stage-local dependencies are compiled once. Only counters, the ready queue
 //! and owned lane values belong to a window. Wire order is a dependency too.
-use super::{
-    Cache, MatrixLink, Plan, Profile, Sequence, Stage, Work, add, math::Phase, trace::Trace,
-};
+use super::{Cache, MatrixLink, Plan, Profile, Sequence, Stage, Work, math::Phase, trace::Trace};
 use anyhow::{Context, Result, ensure};
-use futures_util::{StreamExt, stream::FuturesUnordered};
-use infer_backend::Pending;
+use futures_util::task::AtomicWaker;
+use infer_backend::{
+    Pending,
+    profile::{Sample, scope},
+};
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex, mpsc},
+    future::{Future, poll_fn},
+    pin::{Pin, pin},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    },
+    task::Poll,
     thread,
     time::Instant,
 };
+#[cfg(test)]
 use tokio::sync::oneshot;
+
+// Time both branches from the same submission. Neither a failed exchange
+// nor a cancelled one may publish partial timing or a reduction input.
+async fn join_tensor_exchange<T>(
+    local: impl std::future::Future<Output = Result<(T, u128)>>,
+    remote: impl std::future::Future<Output = Result<(u8, u128)>>,
+    wait: Instant,
+    timing: &mut Profile,
+) -> Result<(T, u8)> {
+    let ((state, ready), (tag, received)) = tokio::try_join!(local, remote)?;
+    timing.gpu_wait += ready;
+    timing.network += wait.elapsed().as_nanos() - ready;
+    timing.tensor_rx_early += u64::from(received < ready);
+    Ok((state, tag))
+}
 
 #[derive(Clone, Copy)]
 enum Op {
@@ -131,112 +155,396 @@ impl Graph {
 
 struct Run<'a> {
     graph: &'a Graph,
-    pending: Vec<usize>,
-    ready: VecDeque<usize>,
+    scratch: &'a mut ScheduleScratch,
     shared: [bool; 4],
     left: usize,
 }
+#[derive(Default)]
+pub(super) struct ScheduleScratch {
+    pending: Vec<usize>,
+    ready: VecDeque<usize>,
+}
+
 impl<'a> Run<'a> {
-    fn new(graph: &'a Graph, shared: [bool; 4]) -> Self {
-        let mut pending: Vec<_> = graph.nodes.iter().map(|n| n.parents).collect();
+    fn new(graph: &'a Graph, shared: [bool; 4], scratch: &'a mut ScheduleScratch) -> Self {
+        scratch.pending.clear();
+        scratch
+            .pending
+            .extend(graph.nodes.iter().map(|n| n.parents));
         for node in &graph.nodes {
             if let Some(next) = node.kv_next {
                 if shared[node.lane] {
-                    pending[next] += 1;
+                    scratch.pending[next] += 1;
                 }
             }
         }
-        let ready = pending
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &n)| (n == 0).then_some(i))
-            .collect();
+        scratch.ready.clear();
+        scratch.ready.extend(
+            scratch
+                .pending
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &n)| (n == 0).then_some(i)),
+        );
         Self {
             graph,
-            pending,
-            ready,
+            scratch,
             shared,
             left: graph.nodes.len(),
         }
     }
     fn take(&mut self) -> Option<usize> {
-        let id = self.ready.pop_front()?;
-        self.pending[id] = usize::MAX;
+        let id = self.scratch.ready.pop_front()?;
+        self.scratch.pending[id] = usize::MAX;
         Some(id)
     }
     fn finish(&mut self, id: usize) -> Result<()> {
         ensure!(
-            self.pending.get(id) == Some(&usize::MAX),
+            self.scratch.pending.get(id) == Some(&usize::MAX),
             "stale DAG completion"
         );
-        self.pending[id] = usize::MAX - 1;
+        self.scratch.pending[id] = usize::MAX - 1;
         self.left -= 1;
         let node = &self.graph.nodes[id];
         let kv = node.kv_next.filter(|_| self.shared[node.lane]);
         for next in node.children.iter().copied().chain(kv) {
-            self.pending[next] -= 1;
-            if self.pending[next] == 0 {
-                self.ready.push_back(next);
+            self.scratch.pending[next] -= 1;
+            if self.scratch.pending[next] == 0 {
+                self.scratch.ready.push_back(next);
             }
         }
         Ok(())
     }
 }
 
+// Each logical lane has at most one event in flight. Poll in round-robin
+// order so a repeatedly ready lane cannot keep another completion pending.
+struct Events<F> {
+    slots: [Option<F>; 16],
+    cursor: usize,
+    live: usize,
+}
+
+impl<F: Future> Events<F> {
+    fn new() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| None),
+            cursor: 0,
+            live: 0,
+        }
+    }
+
+    fn push(self: Pin<&mut Self>, lane: usize, future: F) -> Result<()> {
+        // SAFETY: do not move any existing futures. The array itself is pinned.
+        let this = unsafe { self.get_unchecked_mut() };
+        let slot = &mut this.slots[lane];
+        ensure!(slot.is_none(), "stage lane already owns an event");
+        *slot = Some(future);
+        this.live += 1;
+        Ok(())
+    }
+
+    async fn next(mut self: Pin<&mut Self>) -> Option<F::Output> {
+        poll_fn(|cx| {
+            // SAFETY: project the pin to one slot. A completed future is
+            // dropped in place via Pin::set before its storage is reused.
+            let this = unsafe { self.as_mut().get_unchecked_mut() };
+            if this.live == 0 {
+                return Poll::Ready(None);
+            }
+            for offset in 0..this.slots.len() {
+                let index = (this.cursor + offset) % this.slots.len();
+                let mut slot = unsafe { Pin::new_unchecked(&mut this.slots[index]) };
+                if let Some(future) = slot.as_mut().as_pin_mut() {
+                    if let Poll::Ready(result) = future.poll(cx) {
+                        slot.set(None);
+                        this.live -= 1;
+                        this.cursor = (index + 1) % this.slots.len();
+                        return Poll::Ready(Some(result));
+                    }
+                }
+            }
+            Poll::Pending
+        })
+        .await
+    }
+}
+
 // Each lane owns at most one queued or running job. CPU workers share
 // immutable matrices. The single GPU submitter preserves queue write order.
-type Job = Box<dyn FnOnce(&mut Stage) + Send>;
-struct Queue {
-    sender: Option<mpsc::SyncSender<Job>>,
-    threads: Vec<thread::JoinHandle<()>>,
+#[allow(clippy::large_enum_variant)] // Slots reserve the payload inline.
+enum Job {
+    Admission(usize),
+    ReductionInput(bool),
+    Select(
+        Vec<f32>,
+        Option<Box<dyn infer_backend::DecoderRead>>,
+        Option<Sample>,
+    ),
+    Reduction {
+        local: infer_backend::ReductionRow,
+        remote: Box<dyn infer_backend::DecoderInput>,
+        previous: Option<Box<dyn infer_backend::DecoderRead>>,
+        residual: Vec<f32>,
+        mirror: Option<Vec<f32>>,
+        sample: Option<Sample>,
+    },
+    Compute {
+        out: Output,
+        op: Op,
+        token: usize,
+        pos: usize,
+    },
 }
+
+#[allow(clippy::large_enum_variant)] // Completion returns ownership of the same payload.
+enum Reply {
+    Admission(super::math::Activation),
+    ReductionInput(Box<dyn infer_backend::DecoderInput>, Option<u64>),
+    Select((u32, f32), u128, u128, Vec<f32>),
+    Reduction(Vec<f32>, infer_backend::DecoderOutput, u128),
+    Compute(Output),
+}
+
+impl Job {
+    fn run(self, stage: &mut Stage) -> Result<Reply> {
+        match self {
+            Self::Admission(rows) => stage.activation_input(rows).map(Reply::Admission),
+            Self::Select(input, mapped, sample) => {
+                stage.gpu_ns = 0;
+                let start = Instant::now();
+                let value = scope(sample.as_ref(), || {
+                    if let Some(slot) = mapped {
+                        let row = slot.read();
+                        stage.select_token(row.as_ref().as_ref())
+                    } else {
+                        stage.select_token(&input)
+                    }
+                })?;
+                Ok(Reply::Select(
+                    value,
+                    stage.gpu_ns,
+                    start.elapsed().as_nanos(),
+                    input,
+                ))
+            }
+            Self::ReductionInput(measure) => {
+                let start = measure.then(Instant::now);
+                let input = stage.reduction_input()?;
+                Ok(Reply::ReductionInput(
+                    input,
+                    start.map(|t| t.elapsed().as_nanos() as u64),
+                ))
+            }
+            Self::Reduction {
+                local,
+                remote,
+                previous,
+                residual,
+                mirror,
+                sample,
+            } => {
+                let start = Instant::now();
+                let pending = scope(sample.as_ref(), || {
+                    let input = match previous {
+                        Some(slot) => infer_backend::Residual::Mapped(slot),
+                        None => infer_backend::Residual::Host(&residual),
+                    };
+                    stage.submit_reduction(local, remote, input, mirror.as_deref())
+                })?;
+                Ok(Reply::Reduction(
+                    residual,
+                    pending,
+                    start.elapsed().as_nanos(),
+                ))
+            }
+            Self::Compute {
+                out,
+                op,
+                token,
+                pos,
+            } => {
+                let sample = out.sample.clone();
+                scope(sample.as_ref(), || out.compute(stage, op, token, pos)).map(Reply::Compute)
+            }
+        }
+    }
+}
+
+#[allow(clippy::large_enum_variant)] // No allocation for a submission or result.
+enum SlotState {
+    Free,
+    Queued(Job),
+    Running,
+    Ready(Result<Reply>),
+    Abandoned,
+}
+
+struct Slot {
+    state: Mutex<SlotState>,
+    wake: AtomicWaker,
+}
+
+struct Ticket<'a> {
+    slot: &'a Slot,
+    armed: bool,
+}
+
+impl Ticket<'_> {
+    async fn complete(mut self) -> Result<Reply> {
+        std::future::poll_fn(|cx| {
+            self.slot.wake.register(cx.waker());
+            let mut state = self.slot.state.lock().unwrap();
+            if matches!(*state, SlotState::Ready(_)) {
+                let SlotState::Ready(result) = std::mem::replace(&mut *state, SlotState::Free)
+                else {
+                    unreachable!()
+                };
+                self.slot.wake.take();
+                self.armed = false;
+                return std::task::Poll::Ready(result);
+            }
+            std::task::Poll::Pending
+        })
+        .await
+    }
+}
+
+impl Drop for Ticket<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut state = self.slot.state.lock().unwrap();
+        self.slot.wake.take();
+        match *state {
+            SlotState::Running | SlotState::Queued(_) => *state = SlotState::Abandoned,
+            SlotState::Ready(_) => *state = SlotState::Free,
+            _ => {}
+        }
+    }
+}
+
+const JOB_SLOTS: usize = 8;
+
+struct Worker {
+    sender: Option<mpsc::SyncSender<usize>>,
+    active: Arc<AtomicUsize>,
+    thread: thread::JoinHandle<()>,
+}
+
+struct Queue {
+    slots: Arc<[Slot; JOB_SLOTS]>,
+    workers: Vec<Worker>,
+    performance_cores: Arc<AtomicBool>,
+}
+
 impl Queue {
     fn new(stage: &Stage, name: &str, count: usize) -> Result<Self> {
-        let (tx, rx) = mpsc::sync_channel::<Job>(4);
-        let rx = Arc::new(Mutex::new(rx));
         let mut queue = Self {
-            sender: Some(tx),
-            threads: vec![],
+            slots: Arc::new(std::array::from_fn(|_| Slot {
+                state: Mutex::new(SlotState::Free),
+                wake: AtomicWaker::new(),
+            })),
+            workers: Vec::with_capacity(count),
+            performance_cores: Arc::default(),
         };
         for i in 0..count {
-            let rx = rx.clone();
+            let (tx, rx) = mpsc::sync_channel::<usize>(JOB_SLOTS);
+            let active = Arc::new(AtomicUsize::new(0));
+            let worker_active = active.clone();
+            let slots = queue.slots.clone();
             let mut worker = stage.worker();
-            queue.threads.push(
-                thread::Builder::new()
-                    .name(format!("theta-{name}-{i}"))
-                    .spawn(move || {
-                        loop {
-                            let job = rx.lock().unwrap().recv();
-                            let Ok(job) = job else { break };
-                            job(&mut worker);
+            let performance_cores = queue.performance_cores.clone();
+            let spin = !cfg!(target_os = "android")
+                && thread::available_parallelism().is_ok_and(|n| n.get() >= 4);
+            let thread = thread::Builder::new()
+                .name(format!("theta-{name}-{i}"))
+                .spawn(move || {
+                    let mut affinity = super::affinity::worker();
+                    let mut burst = false;
+                    loop {
+                        let early = if spin && burst {
+                            (0..32).find_map(|_| match rx.try_recv() {
+                                Err(mpsc::TryRecvError::Empty) => {
+                                    std::hint::spin_loop();
+                                    None
+                                }
+                                result => Some(result),
+                            })
+                        } else {
+                            rx.try_recv().ok().map(Ok)
+                        };
+                        burst = early.is_some();
+                        let next = early.unwrap_or_else(|| {
+                            rx.recv().map_err(|_| mpsc::TryRecvError::Disconnected)
+                        });
+                        let Ok(id) = next else { break };
+                        let slot = &slots[id];
+                        let job = {
+                            let mut state = slot.state.lock().unwrap();
+                            match std::mem::replace(&mut *state, SlotState::Running) {
+                                SlotState::Queued(job) => job,
+                                SlotState::Abandoned => {
+                                    *state = SlotState::Free;
+                                    worker_active.fetch_sub(1, Ordering::Relaxed);
+                                    continue;
+                                }
+                                _ => unreachable!("slot has one consumer"),
+                            }
+                        };
+                        affinity(performance_cores.load(Ordering::Relaxed));
+                        let result = job.run(&mut worker);
+                        worker_active.fetch_sub(1, Ordering::Relaxed);
+                        let mut state = slot.state.lock().unwrap();
+                        if matches!(*state, SlotState::Abandoned) {
+                            *state = SlotState::Free;
+                        } else {
+                            *state = SlotState::Ready(result);
+                            drop(state);
+                            slot.wake.wake();
                         }
-                    })?,
-            );
+                    }
+                })?;
+            queue.workers.push(Worker {
+                sender: Some(tx),
+                active,
+                thread,
+            });
         }
         Ok(queue)
     }
-    fn submit<T: Send + 'static>(
-        &self,
-        job: impl FnOnce(&mut Stage) -> Result<T> + Send + 'static,
-    ) -> Result<oneshot::Receiver<Result<T>>> {
-        let (tx, rx) = oneshot::channel();
-        self.sender
-            .as_ref()
-            .unwrap()
-            .try_send(Box::new(move |stage| {
-                if !tx.is_closed() {
-                    let _ = tx.send(job(stage));
+
+    fn submit(&self, job: Job) -> Result<Ticket<'_>> {
+        for (id, slot) in self.slots.iter().enumerate() {
+            let mut state = slot.state.lock().unwrap();
+            if matches!(*state, SlotState::Free) {
+                *state = SlotState::Queued(job);
+                let worker = self
+                    .workers
+                    .iter()
+                    .min_by_key(|w| w.active.load(Ordering::Relaxed))
+                    .context("no compute workers")?;
+                worker.active.fetch_add(1, Ordering::Relaxed);
+                if worker.sender.as_ref().unwrap().try_send(id).is_err() {
+                    worker.active.fetch_sub(1, Ordering::Relaxed);
+                    *state = SlotState::Free;
+                    anyhow::bail!("stage worker stopped");
                 }
-            }))
-            .map_err(|_| anyhow::anyhow!("stage queue unavailable"))?;
-        Ok(rx)
+                return Ok(Ticket { slot, armed: true });
+            }
+        }
+        anyhow::bail!("stage queue unavailable")
     }
 }
+
 impl Drop for Queue {
     fn drop(&mut self) {
-        self.sender.take();
-        for worker in self.threads.drain(..) {
-            let _ = worker.join();
+        for worker in &mut self.workers {
+            worker.sender.take();
+        }
+        for worker in self.workers.drain(..) {
+            let _ = worker.thread.join();
         }
     }
 }
@@ -284,7 +592,8 @@ impl Resident {
             }
         } else {
             for row in &mut self.rows {
-                row.x = stage.embedding(row.token)?;
+                row.x.resize(dim, 0.);
+                stage.embed_into(row.token, &mut row.x)?;
             }
         }
         Ok(())
@@ -338,15 +647,22 @@ impl Resident {
         match self.result.take().context("missing resident completion")? {
             DecoderResult::Mapped(slot) => {
                 #[cfg(target_endian = "little")]
-                if window.link.is_some() {
+                {
                     let bytes = slot.into_bytes();
                     let stride = dim * 4;
                     ensure!(bytes.len() == width * stride, "invalid mapped batch");
                     for (i, lane) in lanes.iter_mut().take(width).enumerate() {
-                        lane.owned = Some(bytes.slice(i * stride..(i + 1) * stride));
+                        let row = bytes.slice(i * stride..(i + 1) * stride);
+                        if window.link.is_some() {
+                            lane.owned = Some(row);
+                        } else if micro[i].predict {
+                            ensure!(
+                                MatrixLink::values(&row)?.iter().all(|v| v.is_finite()),
+                                "nonfinite mapped result"
+                            );
+                            lane.mapped = Some(Box::new(ResidentView(row)));
+                        }
                     }
-                } else {
-                    Self::read_mapped(&*slot, dim, micro, lanes, false)?;
                 }
                 #[cfg(target_endian = "big")]
                 {
@@ -392,6 +708,7 @@ impl Resident {
         Ok(())
     }
 
+    #[cfg(target_endian = "big")]
     fn read_mapped(
         slot: &dyn infer_backend::DecoderRead,
         dim: usize,
@@ -414,8 +731,21 @@ impl Resident {
     }
 }
 
+#[cfg(target_endian = "little")]
+pub(super) struct ResidentView(pub(super) infer_backend::Bytes);
+#[cfg(target_endian = "little")]
+impl infer_backend::DecoderRead for ResidentView {
+    fn into_bytes(self: Box<Self>) -> infer_backend::Bytes {
+        self.0
+    }
+    fn read(&self) -> Box<dyn AsRef<[f32]> + '_> {
+        Box::new(MatrixLink::values(&self.0).expect("validated mapped alignment"))
+    }
+}
+
 #[derive(Default)]
 struct Lane {
+    mapped: Option<Box<dyn infer_backend::DecoderRead>>,
     local: Option<infer_backend::ReductionRow>,
     #[cfg(target_endian = "little")]
     owned: Option<infer_backend::Bytes>,
@@ -425,6 +755,7 @@ struct Lane {
 }
 #[derive(Default)]
 struct Output {
+    sample: Option<Sample>,
     resident: Option<Box<Resident>>,
     lane: Lane,
     batch: Vec<(usize, Lane)>,
@@ -452,8 +783,18 @@ impl Output {
                 )?);
                 stage.gpu_ns = start.elapsed().as_nanos();
             }
-            Op::Embed => data.x = stage.embedding(token)?,
-            Op::Norm(phase) => data.part = stage.normalize(phase, &data.x)?,
+            Op::Embed => {
+                data.x.resize(stage.plan.spec.dim, 0.);
+                stage.embed_into(token, &mut data.x)?;
+            }
+            Op::Norm(phase) => {
+                if let Some(slot) = &data.mapped {
+                    let v = slot.read();
+                    stage.normalize_into(phase, v.as_ref().as_ref(), &mut data.part)?;
+                } else {
+                    stage.normalize_into(phase, &data.x, &mut data.part)?;
+                }
+            }
             Op::Project(phase) => {
                 let rows = self.batch.len() + 1;
                 self.projection = Some(match phase {
@@ -480,13 +821,15 @@ impl Output {
                     )?,
                     Phase::Ffn(l) => {
                         if rows > 1 {
-                            for (_, other) in &self.batch {
-                                data.part.extend_from_slice(&other.part);
-                            }
                             self.timing.gpu_batches = 1;
                             self.timing.batched_rows = rows as u64;
                         }
-                        stage.ffn_projection(l, &data.part, true)?
+                        let mut inputs: [&[f32]; 4] = [&[]; 4];
+                        inputs[0] = &data.part;
+                        for (slot, (_, lane)) in inputs[1..].iter_mut().zip(&self.batch) {
+                            *slot = &lane.part;
+                        }
+                        stage.ffn_rows(l, &inputs[..rows], true)?
                     }
                 });
                 self.timing.scheduled = rows as u64;
@@ -494,7 +837,13 @@ impl Output {
             }
             Op::Residual => {
                 data.local = None;
-                add(&mut data.x, &data.part)?;
+                #[cfg(target_endian = "little")]
+                let owner = data.owned.take().context("missing residual projection")?;
+                #[cfg(target_endian = "little")]
+                let part = MatrixLink::values(&owner)?;
+                #[cfg(target_endian = "big")]
+                let part = data.part.as_slice();
+                super::math::add_residual(&mut data.x, data.mapped.take(), part)?;
             }
             _ => anyhow::bail!("network operation on compute queue"),
         }
@@ -531,31 +880,64 @@ impl Window<'_> {
         let shape = [1, self.dim];
         let start = Instant::now();
         // Reserve on a worker. Mapping can block, so keep the network executor free.
-        let admission = self.workers.cpu.submit(|stage| stage.reduction_input())?;
-        let rounded = link
-            .send_contribution(peer, step, shape, &mut out.lane.part)
-            .await?;
-        let mirror = rounded.then(|| std::mem::take(&mut out.lane.part));
-        let mut remote = admission.await.context("RX worker stopped")??;
-        let hardware = remote.hardware_buffer();
+        let measure = out.sample.is_some();
+        let admission = self.workers.cpu.submit(Job::ReductionInput(measure))?;
+        let tx = async {
+            #[cfg(target_endian = "big")]
+            {
+                let rounded = link
+                    .send_contribution(peer, step, shape, &mut out.lane.part)
+                    .await?;
+                Ok::<_, anyhow::Error>(rounded.then(|| std::mem::take(&mut out.lane.part)))
+            }
+            #[cfg(target_endian = "little")]
+            {
+                let bytes = out.lane.owned.take().context("missing tensor payload")?;
+                link.send_shared(peer, step, shape, bytes, true).await
+            }
+        };
+        let rx = async {
+            let Reply::ReductionInput(mut remote, admission_ns) = admission.complete().await?
+            else {
+                unreachable!("reduction input returned a different reply");
+            };
+            {
+                let mut view = remote.write();
+                // A partially validated frame stays in its private lease.
+                link.receive_into(peer, step, shape, view.as_mut().as_mut(), None)
+                    .await?;
+            }
+            Ok::<_, anyhow::Error>((remote, admission_ns))
+        };
+        let (mirror, (remote, admission_ns)) = tokio::try_join!(tx, rx)?;
+        #[cfg(target_endian = "little")]
         {
-            let mut view = remote.write();
-            // receive_into checks step, epoch, chunk order, finite values and FIN.
-            // On any error the private lease drops without publishing a residual.
-            link.receive_into(peer, step, shape, view.as_mut().as_mut(), None)
-                .await?;
+            out.timing.tcp_owned_tx += 1;
         }
+        let hardware = remote.hardware_buffer();
         out.timing.network += start.elapsed().as_nanos();
         let residual = std::mem::take(&mut out.lane.x);
-        let (mut residual, pending, elapsed) = queue
-            .submit(move |stage| {
-                let start = Instant::now();
-                let pending =
-                    stage.submit_reduction(local, remote, &residual, mirror.as_deref())?;
-                Ok((residual, pending, start.elapsed().as_nanos()))
+        let previous = out.lane.mapped.take();
+        if let Some(ns) = admission_ns {
+            let sample = Sample::start();
+            sample.update(|s| s.admission_ns = ns);
+            out.sample = Some(sample);
+        }
+        let sample = out.sample.clone();
+        let Reply::Reduction(residual, pending, elapsed) = queue
+            .submit(Job::Reduction {
+                local,
+                remote,
+                previous,
+                residual,
+                mirror,
+                sample,
             })?
-            .await
-            .context("reduction submitter stopped")??;
+            .complete()
+            .await?
+        else {
+            unreachable!("reduction returned a different reply");
+        };
         out.gpu_ns += elapsed;
         out.timing.compute += elapsed;
         let wait = Instant::now();
@@ -569,7 +951,8 @@ impl Window<'_> {
             values.len() == residual.len() && values.iter().all(|v| v.is_finite()),
             "invalid GPU reduction"
         );
-        residual.copy_from_slice(values);
+        drop(view);
+        out.lane.mapped = Some(result);
         out.lane.x = residual;
         out.timing.all_reduce = 1;
         out.timing.gpu_reductions = 1;
@@ -590,6 +973,7 @@ impl Window<'_> {
         let base = (index * 16) as u32;
         let shape = [1, self.dim];
         if matches!(op, Op::ResidentInput) {
+            let admission = out.sample.as_ref().map(|_| Instant::now());
             // Backpressure is an event, not a scheduler-wide wait. In particular
             // a pending send can still release the slot that this input needs.
             let batch = out.resident.as_mut().context("missing resident batch")?;
@@ -597,12 +981,15 @@ impl Window<'_> {
             batch.input = tokio::time::timeout(std::time::Duration::from_secs(30), async {
                 use super::math::Activation;
                 loop {
-                    let admission = self
+                    let Reply::Admission(admission) = self
                         .workers
                         .cpu
-                        .submit(move |stage| stage.activation_input(rows))?
-                        .await
-                        .context("activation worker stopped")??;
+                        .submit(Job::Admission(rows))?
+                        .complete()
+                        .await?
+                    else {
+                        unreachable!("admission request returned compute");
+                    };
                     match admission {
                         Activation::Ready(slot) => return Ok::<_, anyhow::Error>(slot),
                         Activation::Wait(notification) => notification.await,
@@ -611,6 +998,9 @@ impl Window<'_> {
             })
             .await
             .context("activation admission timed out")??;
+            if let (Some(s), Some(t)) = (&out.sample, admission) {
+                s.update(|v| v.admission_ns = t.elapsed().as_nanos() as u64);
+            }
             if let Some(slot) = &batch.input {
                 out.timing.shared_slots[slot.index()] += 1;
                 out.timing.ahb_windows += u64::from(slot.hardware_buffer());
@@ -650,12 +1040,16 @@ impl Window<'_> {
                 if let Some(bytes) = out.lane.owned.take() {
                     conn.send_owned(peer, step, shape, bytes).await?;
                     out.timing.shared_tx = 1;
-                    out.timing.quinn_owned_tx = 1;
+                    out.timing.tcp_owned_tx = 1;
                 } else {
                     conn.send_to(peer, step, shape, &out.lane.x).await?;
+                    out.timing.tcp_borrowed_tx = 1;
                 }
                 #[cfg(target_endian = "big")]
-                conn.send_to(peer, step, shape, &out.lane.x).await?;
+                {
+                    conn.send_to(peer, step, shape, &out.lane.x).await?;
+                    out.timing.tcp_borrowed_tx = 1;
+                }
                 out.timing.network = start.elapsed().as_nanos();
             }
             Op::Exchange(phase) => {
@@ -664,11 +1058,18 @@ impl Window<'_> {
                     self.reduce(step, local, &mut out).await?;
                 } else {
                     out.timing
-                        .exchange(
+                        .exchange_row(
                             self.link.context("missing reduction")?,
                             &mut Trace::default(),
                             step,
                             &mut out.lane.x,
+                            out.lane.mapped.take(),
+                            #[cfg(target_endian = "little")]
+                            out.lane
+                                .owned
+                                .take()
+                                .context("missing local contribution")?,
+                            #[cfg(target_endian = "big")]
                             std::mem::take(&mut out.lane.part),
                         )
                         .await?;
@@ -681,10 +1082,19 @@ impl Window<'_> {
                 } else {
                     &self.workers.cpu
                 };
-                out = queue
-                    .submit(move |stage| out.compute(stage, op, token, pos))?
-                    .await
-                    .context("stage worker stopped")??;
+                let Reply::Compute(computed) = queue
+                    .submit(Job::Compute {
+                        out,
+                        op,
+                        token,
+                        pos,
+                    })?
+                    .complete()
+                    .await?
+                else {
+                    unreachable!("compute request returned admission");
+                };
+                out = computed;
                 out.timing.cpu_jobs = u64::from(!gpu);
                 if let Some(batch) = out.resident.as_mut() {
                     if let Some(pending) = batch.pending.take() {
@@ -708,29 +1118,64 @@ impl Window<'_> {
                             lane.local = Some(row);
                         }
                         values
+                    } else if let Pending::Mapped(mapped) = result {
+                        infer_backend::ProjectionValues::Mapped(mapped.await?)
                     } else {
-                        result.complete().await?
+                        infer_backend::ProjectionValues::Host(result.complete().await?)
                     };
-                    ensure!(
-                        result.len() == self.dim * (1 + out.batch.len()),
-                        "invalid projection width"
-                    );
-                    if out.batch.is_empty() {
-                        out.lane.part = result;
-                    } else {
-                        out.lane.part.truncate(self.dim);
-                        out.lane.part.copy_from_slice(&result[..self.dim]);
-                        for ((_, lane), values) in out
-                            .batch
-                            .iter_mut()
-                            .zip(result[self.dim..].chunks_exact(self.dim))
-                        {
-                            lane.part.copy_from_slice(values);
-                        }
-                    }
                     if deferred {
                         out.timing.gpu_wait = wait.elapsed().as_nanos();
                         out.timing.deferred = out.timing.scheduled;
+                    }
+                    #[cfg(target_endian = "little")]
+                    {
+                        let bytes = match result {
+                            infer_backend::ProjectionValues::Host(v) => MatrixLink::owned_f32(v),
+                            infer_backend::ProjectionValues::Mapped(slot) => slot.into_bytes(),
+                        };
+                        let stride = self.dim * 4;
+                        ensure!(
+                            bytes.len() == stride * (1 + out.batch.len()),
+                            "invalid TX batch"
+                        );
+                        for (i, lane) in std::iter::once(&mut out.lane)
+                            .chain(out.batch.iter_mut().map(|(_, lane)| lane))
+                            .enumerate()
+                        {
+                            lane.owned = Some(bytes.slice(i * stride..(i + 1) * stride));
+                        }
+                    }
+                    #[cfg(target_endian = "big")]
+                    {
+                        let result = result.into_host();
+                        ensure!(
+                            result.len() == self.dim * (1 + out.batch.len()),
+                            "invalid projection width"
+                        );
+                        if out.batch.is_empty() {
+                            out.lane.part = result;
+                        } else {
+                            let copy = out.sample.as_ref().map(|_| Instant::now());
+                            out.lane.part.truncate(self.dim);
+                            out.lane.part.copy_from_slice(&result[..self.dim]);
+                            for ((_, lane), values) in out
+                                .batch
+                                .iter_mut()
+                                .zip(result[self.dim..].chunks_exact(self.dim))
+                            {
+                                lane.part.copy_from_slice(values);
+                            }
+                            if let (Some(s), Some(t)) = (&out.sample, copy) {
+                                s.update(|v| {
+                                    v.host_copy_bytes += (result.len() * 4) as u64;
+                                    v.operators.push((
+                                        "host_copy",
+                                        result.len() * 4,
+                                        t.elapsed().as_nanos() as u64,
+                                    ));
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -739,7 +1184,54 @@ impl Window<'_> {
     }
 }
 
+pub(super) type Selection = ((u32, f32), u128, u128, Vec<f32>);
+
+impl Workers {
+    pub(super) fn set_performance_cores(&self, enabled: bool) {
+        self.cpu.performance_cores.store(enabled, Ordering::Relaxed);
+        if let Some(gpu) = &self.gpu {
+            gpu.performance_cores.store(enabled, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) async fn select(
+        &self,
+        input: Vec<f32>,
+        mapped: Option<Box<dyn infer_backend::DecoderRead>>,
+        sample: Option<Sample>,
+    ) -> Result<Selection> {
+        let queue = self.gpu.as_ref().unwrap_or(&self.cpu);
+        let Reply::Select(value, gpu, elapsed, input) = queue
+            .submit(Job::Select(input, mapped, sample))?
+            .complete()
+            .await?
+        else {
+            unreachable!("selection returned a different reply");
+        };
+        Ok((value, gpu, elapsed, input))
+    }
+}
+
 impl Stage {
+    pub(super) fn prepare_compute(&mut self) -> Result<()> {
+        if self.workers.is_none() {
+            let max_nodes = self
+                .graphs
+                .iter()
+                .chain(self.resident_graphs.iter().flatten())
+                .map(|g| g.nodes.len())
+                .max()
+                .unwrap_or(0);
+            self.schedule.pending.reserve(max_nodes);
+            self.schedule.ready.reserve(16);
+            self.norm_rows[..4]
+                .iter_mut()
+                .for_each(|r| r.reserve(self.plan.spec.dim));
+            self.workers = Some(Workers::new(self)?);
+        }
+        Ok(())
+    }
+
     pub(super) fn can_schedule_resident(
         &self,
         micro: &[Work],
@@ -772,59 +1264,95 @@ impl Stage {
         let width = self.plan.spec.dim;
         let layers = self.plan.spec.layers;
         ensure!(caches.len() == layers, "invalid tensor cache count");
-        let mut input = TensorInput::Start(self.embedding(work.token)?);
+        let super::math::Activation::Ready(Some(mut slot)) = self.activation_input(1)? else {
+            anyhow::bail!("tensor input unavailable")
+        };
+        self.embed_into(work.token, slot.write().as_mut().as_mut())?;
+        let mut input = TensorInput::Mapped(slot);
         timing.peak_lanes = timing.peak_lanes.max(1);
         for layer in 0..=layers {
+            if layer < layers {
+                self.tensor_credit().await?;
+            }
             let start = Instant::now();
-            let pending =
-                self.tensor_step(layer, work.pos, &mut caches[layer.min(layers - 1)], input)?;
+            let sample = timing.capture.sample();
+            let pending = scope(sample.as_ref(), || {
+                self.tensor_step(layer, work.pos, &mut caches[layer.min(layers - 1)], input)
+            })?;
             let elapsed = start.elapsed().as_nanos();
             timing.compute += elapsed;
             self.gpu_ns += elapsed;
             let wait = Instant::now();
-            let result = pending.await?;
-            timing.gpu_wait += wait.elapsed().as_nanos();
-            match result {
-                TensorResult::Complete(x) => {
-                    ensure!(
-                        layer == layers && x.len() == width,
-                        "incomplete tensor sequence"
-                    );
-                    for cache in caches {
-                        cache.cursor += 1;
-                    }
-                    work.activation = x;
-                    timing.resident_readbacks += 1;
-                    return Ok(());
+            if layer == layers {
+                let TensorResult::Complete(x) = pending.await? else {
+                    anyhow::bail!("extra tensor contribution")
+                };
+                let waited = wait.elapsed().as_nanos();
+                timing.gpu_wait += waited;
+                if let Some(s) = sample {
+                    timing
+                        .capture
+                        .record(s, "tensor_final", Some(layer - 1), &[0], waited);
                 }
-                TensorResult::Contribution { state, tag, data } => {
-                    ensure!(layer < layers, "extra tensor contribution");
-                    let step = 1 + (tick * layers + layer) as u32;
-                    let start = Instant::now();
-                    link.send_encoded(peer, step, width, tag, data).await?;
-                    let mut rx = self.reduction_input()?;
-                    let tag = {
-                        let mut view = rx.write();
-                        link.receive_encoded(peer, step, view.as_mut().as_mut())
-                            .await?
-                    };
-                    timing.network += start.elapsed().as_nanos();
-                    timing.ahb_reductions += u64::from(rx.hardware_buffer());
-                    timing.gpu_reductions += 1;
-                    timing.all_reduce += 1;
-                    timing.tensor_layers += 1;
-                    timing.steps += 1;
-                    timing.resident_layers += 1;
-                    timing.resident_nodes += 1;
-                    timing.scheduled += 2;
-                    timing.deferred += 2;
-                    input = TensorInput::Continue {
-                        state,
-                        peer: rx,
-                        tag,
-                    };
+                ensure!(
+                    x.read().as_ref().as_ref().len() == width,
+                    "incomplete tensor sequence"
+                );
+                for cache in caches {
+                    cache.cursor += 1;
                 }
+                work.mapped = Some(x);
+                timing.resident_readbacks += 1;
+                return Ok(());
             }
+
+            // The incoming contribution depends only on the peer's GPU.
+            // Start polling its stream without waiting for local readback or
+            // TX credit. Keep exactly one reader for this step and epoch.
+            let step = 1 + (tick * layers + layer) as u32;
+            let admission = sample.as_ref().map(|_| Instant::now());
+            let mut rx = self.reduction_input()?;
+            if let (Some(s), Some(t)) = (&sample, admission) {
+                s.update(|v| v.admission_ns = t.elapsed().as_nanos() as u64);
+            }
+            let local = async {
+                let polled = sample.as_ref().map(|_| Instant::now());
+                let TensorResult::Contribution { state, tag, data } = pending.await? else {
+                    anyhow::bail!("incomplete tensor sequence")
+                };
+                let ready = wait.elapsed().as_nanos();
+                let exposed = polled.map_or(0, |t| t.elapsed().as_nanos());
+                link.send_encoded(peer, step, width, tag, data).await?;
+                Ok::<_, anyhow::Error>(((state, exposed), ready))
+            };
+            let remote = async {
+                let mut view = rx.write();
+                let tag = link
+                    .receive_encoded(peer, step, view.as_mut().as_mut())
+                    .await?;
+                Ok::<_, anyhow::Error>((tag, wait.elapsed().as_nanos()))
+            };
+            let ((state, exposed), tag) = join_tensor_exchange(local, remote, wait, timing).await?;
+            if let Some(s) = sample {
+                timing
+                    .capture
+                    .record(s, "tensor_layer", Some(layer), &[0], exposed);
+            }
+            timing.ahb_reductions += u64::from(rx.hardware_buffer());
+            timing.gpu_reductions += 1;
+            timing.all_reduce += 1;
+            timing.tcp_owned_tx += 1;
+            timing.tensor_layers += 1;
+            timing.steps += 1;
+            timing.resident_layers += 1;
+            timing.resident_nodes += 1;
+            timing.scheduled += 2;
+            timing.deferred += 2;
+            input = TensorInput::Continue {
+                state,
+                peer: rx,
+                tag,
+            };
         }
         anyhow::bail!("missing tensor output")
     }
@@ -845,9 +1373,7 @@ impl Stage {
             (1..=4).contains(&depth) && (1..=4 * depth).contains(&width),
             "invalid DAG width"
         );
-        if self.workers.is_none() {
-            self.workers = Some(Workers::new(self)?);
-        }
+        self.prepare_compute()?;
         let graph = if resident {
             self.resident_graphs[depth - 1]
                 .get(width - 1)
@@ -905,15 +1431,19 @@ impl Stage {
                 shared[i] = pair[0].seq == pair[1].seq;
             }
         }
-        let mut run = Run::new(graph, shared);
-        let mut lanes: Vec<Lane> = (0..width).map(|_| Lane::default()).collect();
+        let mut run = Run::new(graph, shared, &mut self.schedule);
+        let mut lane_storage: [Lane; 16] = Default::default();
+        let lanes = &mut lane_storage[..width];
+        for (lane, row) in lanes.iter_mut().zip(&mut self.norm_rows) {
+            lane.part = std::mem::take(row);
+        }
         let mut active_windows = 0usize;
         if !resident && self.rank != 0 && !self.plan.tensor {
             for (lane, buf) in lanes.iter_mut().zip(&mut timing.host_rows).take(width) {
                 lane.x = std::mem::take(buf);
             }
         }
-        let mut events = FuturesUnordered::new();
+        let mut events = pin!(Events::new());
         // A join spans the entire window. Never wait on a later token
         // that depends on this phase's own KV write.
         let independent = !shared.iter().any(|&v| v);
@@ -968,13 +1498,25 @@ impl Stage {
                     Op::Exchange(_) => out.timing.rx = timing.rx.take(),
                     _ => {}
                 }
-                events.push(window.execute(id, node, out, work.token, work.pos));
+                if matches!(node.op, Op::ResidentInput | Op::Decoder | Op::Project(_))
+                    || (matches!(node.op, Op::Exchange(_)) && out.lane.local.is_some())
+                {
+                    out.sample = timing.capture.sample();
+                }
+                events.as_mut().push(
+                    node.lane,
+                    window.execute(id, node, out, work.token, work.pos),
+                )?;
             }
-            timing.peak_lanes = timing.peak_lanes.max(events.len());
+            timing.peak_lanes = timing.peak_lanes.max(events.live);
             if resident && width > span {
-                timing.pipeline_concurrent = timing.pipeline_concurrent.max(events.len());
+                timing.pipeline_concurrent = timing.pipeline_concurrent.max(events.live);
             }
-            let (id, mut out) = events.next().await.context("cyclic stage dependencies")??;
+            let (id, mut out) = events
+                .as_mut()
+                .next()
+                .await
+                .context("cyclic stage dependencies")??;
             let node = &graph.nodes[id];
             if resident
                 && ((node.lane + 1) % span == 0 || node.lane + 1 == width)
@@ -983,9 +1525,47 @@ impl Stage {
             {
                 active_windows -= 1;
             }
+            let measurement = out.sample.take().map(|s| {
+                let (op, layer) = match node.op {
+                    Op::ResidentInput => ("admission", None),
+                    Op::Decoder => ("decoder", None),
+                    Op::Project(Phase::Attention(l)) => ("attention", Some(l)),
+                    Op::Project(Phase::Ffn(l)) => ("ffn", Some(l)),
+                    Op::Exchange(i) => (
+                        "reduce",
+                        Some(if self.plan.replicated_attention() {
+                            i
+                        } else {
+                            i / 2
+                        }),
+                    ),
+                    _ => unreachable!(),
+                };
+                let indices: Vec<_> = if let Some(batch) = &out.resident {
+                    (node.lane..node.lane + batch.rows.len()).collect()
+                } else {
+                    std::iter::once(node.lane)
+                        .chain(out.batch.iter().map(|(n, _)| graph.nodes[*n].lane))
+                        .collect()
+                };
+                (s, op, layer, indices)
+            });
             if let Some(done) = out.resident.take() {
                 if matches!(node.op, Op::Decoder) {
                     let range = node.lane..node.lane + done.rows.len();
+                    let copy = measurement.as_ref().and_then(|(s, _, _, _)| {
+                        if matches!(done.result, Some(infer_backend::DecoderResult::Mapped(_)))
+                            && cfg!(target_endian = "big")
+                        {
+                            let n = micro[range.clone()]
+                                .iter()
+                                .filter(|w| w.predict || window.link.is_some())
+                                .count();
+                            Some((s, n * window.dim * 4, Instant::now()))
+                        } else {
+                            None
+                        }
+                    });
                     done.publish(
                         &window,
                         &mut micro[range.clone()],
@@ -994,12 +1574,24 @@ impl Stage {
                         timing,
                         self.plan.cuts[self.rank]..self.plan.cuts[self.rank + 1],
                     )?;
+                    if let Some((s, n, t)) = copy {
+                        s.update(|v| {
+                            v.host_copy_bytes += n as u64;
+                            v.operators
+                                .push(("publish", n, t.elapsed().as_nanos() as u64));
+                        });
+                    }
                     timing.resident_nodes += 1;
                     // The decoder produced all lanes, including the node's own.
                     out.lane = std::mem::take(&mut lanes[node.lane]);
                 } else {
                     batches[node.lane / span] = Some(done);
                 }
+            }
+            if let Some((s, op, layer, indices)) = measurement {
+                timing
+                    .capture
+                    .record(s, op, layer, &indices, out.timing.gpu_wait);
             }
             if let Op::Project(Phase::Attention(l)) = node.op {
                 jobs[micro[node.lane].seq].caches[l] =
@@ -1026,7 +1618,8 @@ impl Stage {
             timing.ahb_windows += t.ahb_windows;
             timing.shared_rx += t.shared_rx;
             timing.shared_tx += t.shared_tx;
-            timing.quinn_owned_tx += t.quinn_owned_tx;
+            timing.tcp_owned_tx += t.tcp_owned_tx;
+            timing.tcp_borrowed_tx += t.tcp_borrowed_tx;
             timing.all_reduce += t.all_reduce;
             timing.gpu_reductions += t.gpu_reductions;
             timing.ahb_reductions += t.ahb_reductions;
@@ -1043,8 +1636,10 @@ impl Stage {
             self.gpu_ns += out.gpu_ns;
             run.finish(id)?;
         }
-        for (work, lane) in micro.iter_mut().zip(lanes) {
-            work.activation = lane.x;
+        for ((work, lane), buf) in micro.iter_mut().zip(lanes).zip(&mut self.norm_rows) {
+            *buf = std::mem::take(&mut lane.part);
+            work.activation = std::mem::take(&mut lane.x);
+            work.mapped = lane.mapped.take();
         }
         Ok(())
     }
@@ -1055,11 +1650,73 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cancelled_worker_ticket_cannot_reuse_running_slot() {
+        let slot = Slot {
+            state: Mutex::new(SlotState::Running),
+            wake: AtomicWaker::new(),
+        };
+        drop(Ticket {
+            slot: &slot,
+            armed: true,
+        });
+        assert!(matches!(*slot.state.lock().unwrap(), SlotState::Abandoned));
+    }
+
+    #[tokio::test]
+    async fn pending_lane_does_not_hold_back_a_ready_lane() -> Result<()> {
+        let (tx, mut rx) = oneshot::channel::<()>();
+        let mut events = pin!(Events::new());
+        async fn wait(signal: Option<&mut oneshot::Receiver<()>>, value: usize) -> usize {
+            if let Some(signal) = signal {
+                signal.await.unwrap();
+            }
+            value
+        }
+        events.as_mut().push(0, wait(Some(&mut rx), 3))?;
+        events.as_mut().push(1, wait(None, 7))?;
+        assert_eq!(events.as_mut().next().await, Some(7));
+        tx.send(()).unwrap();
+        assert_eq!(events.as_mut().next().await, Some(3));
+        assert_eq!(events.as_mut().next().await, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tensor_rx_can_finish_before_local_and_failure_cancels_wait() -> Result<()> {
+        let mut timing = Profile::default();
+        let (tx, rx) = oneshot::channel();
+        let start = Instant::now();
+        let local = async {
+            rx.await?;
+            Ok((42, start.elapsed().as_nanos().max(1)))
+        };
+        let early = async {
+            tx.send(()).unwrap();
+            Ok((5, 0))
+        };
+        let joined = join_tensor_exchange(local, early, start, &mut timing);
+        let timeout = std::time::Duration::from_secs(2);
+        assert_eq!(tokio::time::timeout(timeout, joined).await??, (42, 5));
+        assert_eq!(timing.tensor_rx_early, 1);
+        let before = (timing.gpu_wait, timing.network);
+        let failed = join_tensor_exchange::<()>(
+            std::future::pending(),
+            async { anyhow::bail!("bad peer frame") },
+            Instant::now(),
+            &mut timing,
+        );
+        assert!(tokio::time::timeout(timeout, failed).await?.is_err());
+        assert_eq!(before, (timing.gpu_wait, timing.network));
+        Ok(())
+    }
+
+    #[test]
     fn stalled_tx_does_not_block_next_decoder_or_input() -> Result<()> {
         // Downstream rank, four windows, two lanes per window. Hold TX0
         // pending while RX2 and GPU1 complete independently.
         let graph = Graph::resident(1, 2, false, 8, 4);
-        let mut run = Run::new(&graph, [false; 4]);
+        let mut scratch = ScheduleScratch::default();
+        let mut run = Run::new(&graph, [false; 4], &mut scratch);
         let first = run.take().unwrap();
         run.finish(first)?;
         let decoder0 = run.take().unwrap();
@@ -1098,7 +1755,8 @@ mod tests {
     #[test]
     fn resident_returns_can_wait_while_later_sends_progress() -> Result<()> {
         let graph = Graph::resident(0, 2, false, 4, 1);
-        let mut run = Run::new(&graph, [false; 4]);
+        let mut scratch = ScheduleScratch::default();
+        let mut run = Run::new(&graph, [false; 4], &mut scratch);
         let input = run.take().unwrap();
         assert!(matches!(graph.nodes[input].op, Op::ResidentInput));
         assert_eq!(run.take(), None);
@@ -1158,7 +1816,8 @@ mod tests {
             std::array::from_fn(|i| graph.push(i, Op::Residual, &[Some(root)]));
         let joined = graph.push(0, Op::Send, &branches.map(Some));
         for mut order in 0..24 {
-            let mut run = Run::new(&graph, [false; 4]);
+            let mut scratch = ScheduleScratch::default();
+            let mut run = Run::new(&graph, [false; 4], &mut scratch);
             assert_eq!(run.take(), Some(root));
             assert!(run.finish(joined).is_err());
             run.finish(root)?;
@@ -1189,7 +1848,8 @@ mod tests {
         for i in 0..3 {
             graph.nodes[i].kv_next = Some(i + 1);
         }
-        let mut run = Run::new(&graph, [true, false, true, false]);
+        let mut scratch = ScheduleScratch::default();
+        let mut run = Run::new(&graph, [true, false, true, false], &mut scratch);
         assert_eq!(run.take(), Some(ids[0]));
         assert_eq!(run.take(), Some(ids[2]));
         run.finish(ids[2])?;

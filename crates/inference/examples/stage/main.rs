@@ -1,4 +1,6 @@
 //! Persistent Theta decoder. One request uses one fresh cache and authenticated group.
+mod affinity;
+mod capture;
 mod dag;
 mod math;
 mod pages;
@@ -27,6 +29,7 @@ fn single_window() -> usize {
 struct Request {
     epoch: u64,
     trace_position: Option<usize>,
+    profile_position: Option<usize>,
 
     input: Vec<usize>,
     count: usize,
@@ -37,6 +40,8 @@ struct Request {
     paired: bool,
     #[serde(default)]
     scoped: bool,
+    #[serde(default)]
+    window_ack: bool,
     #[serde(default)]
     prefill_chunk: Option<usize>,
     #[serde(default)]
@@ -99,10 +104,13 @@ struct Work {
     draft: bool,
     activation: Vec<f32>,
     selected: Option<u32>,
+    mapped: Option<Box<dyn infer_backend::DecoderRead>>,
 }
 #[derive(Default)]
 struct Profile {
+    capture: capture::Capture,
     scheduled: u64,
+    ack_windows: u64,
     resident_layers: u64,
     resident_nodes: u64,
     resident_readbacks: u64,
@@ -115,7 +123,8 @@ struct Profile {
     pipeline_concurrent: usize,
     shared_tx: u64,
     ahb_windows: u64,
-    quinn_owned_tx: u64,
+    tcp_owned_tx: u64,
+    tcp_borrowed_tx: u64,
     gpu_batches: u64,
     attention_batches: u64,
     attention_rows: u64,
@@ -132,6 +141,7 @@ struct Profile {
     all_reduce: u64,
     gpu_reductions: u64,
     tensor_layers: u64,
+    tensor_rx_early: u64,
     ahb_reductions: u64,
     rx: Option<infer_tensor::Arena>,
 }
@@ -144,36 +154,64 @@ impl Profile {
         trace: &mut trace::Trace,
         step: u32,
         x: &mut [f32],
-        mut part: Vec<f32>,
+        part: Vec<f32>,
+    ) -> Result<()> {
+        #[cfg(target_endian = "little")]
+        let part = MatrixLink::owned_f32(part);
+        self.exchange_row(link, trace, step, x, None, part).await
+    }
+
+    async fn exchange_row(
+        &mut self,
+        link: &MatrixLink,
+        trace: &mut trace::Trace,
+        step: u32,
+        x: &mut [f32],
+        previous: Option<Box<dyn infer_backend::DecoderRead>>,
+        #[cfg(target_endian = "little")] part: infer_backend::Bytes,
+        #[cfg(target_endian = "big")] part: Vec<f32>,
     ) -> Result<()> {
         let start = Instant::now();
-        let peer = 1 - link.transfer_plan().rank as usize;
+        use infer_transport::collective::Call;
         let shape = [1, x.len()];
-        let bytes = std::mem::size_of_val(x);
-        link.send_contribution(peer, step, shape, &mut part).await?;
-        trace.record("send", start, bytes);
+        let call = Call::new(link.transfer_plan(), step, shape);
         let arena = self.rx.as_mut().context("tensor receive arena missing")?;
         let handle = arena.reserve(infer_tensor::Layout::contiguous(&shape)?, 64)?;
-        let verified = trace
-            .receive_into(
+        let result = async {
+            let mut writer = arena.writer(handle)?;
+            let capture = trace.start().is_some();
+            let bytes = std::mem::size_of_val(x);
+            #[cfg(target_endian = "little")]
+            let done =
+                infer_transport::collective::sum_into(link, call, part, writer.as_mut(), capture)
+                    .await?;
+            #[cfg(target_endian = "big")]
+            let done = infer_transport::collective::all_reduce_sum(
                 link,
-                peer,
-                step,
-                shape,
-                arena.writer(handle)?,
-                link.incremental().then_some(&mut part[..]),
+                call,
+                part,
+                writer.as_mut(),
+                capture,
             )
-            .await?
-            .publish();
-        self.network += start.elapsed().as_nanos();
-        let start = Instant::now();
-        if !link.incremental() {
-            add(&mut part, arena.read(verified)?)?;
+            .await?;
+            trace.exchange(start, step, &done, bytes);
+            #[cfg(target_endian = "little")]
+            let sum = done.sum;
+            #[cfg(target_endian = "big")]
+            let sum = done.sum.as_slice();
+            math::add_residual(x, previous, sum)?;
+            #[cfg(target_endian = "little")]
+            {
+                self.tcp_owned_tx += 1;
+            }
+            Ok::<_, anyhow::Error>(done.received)
         }
-        arena.release(verified)?;
-        add(x, &part)?;
-        self.compute += start.elapsed().as_nanos();
-        trace.record("reduce", start, 0);
+        .await;
+        arena.release(handle)?;
+        let received = result?;
+        self.network += received.duration_since(start).as_nanos();
+        self.compute += received.elapsed().as_nanos();
+        trace.record("reduce", received, 0);
         self.all_reduce += 1;
         Ok(())
     }
@@ -206,9 +244,14 @@ impl Stage {
         monitor: &mut thermal::Monitor,
     ) -> Result<serde_json::Value> {
         monitor.begin();
+        self.prepare_compute()?;
+        self.workers
+            .as_ref()
+            .unwrap()
+            .set_performance_cores(monitor.performance_cores());
         let kv_before = self.page_stats();
         let host_before = self.host_pool.stats();
-        let before = link.map(MatrixLink::udp_bytes).unwrap_or_default();
+        let before = link.map(MatrixLink::tcp_bytes).unwrap_or_default();
         let mut timing = Profile::default();
         if self.plan.tensor {
             // One outstanding exchange per rank. Allow 15 floats of alignment slack.
@@ -234,10 +277,15 @@ impl Stage {
         let dim = self.plan.spec.dim;
         let shape = [1, dim];
         let hybrid = !self.plan.split.is_empty();
+        let head_only = self.plan.head_cut.is_some();
         ensure!(
             req.trace_position.is_none()
                 || (req.window == 1 && req.batch.is_empty() && !req.live && !hybrid && peers <= 2),
             "trace requires single sequence window 1"
+        );
+        ensure!(
+            req.trace_position.is_none() || req.profile_position.is_none(),
+            "choose one trace mode"
         );
         self.trace = trace::Trace::new(req.trace_position);
         self.gpu_ns = 0;
@@ -245,12 +293,28 @@ impl Stage {
         let mut prefill = None;
         let mut first_selection = None;
         let mut first_sync = None;
+        // Single-sequence boundaries only. Never sum intervals across clocks
+        // or attribute prefill, live admission or speculative work to decode.
+        let track_wait = rank == 0
+            && link.is_some()
+            && req.batch.is_empty()
+            && !req.live
+            && !req.speculate
+            && req.pipeline_depth == 1
+            && self.plan.vocab_shards.is_none();
+        let mut sealed = false;
+        let mut first_wait = None;
+        let mut last_wait = None;
         let window = if hybrid { 1 } else { req.window };
         let admission = window * req.pipeline_depth;
-        timing.host_rows.resize_with(admission.max(4), Vec::new);
+        std::mem::swap(&mut timing.host_rows, &mut self.host_rows);
+        if timing.host_rows.len() < admission.max(4) {
+            timing.host_rows.resize_with(admission.max(4), Vec::new);
+        }
         let mut queue: std::collections::VecDeque<_> = (0..jobs.len()).collect();
         let mut capacity =
             self.plan.spec.context - jobs.iter().map(|j| j.tokens.len() + j.limit).sum::<usize>();
+        let mut micro = Vec::with_capacity(admission.max(2));
         while !queue.is_empty() {
             while req.live
                 && queue.len() < admission
@@ -263,14 +327,15 @@ impl Stage {
                     let mut buf = Vec::new();
                     source.by_ref().take(131072).read_until(b'\n', &mut buf)?;
                     ensure!(buf.last() == Some(&b'\n'), "truncated admission");
+                    let buf = infer_backend::Bytes::from(buf);
                     if let Some(conn) = link {
                         for r in 1..peers {
-                            conn.send_control(r, 12, &buf).await?;
+                            conn.send_control_owned(r, 12, buf.clone()).await?;
                         }
                     }
                     buf
                 } else {
-                    link.context("missing hub")?.control(0, 12).await?
+                    link.context("missing hub")?.control_bytes(0, 12).await?
                 };
                 if let Some(j) = serde_json::from_slice::<Option<Job>>(&raw)? {
                     ensure!(
@@ -290,7 +355,6 @@ impl Stage {
                 }
             }
             // Refill free slots at each token boundary. Keep one cache per sequence.
-            let mut micro = Vec::new();
             // Reserve a lane per active sequence first. Fill spare slots with
             // adjacent prefill positions, keeping each KV chain contiguous.
             // Prefer independent windows over extra positions of one sequence.
@@ -327,6 +391,7 @@ impl Stage {
                         draft: false,
                         activation: vec![],
                         selected: None,
+                        mapped: None,
                     });
                 }
             }
@@ -344,12 +409,14 @@ impl Stage {
                             draft: true,
                             activation: vec![],
                             selected: None,
+                            mapped: None,
                         });
                     }
                 }
             }
             // Hub relays with 3+ ranks forward one token at a time. Waiting for
             // the next lane at a downstream rank would stall that relay.
+            timing.capture.select(req.profile_position, &micro, &jobs);
             let local_start = timing.compute + timing.gpu_wait;
             let scheduled = req.paired && window > 1 && (direct || peers <= 2) && !hybrid;
             // Adjacent prefill positions still share a KV cursor and execute
@@ -362,7 +429,9 @@ impl Stage {
             );
             // A single Vulkan tensor lane also needs the deferred projection
             // handles produced by the DAG. Preserve the serial trace reference.
-            let serial = if self.tensor_chain && micro.len() == 1 && req.trace_position.is_none() {
+            let serial = if head_only && rank == 1 {
+                &mut micro[..0]
+            } else if self.tensor_chain && micro.len() == 1 && req.trace_position.is_none() {
                 self.select_trace(micro[0].pos, begin, false);
                 let work = &mut micro[0];
                 self.tensor_window(
@@ -383,7 +452,7 @@ impl Stage {
                     &mut micro,
                     &mut jobs,
                     tick,
-                    link,
+                    if head_only { None } else { link },
                     &mut timing,
                     resident.then_some(depth),
                 )
@@ -409,7 +478,7 @@ impl Stage {
                     self.trace.record("embedding", t, 0);
                 }
                 if self.plan.tensor {
-                    let conn = link.context("tensor parallelism requires two ranks")?;
+                    let conn = link.context("tensor parallelism requires connected ranks")?;
 
                     for (l, cache) in caches.iter_mut().enumerate() {
                         self.trace.layer = Some(l);
@@ -417,7 +486,9 @@ impl Stage {
                         let step =
                             1 + (if replicated { 1 } else { 2 }) * ((tick + j) * layers + l) as u32;
                         let t = Instant::now();
-                        let part = self.attention_part(l, &x, cache, pos)?;
+                        let part = timing.capture.run("attention", Some(l), j, || {
+                            self.attention_part(l, &x, cache, pos)
+                        })?;
                         timing.compute += t.elapsed().as_nanos();
                         self.trace.record("attention", t, 0);
                         if replicated {
@@ -428,7 +499,7 @@ impl Stage {
                                 .await?;
                         }
                         let t = Instant::now();
-                        let part = self.ffn(l, &x)?;
+                        let part = timing.capture.run("ffn", Some(l), j, || self.ffn(l, &x))?;
                         timing.compute += t.elapsed().as_nanos();
                         self.trace.record("ffn", t, 0);
                         timing
@@ -449,27 +520,49 @@ impl Stage {
                     let conn = link.as_ref().context("hybrid needs peers")?;
                     if rank == 0 {
                         let t = Instant::now();
-                        self.attention(0, &mut x, &mut caches[0], pos)?;
+                        timing.capture.run("attention", Some(0), j, || {
+                            self.attention(0, &mut x, &mut caches[0], pos)
+                        })?;
                         timing.compute += t.elapsed().as_nanos();
                     }
                     let t = Instant::now();
-                    if rank == 0 {
-                        conn.send(base + 1, shape, &x).await?
+                    #[cfg(target_endian = "little")]
+                    let shared;
+                    let input = if rank == 0 {
+                        #[cfg(target_endian = "little")]
+                        {
+                            shared = MatrixLink::owned_f32(std::mem::take(&mut x));
+                            futures_util::future::try_join_all((1..peers).map(|peer| {
+                                conn.send_owned(peer, base + 1, shape, shared.clone())
+                            }))
+                            .await?;
+                            timing.tcp_owned_tx += (peers - 1) as u64;
+                            MatrixLink::values(&shared)?
+                        }
+                        #[cfg(target_endian = "big")]
+                        {
+                            conn.send(base + 1, shape, &x).await?;
+                            x.as_slice()
+                        }
                     } else {
-                        x = conn.receive_from(0, base + 1, shape).await?
-                    }
+                        x = conn.receive_from(0, base + 1, shape).await?;
+                        x.as_slice()
+                    };
                     timing.network += t.elapsed().as_nanos();
                     let t = Instant::now();
-                    let part = self.ffn(0, &x)?;
+                    let mut part = timing
+                        .capture
+                        .run("ffn", Some(0), j, || self.ffn(0, input))?;
                     timing.compute += t.elapsed().as_nanos();
                     let t = Instant::now();
                     if rank == 0 {
-                        add(&mut x, &part)?;
+                        add(&mut part, input)?;
+                        x = part;
                         for r in 1..peers {
                             add(&mut x, &conn.receive_from(r, base + 2, shape).await?)?;
                         }
                     } else {
-                        conn.send_to(0, base + 2, shape, &part).await?
+                        conn.send_vec(0, base + 2, shape, part).await?
                     }
                     timing.reduce += 1;
                     timing.network += t.elapsed().as_nanos();
@@ -497,12 +590,14 @@ impl Stage {
                 for (l, cache) in caches.iter_mut().enumerate().take(end).skip(start) {
                     self.trace.layer = Some(l);
                     let attn = self.trace.start();
-                    self.attention(l, &mut x, cache, pos)?;
+                    timing.capture.run("attention", Some(l), j, || {
+                        self.attention(l, &mut x, cache, pos)
+                    })?;
                     if let Some(t) = attn {
                         self.trace.record("attention", t, 0);
                     }
                     let ffn = self.trace.start();
-                    let part = self.ffn(l, &x)?;
+                    let part = timing.capture.run("ffn", Some(l), j, || self.ffn(l, &x))?;
                     add(&mut x, &part)?;
                     if let Some(t) = ffn {
                         self.trace.record("ffn", t, 0);
@@ -510,14 +605,17 @@ impl Stage {
                 }
                 timing.steps += (end - start) as u64;
                 timing.compute += t.elapsed().as_nanos();
-                if let Some(conn) = &link {
+                if let Some(conn) = link.filter(|_| !head_only) {
                     let t = Instant::now();
                     if rank == 0 {
-                        conn.send_to(1, base + 3, shape, &x).await?
+                        conn.send_vec(1, base + 3, shape, std::mem::take(&mut x))
+                            .await?
                     } else if direct && rank + 1 < peers {
-                        conn.send_to(rank + 1, base + 3, shape, &x).await?
+                        conn.send_vec(rank + 1, base + 3, shape, std::mem::take(&mut x))
+                            .await?
                     } else {
-                        conn.send_to(0, base + 4, shape, &x).await?
+                        conn.send_vec(0, base + 4, shape, std::mem::take(&mut x))
+                            .await?
                     }
                     self.trace.layer = None;
                     self.trace.record("send", t, dim * 4);
@@ -526,12 +624,37 @@ impl Stage {
                 work.activation = x;
             }
             // Resident DAGs receive direct pipeline returns alongside later sends.
-            if rank == 0 && !self.plan.tensor && !(resident && (direct || peers == 2)) {
+            if head_only && micro[0].predict {
+                let conn = link.context("missing vocabulary peer")?;
+                let start = Instant::now();
+                let step = (tick * 16 + 3) as u32;
+                if rank == 0 {
+                    #[cfg(target_endian = "little")]
+                    {
+                        let bytes = MatrixLink::owned_f32(std::mem::take(&mut micro[0].activation));
+                        conn.send_owned(1, step, shape, bytes.clone()).await?;
+                        micro[0].mapped = Some(Box::new(dag::ResidentView(bytes)));
+                        timing.tcp_owned_tx += 1;
+                    }
+                    #[cfg(target_endian = "big")]
+                    conn.send_to(1, step, shape, &micro[0].activation).await?;
+                } else {
+                    micro[0].activation = conn.receive_from(0, step, shape).await?;
+                }
+                timing.network += start.elapsed().as_nanos();
+            }
+            if !head_only && rank == 0 && !self.plan.tensor && !(resident && (direct || peers == 2))
+            {
                 if let Some(conn) = &link {
                     let t = Instant::now();
                     for (j, work) in micro.iter_mut().enumerate() {
                         let base = ((tick + j) * 16) as u32;
                         for r in (if direct { peers - 1 } else { 1 })..peers {
+                            if r + 1 < peers && !conn.compact() && self.trace.start().is_none() {
+                                conn.relay_f32(r, r + 1, base + 4, base + 3, shape).await?;
+                                timing.tcp_owned_tx += 1;
+                                continue;
+                            }
                             let mut buffer = std::mem::take(&mut work.activation);
                             if buffer.is_empty() {
                                 buffer = std::mem::take(&mut timing.host_rows[j]);
@@ -542,8 +665,13 @@ impl Stage {
                                 .receive_into(conn, r, base + 4, shape, buffer, None)
                                 .await?;
                             if r + 1 < peers {
-                                conn.send_to(r + 1, base + 3, shape, &work.activation)
-                                    .await?;
+                                conn.send_vec(
+                                    r + 1,
+                                    base + 3,
+                                    shape,
+                                    std::mem::take(&mut work.activation),
+                                )
+                                .await?;
                             }
                         }
                     }
@@ -559,16 +687,64 @@ impl Stage {
                     timing.compute + timing.gpu_wait - local_start,
                 );
             }
+            self.workers
+                .as_ref()
+                .unwrap()
+                .set_performance_cores(monitor.performance_cores());
             // Only the hub needs the returned activation for token selection.
             // Recycle leaf receive rows once every send has completed.
-            if rank != 0 && !self.plan.tensor {
+            if !head_only && rank != 0 && !self.plan.tensor {
                 for (buf, w) in timing.host_rows.iter_mut().zip(&mut micro) {
                     if !w.activation.is_empty() {
                         *buf = std::mem::take(&mut w.activation);
                     }
                 }
             }
-            let mut micro = micro.into_iter().peekable();
+            let confirmed = if req.window_ack
+                && micro.len() > 1
+                && micro.iter().all(|w| w.predict && !w.draft)
+            {
+                let scope: Vec<_> = micro.iter().map(|w| [w.seq as u32, w.pos as u32]).collect();
+                let start = Instant::now();
+                let choices = if rank == 0 {
+                    let sample = timing.capture.sample();
+                    let result = infer_backend::profile::scope(sample.as_ref(), || {
+                        self.select_window(&micro)
+                    })?;
+                    if let Some(s) = sample {
+                        timing.capture.record(
+                            s,
+                            "logits_window",
+                            None,
+                            &(0..micro.len()).collect::<Vec<_>>(),
+                            0,
+                        );
+                    }
+                    Some(result)
+                } else {
+                    None
+                };
+                timing.compute += start.elapsed().as_nanos();
+                let start = Instant::now();
+                let conn = link.context("missing window link")?;
+                let ids = tokio::time::timeout(
+                    Duration::from_secs(30),
+                    conn.agree_window(
+                        (tick + 1) as u32,
+                        &scope,
+                        choices,
+                        self.plan.spec.vocab as u32,
+                    ),
+                )
+                .await
+                .context("window ACK timeout")??;
+                timing.sync += start.elapsed().as_nanos();
+                timing.ack_windows += 1;
+                Some(ids)
+            } else {
+                None
+            };
+            let mut micro = micro.drain(..).peekable();
             let mut prefetched = None;
             let window_start = tick;
             while let Some(work) = micro.next() {
@@ -602,14 +778,23 @@ impl Stage {
                 self.trace.layer = None;
                 let shard = self.plan.vocab_shards.as_deref();
                 let selects = rank == 0 || shard.is_some();
-                let candidate = if let Some(id) = work.selected {
+                let candidate = if confirmed.is_some() {
+                    None
+                } else if let Some(id) = work.selected {
                     Some((id, 0.))
                 } else if let Some((value, ns, elapsed)) = prefetched.take() {
                     self.gpu_ns += ns;
                     timing.compute += elapsed;
                     Some(value)
                 } else if selects {
-                    Some(self.select_token(&work.activation)?)
+                    Some(timing.capture.run("logits", None, lane, || {
+                        if let Some(slot) = &work.mapped {
+                            let view = slot.read();
+                            self.select_token(view.as_ref().as_ref())
+                        } else {
+                            self.select_token(&work.activation)
+                        }
+                    })?)
                 } else {
                     None
                 };
@@ -617,7 +802,9 @@ impl Stage {
                     timing.host_rows[lane] = work.activation;
                 }
                 let scope = [work.seq as u32, work.pos as u32];
-                let choice = if let Some(mode) = self.plan.vocab_shards.as_deref() {
+                let choice = if head_only {
+                    None
+                } else if let Some(mode) = self.plan.vocab_shards.as_deref() {
                     selection::choose(
                         link.context("missing tensor peer")?,
                         source,
@@ -636,14 +823,36 @@ impl Stage {
                 }
                 timing.compute += selection;
                 let t = Instant::now();
-                let id = if let Some(conn) = &link {
+                let id = if let Some(cut) = self.plan.head_cut {
+                    tokio::time::timeout(
+                        Duration::from_secs(30),
+                        selection::agree_head(
+                            link.context("missing head peer")?,
+                            [tick as u32, scope[0], scope[1]],
+                            self.plan.spec.vocab as u32,
+                            cut as u32,
+                            candidate.context("missing head candidate")?,
+                        ),
+                    )
+                    .await
+                    .context("head ACK timeout")?? as usize
+                } else if let Some(ids) = &confirmed {
+                    ids[lane] as usize
+                } else if let Some(conn) = &link {
+                    sealed = req.scoped
+                        && !req.live
+                        && !req.speculate
+                        && req.batch.is_empty()
+                        && job.output.len() + 1 == job.limit
+                        && micro.peek().is_none();
                     let agreement = tokio::time::timeout(
                         Duration::from_secs(30),
-                        conn.agree_scoped(
+                        conn.agree_and_seal(
                             tick as u32,
                             choice,
                             self.plan.spec.vocab as u32,
                             req.scoped.then_some(scope),
+                            sealed,
                         ),
                     );
                     // Only immutable independent logits can pass the ACK barrier.
@@ -651,21 +860,20 @@ impl Stage {
                     if let Some(next) = micro.peek_mut().filter(|w| {
                         req.scoped && selects && w.seq != work.seq && w.predict && !w.draft
                     }) {
-                        let mut worker = self.worker();
                         let input = std::mem::take(&mut next.activation);
-                        let compute = tokio::task::spawn_blocking(move || {
-                            let start = Instant::now();
-                            let value = worker.select_token(&input)?;
-                            Ok::<_, anyhow::Error>((
-                                value,
-                                worker.gpu_ns,
-                                start.elapsed().as_nanos(),
-                                input,
-                            ))
-                        });
+                        let mapped = next.mapped.take();
+                        let sample = timing.capture.sample();
+                        let compute =
+                            self.workers
+                                .as_ref()
+                                .unwrap()
+                                .select(input, mapped, sample.clone());
                         let (ack, result) = tokio::join!(agreement, compute);
                         let id = ack.context("token ACK timeout")??;
-                        let (value, ns, elapsed, input) = result??;
+                        let (value, ns, elapsed, input) = result?;
+                        if let Some(s) = sample {
+                            timing.capture.record(s, "logits", None, &[lane + 1], 0);
+                        }
                         next.activation = input;
                         prefetched = Some((value, ns, elapsed));
                         id as usize
@@ -687,10 +895,13 @@ impl Stage {
                     job.tokens.push(id);
                     job.output.push(id);
                     if rank == 0 {
-                        println!(
-                            "{}",
-                            json!({"token":id,"seq":work.seq,"ns":begin.elapsed().as_nanos()})
-                        );
+                        let ns = begin.elapsed().as_nanos();
+                        if track_wait {
+                            let boundary = (ns, timing.network + timing.sync, timing.all_reduce);
+                            first_wait.get_or_insert(boundary);
+                            last_wait = Some(boundary);
+                        }
+                        println!("{}", json!({"token":id,"seq":work.seq,"ns":ns}));
                     }
                 }
                 job.done = id == self.plan.spec.eos || job.output.len() == job.limit;
@@ -736,11 +947,13 @@ impl Stage {
                 "alloc_ns":after.alloc_ns-before.alloc_ns,"page_bytes":page_bytes,"tail_waste_bytes":0
             })
         };
-        let mut udp = (0, 0);
+        let mut tcp = (0, 0);
         if let Some(conn) = link {
-            conn.seal().await?;
-            udp = conn.udp_bytes();
-            udp = (udp.0 - before.0, udp.1 - before.1);
+            if !sealed {
+                conn.seal().await?;
+            }
+            tcp = conn.tcp_bytes();
+            tcp = (tcp.0 - before.0, tcp.1 - before.1);
         }
         let pipeline = json!({
             "depth": req.pipeline_depth,
@@ -752,7 +965,7 @@ impl Stage {
             "thermal":self.plan.thermal.then(||monitor.report()),"effective_window":window,
             "prefill_ns":prefill,"first_selection_ns":first_selection,"first_sync_ns":first_sync,
             "pipeline":pipeline,
-            "gpu_ahb_windows":timing.ahb_windows,"quinn_owned_tx":timing.quinn_owned_tx,
+            "gpu_ahb_windows":timing.ahb_windows,"tcp_owned_tx":timing.tcp_owned_tx,
             "gpu_shared_slots":timing.shared_slots,"gpu_shared_rx":timing.shared_rx,"gpu_shared_tx":timing.shared_tx,
             "dag_resident_nodes":timing.resident_nodes,
             "gpu_resident_tokens":timing.resident_tokens,"gpu_resident_layers":timing.resident_layers,"gpu_resident_readbacks":timing.resident_readbacks,
@@ -761,15 +974,29 @@ impl Stage {
             "kv_gpu_pages":report(kv,kv_before),"kv_host_pages":report(host,host_before),
             "cpu_jobs":timing.cpu_jobs,"peak_lanes":timing.peak_lanes,"scheduled":timing.scheduled,"deferred":timing.deferred,"gpu_wait_ns":timing.gpu_wait,
             "trace":self.trace,"gpu_dispatch_ns":self.gpu_ns,"transfer_wait_ns":timing.network,"token_sync_ns":timing.sync,
-            "udp_bytes":udp,"layers":timing.steps,"reduce":timing.reduce,"all_reduce":timing.all_reduce});
+            "tcp_bytes":tcp,"layers":timing.steps,"reduce":timing.reduce,"all_reduce":timing.all_reduce});
         if let Some(link) = link {
             let [fp32, fp16, bf16, int8, bytes, raw] = link.activation_stats();
             report["activation_tx"] = json!({"fp32":fp32,"fp16":fp16,"bf16":bf16,"int8":int8,"bytes":bytes,"fp32_bytes":raw});
         }
+        if let (Some((begin, base, rounds)), Some((end, wait, count))) = (first_wait, last_wait) {
+            if end > begin && wait >= base && wait - base <= end - begin {
+                report["decode_transport"] = json!({"span_ns":end-begin,"coordinator_wait_ns":wait-base,
+                    "sum_rounds":count-rounds,"clock":"coordinator"});
+            }
+        }
+        report["tcp_borrowed_tx"] = json!(timing.tcp_borrowed_tx);
         report["replicated_attention"] = json!(self.plan.replicated_attention());
+        report["ack_with_seal"] = json!(sealed);
+        report["ack_windows"] = json!(timing.ack_windows);
+        report["tensor_rx_early"] = json!(timing.tensor_rx_early);
         report["tensor_resident_layers"] = json!(timing.tensor_layers);
         report["gpu_reductions"] = json!(timing.gpu_reductions);
         report["gpu_ahb_reductions"] = json!(timing.ahb_reductions);
+        if let Some(pos) = req.profile_position {
+            report["operator_profile"] = timing.capture.report(pos);
+        }
+        std::mem::swap(&mut timing.host_rows, &mut self.host_rows);
         Ok(report)
     }
 }
@@ -783,11 +1010,12 @@ async fn reports(
     if let Some(conn) = link {
         if rank > 0 {
             return conn
-                .send_control(0, tag, &serde_json::to_vec(&rows[0])?)
+                .send_control_owned(0, tag, serde_json::to_vec(&rows[0])?.into())
                 .await;
         }
         for peer in 1..conn.transfer_plan().peers.len() {
-            let row: serde_json::Value = serde_json::from_slice(&conn.control(peer, tag).await?)?;
+            let row: serde_json::Value =
+                serde_json::from_slice(&conn.control_bytes(peer, tag).await?)?;
             ensure!(row["rank"] == peer, "wrong stage");
             rows.push(row);
         }
@@ -853,7 +1081,10 @@ fn probe(backend: &str, dim: usize, kind: u32) -> Result<()> {
         times.push(t.elapsed().as_nanos());
     }
     times.sort();
-    println!("{}", json!({"ns":times[4],"backend":d.name()}));
+    println!(
+        "{}",
+        json!({"ns":times[4],"backend":d.name(),"driver":d.driver()})
+    );
     Ok(())
 }
 #[tokio::main(worker_threads = 2)]
@@ -861,6 +1092,11 @@ async fn main() -> Result<()> {
     let a: Vec<String> = env::args().skip(1).collect();
     match a.first().map(String::as_str) {
         Some("pack") => return convert(),
+        Some("identity") if a.len() == 2 => {
+            let (d, _, _) = infer_device::Device::logged(&a[1])?.into_parts();
+            println!("{}", json!({"backend":d.name(),"driver":d.driver()}));
+            return Ok(());
+        }
         Some("probe") if (3..=4).contains(&a.len()) => {
             return probe(
                 &a[1],
@@ -888,6 +1124,7 @@ async fn main() -> Result<()> {
         fs::File::open(dir.join(format!("{rank}.bin")))?,
         a[5].parse()?,
     )?;
+    stage.prepare_compute()?;
     let mut monitor = thermal::Monitor::new(&stage.name(), stage.plan.thermal);
     let pem = if n > 1 {
         fs::read(dir.join(format!("{rank}.pem")))?
@@ -908,10 +1145,35 @@ async fn main() -> Result<()> {
             timeout_ms: 30000,
         };
         let pool = Pool::new(infer_transport::required(&tp)?);
-        let channel = Channel::prepare_bound(
+        let paths = &stage.plan.usb_paths;
+        let mut hub = stage.plan.hub;
+        let mut bind = None;
+        if !paths.is_empty() {
+            ensure!(
+                paths.len() == n - 1
+                    && hub.ip()
+                        == std::net::IpAddr::V4(
+                            stage.plan.usb_bridge.map_or(paths[0][0], |pair| pair[1])
+                        )
+                    && !stage.plan.direct,
+                "invalid USB topology"
+            );
+            let mut seen = std::collections::HashSet::new();
+            for ip in paths.iter().chain(stage.plan.usb_bridge.iter()).flatten() {
+                ensure!(
+                    !ip.is_unspecified() && !ip.is_loopback() && seen.insert(*ip),
+                    "ambiguous USB address"
+                );
+            }
+            if rank > 0 {
+                hub.set_ip(paths[rank - 1][0].into());
+                bind = Some(paths[rank - 1][1]);
+            }
+        }
+        let mut channel = Channel::prepare_bound(
             tp,
             Route {
-                hub: stage.plan.hub,
+                hub,
                 pins: stage
                     .plan
                     .pins
@@ -922,25 +1184,35 @@ async fn main() -> Result<()> {
             },
             &pem,
             &pool,
-            stage.plan.usb_peer,
+            bind,
         )?;
+        if rank == 0 && stage.plan.usb_bridge.is_none() {
+            for path in paths.iter().skip(1) {
+                channel.add_tether(path[0])?;
+            }
+        }
         Some(tokio::time::timeout(Duration::from_secs(120), channel.matrix_link()).await??)
     } else {
         None
     };
-    if let Some(phone) = stage.plan.usb_peer {
-        ensure!(
-            n == 2 && !phone.is_unspecified() && !phone.is_loopback(),
-            "invalid USB route"
-        );
-        let expected = if rank == 0 {
-            phone.into()
+    for (idx, [host, phone]) in stage.plan.usb_paths.iter().enumerate() {
+        let (peer, local, remote) = if rank == 0 {
+            if let Some([pc, coordinator]) = &stage.plan.usb_bridge {
+                (idx + 1, coordinator, pc)
+            } else {
+                (idx + 1, host, phone)
+            }
+        } else if rank == idx + 1 {
+            (0, phone, host)
         } else {
-            stage.plan.hub.ip()
+            continue;
         };
-        link.as_ref()
-            .context("missing USB link")?
-            .check_peer(1 - rank, expected)?;
+        let path = link.as_ref().context("missing USB link")?.peer_path(peer)?;
+        ensure!(
+            path.local == Some((*local).into())
+                && path.remote.ip() == std::net::IpAddr::V4(*remote),
+            "unexpected USB socket route"
+        );
     }
     if let Some(mode) = &stage.plan.activation {
         ensure!(stage.plan.split.is_empty(), "compact hybrid unsupported");
@@ -966,7 +1238,7 @@ async fn main() -> Result<()> {
             link.as_ref(),
             rank,
             1,
-            json!({"thermal":1,"coord":1,"dag_window":4,"pipeline_rows":stage.resident_limit,"paired":true,"ready":stage.name(),"tensor_chain":stage.tensor_chain,"usb_bound":stage.plan.usb_peer.is_some(),"activation":stage.plan.activation,"tensor":stage.plan.tensor,"rank":rank,"resident_bytes":stage.uploads,"direct":stage.plan.direct && n>=3}),
+            json!({"manifest":a[3],"weights":stage.plan.hashes[rank],"thermal":1,"coord":1,"window_ack":true,"dag_window":4,"pipeline_rows":stage.resident_limit,"paired":true,"profile_version":1,"driver":stage.driver(),"ready":stage.name(),"tensor_chain":stage.tensor_chain,"usb_bound":!stage.plan.usb_paths.is_empty(),"activation":stage.plan.activation,"tensor":stage.plan.tensor,"rank":rank,"resident_bytes":stage.uploads,"direct":stage.plan.direct && n>=3}),
         ),
     )
     .await??;
@@ -984,14 +1256,15 @@ async fn main() -> Result<()> {
                 break;
             }
             ensure!(buf.last() == Some(&b'\n'), "truncated request");
+            let buf = infer_backend::Bytes::from(buf);
             if let Some(conn) = link.as_ref() {
                 for peer in 1..n {
-                    conn.send_control(peer, 2, &buf).await?;
+                    conn.send_control_owned(peer, 2, buf.clone()).await?;
                 }
             }
             buf
         } else {
-            let buf = link.as_ref().unwrap().control(0, 2).await?;
+            let buf = link.as_ref().unwrap().control_bytes(0, 2).await?;
             if buf.is_empty() {
                 break;
             }
@@ -1022,6 +1295,18 @@ async fn main() -> Result<()> {
                     && stage.plan.split.is_empty()
                     && req.window > 1
                     && (1..=req.window).contains(&c))
+                && (!req.window_ack
+                    || (req.scoped
+                        && n >= 2
+                        && !stage.plan.tensor
+                        && stage.plan.split.is_empty()
+                        && !req.speculate
+                        && req.trace_position.is_none()))
+                && (stage.plan.head_cut.is_none()
+                    || (req.window == 1
+                        && req.pipeline_depth == 1
+                        && !req.speculate
+                        && !req.window_ack))
                 && (stage.plan.vocab_shards.is_none() || req.scoped)
                 && (!req.speculate || (req.window > 1 && stage.plan.split.is_empty()))
                 && req.input.iter().all(|&i| i < spec.vocab)

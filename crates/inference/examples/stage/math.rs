@@ -33,15 +33,21 @@ pub struct TensorLayout {
     pub replicate_attention: bool,
     pub kv_cut: usize,
     pub ffn_cuts: Vec<usize>,
+    #[serde(default)]
+    pub ffn_spans: Vec<usize>,
 }
 #[derive(Deserialize)]
 pub struct Plan {
-    pub usb_peer: Option<std::net::Ipv4Addr>,
+    #[serde(default)]
+    pub usb_bridge: Option<[std::net::Ipv4Addr; 2]>,
+    #[serde(default)]
+    pub usb_paths: Vec<[std::net::Ipv4Addr; 2]>,
     pub activation: Option<String>,
     #[serde(default)]
     pub thermal: bool,
     pub reduce_block: Option<usize>,
     pub vocab_shards: Option<String>,
+    pub head_cut: Option<usize>,
     pub tensor_layout: Option<TensorLayout>,
     #[serde(default)]
     pub direct: bool,
@@ -99,6 +105,23 @@ impl Plan {
                 && a.eps.is_finite(),
             "unsupported decoder geometry"
         );
+        if let Some(cut) = self.head_cut {
+            ensure!(
+                n == 2
+                    && !self.tensor
+                    && !self.direct
+                    && self.split.is_empty()
+                    && self.cuts == [0, a.layers, a.layers]
+                    && self.tensor_layout.is_none()
+                    && self.reduce_block.is_none()
+                    && self.activation.is_none()
+                    && self.vocab_shards.as_deref() == Some("rank0")
+                    && cut >= 2
+                    && cut <= a.vocab.saturating_sub(2),
+                "invalid head split"
+            );
+            return Ok(());
+        }
         ensure!(
             self.tensor || (self.reduce_block.is_none() && self.vocab_shards.is_none()),
             "tensor features without tensor plan"
@@ -111,8 +134,20 @@ impl Plan {
         }
         if self.tensor {
             ensure!(
-                n == 2
+                (n == 2
+                    || (n > 2
+                        && self.replicated_attention()
+                        && self.vocab_shards.is_none()
+                        && self.activation.as_deref().unwrap_or("fp32") == "fp32"))
                     && !self.direct
+                    && self.tensor_layout.as_ref().is_none_or(|t| if n == 2 {
+                        t.ffn_spans.is_empty()
+                    } else {
+                        t.ffn_spans.len() == n + 1
+                            && t.ffn_spans[0] == 0
+                            && t.ffn_spans[n] == a.ffn
+                            && t.ffn_spans.windows(2).all(|w| w[0] < w[1])
+                    })
                     && match &self.tensor_layout {
                         Some(t) =>
                             (if t.replicate_attention {
@@ -125,7 +160,7 @@ impl Plan {
                     }
                     && self.cuts.is_empty()
                     && self.split.is_empty(),
-                "invalid two-rank tensor plan"
+                "invalid tensor plan"
             );
             return Ok(());
         }
@@ -159,12 +194,12 @@ struct Matrix {
     w: Weights,
 }
 impl Matrix {
-    fn read(t: &Tensor, b: Vec<u8>, dev: &mut dyn Backend, gpu: bool) -> Result<Self> {
+    fn read(t: &Tensor, b: &mut Vec<u8>, dev: &mut dyn Backend, gpu: bool) -> Result<Self> {
         let (k, n) = (t.cols, t.rows);
         let stride = packed::stride(t.kind, k)?;
         let w = if n == 1 || (!gpu && t.kind == 0) {
             let mut row = vec![0.; k * n];
-            packed::unpack(t.kind, &b, &mut row)?;
+            packed::unpack(t.kind, b, &mut row)?;
             Weights::Dense(row)
         } else if gpu && matches!(t.kind, 6 | 8 | 12 | 14) {
             let gated = t.name.ends_with(".ffn_swiglu");
@@ -190,7 +225,7 @@ impl Matrix {
             }
             Weights::Resident(slots)
         } else {
-            Weights::Packed(t.kind, b)
+            Weights::Packed(t.kind, std::mem::take(b))
         };
         Ok(Self { k, n, w })
     }
@@ -270,6 +305,12 @@ pub struct Stage {
     pub graphs: Arc<[Graph; 4]>,
     pub resident_graphs: Arc<[Vec<Graph>; 4]>,
     pub workers: Option<Workers>,
+    pub(super) schedule: super::dag::ScheduleScratch,
+    pub(super) norm_rows: [Vec<f32>; 16],
+    pub(super) host_rows: Vec<Vec<f32>>,
+    attention_scores: Vec<f32>,
+    attention_output: Vec<f32>,
+    swiglu: Vec<f32>,
     pub gpu: bool,
     pub plan: Arc<Plan>,
     pub rank: usize,
@@ -325,6 +366,39 @@ impl Stage {
             }
             used = used.checked_add(cost).context("overflow")?;
             ensure!(used <= budget && bytes <= budget, "weight budget exceeded");
+            // Read native FP32 directly into its final aligned CPU array, or
+            // one device stripe at a time. Hash exactly the on-disk bytes.
+            #[cfg(target_endian = "little")]
+            if t.kind == 0 {
+                let k = t.cols;
+                let n = t.rows;
+                let mut read = |rows: usize| -> Result<Vec<f32>> {
+                    let mut values = vec![0f32; k * rows];
+                    let raw = bytemuck::cast_slice_mut(&mut values);
+                    input.read_exact(raw)?;
+                    hash.update(raw);
+                    ensure!(
+                        values.iter().all(|v| v.is_finite()),
+                        "nonfinite FP32 weight"
+                    );
+                    Ok(values)
+                };
+                let w = if on_gpu {
+                    let tile = (4 * 1024 * 1024 / k).min(65536);
+                    let mut slots = Vec::new();
+                    for start in (0..n).step_by(tile) {
+                        slots.push(device.pin_rows(&read(tile.min(n - start))?, k)?);
+                    }
+                    Weights::Resident(slots)
+                } else {
+                    Weights::Dense(read(n)?)
+                };
+                ensure!(
+                    weights.insert(t.name.clone(), Matrix { k, n, w }).is_none(),
+                    "duplicate tensor"
+                );
+                continue;
+            }
             let mut b = vec![0; bytes];
             input.read_exact(&mut b)?;
             hash.update(&b);
@@ -338,13 +412,13 @@ impl Stage {
                 used = used.checked_add(bytes).context("overflow")?;
                 ensure!(used <= budget, "tied output budget exceeded");
                 uploads += bytes;
-                let head = Matrix::read(t, b.clone(), device.as_mut(), true)?;
+                let head = Matrix::read(t, &mut b, device.as_mut(), true)?;
                 ensure!(
                     weights.insert("output".into(), head).is_none(),
                     "duplicate output"
                 );
             }
-            let mat = Matrix::read(t, b, device.as_mut(), on_gpu)?;
+            let mat = Matrix::read(t, &mut b, device.as_mut(), on_gpu)?;
             ensure!(
                 weights.insert(t.name.clone(), mat).is_none(),
                 "duplicate tensor"
@@ -398,7 +472,7 @@ impl Stage {
             let extra = (2 * range.len() + 16) * a.dim * 4 + 16 * (1 + range.len());
             if extra
                 + if tensor_candidate {
-                    4 * a.dim * 4 + 64
+                    44 * a.dim * 4 + 80
                 } else {
                     0
                 }
@@ -457,11 +531,12 @@ impl Stage {
                 }
             }
         }
-        // The existing pooled readback holds the local part. Charge the four
+        // Charge four batched TX and four local projection buffers plus eight
         // extra shared RX rows only on full-vector tensor plans.
         let gpu_reduction = plan.tensor
+            && plan.weights.len() == 2
             && plan.reduce_block.is_none()
-            && 4 * a.dim * 4 <= budget.saturating_sub(used)
+            && 40 * a.dim * 4 <= budget.saturating_sub(used)
             && device.configure_reduction(a.dim)?;
         let tensor_chain = tensor_candidate
             && gpu_reduction
@@ -487,11 +562,27 @@ impl Stage {
                 };
                 (1..=max)
                     .map(|width| {
-                        Graph::resident(rank, plan.weights.len(), plan.direct, width, depth)
+                        Graph::resident(
+                            rank,
+                            if plan.head_cut.is_some() {
+                                1
+                            } else {
+                                plan.weights.len()
+                            },
+                            plan.direct,
+                            width,
+                            depth,
+                        )
                     })
                     .collect()
             })),
             workers: None,
+            schedule: Default::default(),
+            norm_rows: Default::default(),
+            host_rows: Vec::new(),
+            attention_scores: Vec::new(),
+            attention_output: Vec::new(),
+            swiglu: Vec::new(),
             gpu,
             plan: Arc::new(plan),
             rank,
@@ -512,6 +603,12 @@ impl Stage {
             graphs: self.graphs.clone(),
             resident_graphs: self.resident_graphs.clone(),
             workers: None,
+            schedule: Default::default(),
+            norm_rows: Default::default(),
+            host_rows: Vec::new(),
+            attention_scores: Vec::with_capacity(self.plan.spec.context),
+            attention_output: Vec::with_capacity(self.plan.spec.dim),
+            swiglu: Vec::with_capacity(if self.gpu { 0 } else { self.plan.spec.ffn }),
             gpu: self.gpu,
             plan: self.plan.clone(),
             rank: self.rank,
@@ -523,13 +620,22 @@ impl Stage {
         }
     }
     // Check and reserve on the worker under one lock. The executor receives
-    // a notification future without a guard when Quinn still pins every slot.
+    // a notification future without a guard when TCP still pins every slot.
     pub(super) fn activation_input(&self, rows: usize) -> Result<Activation> {
         let mut device = self.device.lock().unwrap();
         if let Some(wait) = device.decoder_wait() {
             return Ok(Activation::Wait(wait));
         }
         Ok(Activation::Ready(device.decoder_input(rows)?))
+    }
+    pub(super) async fn tensor_credit(&self) -> Result<()> {
+        loop {
+            let wait = self.device.lock().unwrap().tensor_wait();
+            let Some(wait) = wait else { return Ok(()) };
+            tokio::time::timeout(std::time::Duration::from_secs(30), wait)
+                .await
+                .context("tensor TX ring stalled")?;
+        }
     }
     pub(super) fn tensor_step(
         &self,
@@ -560,7 +666,7 @@ impl Stage {
         &self,
         local: infer_backend::ReductionRow,
         remote: Box<dyn infer_backend::DecoderInput>,
-        residual: &[f32],
+        residual: infer_backend::Residual<'_>,
         mirror: Option<&[f32]>,
     ) -> Result<infer_backend::DecoderOutput> {
         self.device
@@ -602,11 +708,18 @@ impl Stage {
             None => device.submit_decoder(rows, predict),
         }
     }
+    pub fn normalize_into(&self, phase: Phase, x: &[f32], out: &mut Vec<f32>) -> Result<()> {
+        let name = match phase {
+            Phase::Attention(l) => format!("blk.{l}.attn_norm"),
+            Phase::Ffn(l) => format!("blk.{l}.ffn_norm"),
+        };
+        self.norm_into(&name, x, out)
+    }
+
     pub fn normalize(&self, phase: Phase, x: &[f32]) -> Result<Vec<f32>> {
-        match phase {
-            Phase::Attention(l) => self.norm(&format!("blk.{l}.attn_norm"), x),
-            Phase::Ffn(l) => self.norm(&format!("blk.{l}.ffn_norm"), x),
-        }
+        let mut out = Vec::new();
+        self.normalize_into(phase, x, &mut out)?;
+        Ok(out)
     }
     pub fn page_stats(&self) -> infer_backend::PageStats {
         self.device.lock().unwrap().page_stats()
@@ -618,6 +731,9 @@ impl Stage {
     pub fn select_trace(&mut self, pos: usize, begin: Instant, enabled: bool) {
         self.trace.select(pos, begin);
         self.device.lock().unwrap().trace_dispatch(enabled);
+    }
+    pub fn driver(&self) -> String {
+        self.device.lock().unwrap().driver().to_owned()
     }
     pub fn name(&self) -> String {
         self.device.lock().unwrap().name().to_owned()
@@ -638,24 +754,40 @@ impl Stage {
             .get(name)
             .with_context(|| format!("missing {name}"))?;
         ensure!(m.k == x.len() && m.n == size, "invalid {name} geometry");
-        let y: Vec<f32> = match &m.w {
-            Weights::Dense(w) => w.chunks_exact(m.k).map(|r| infer_cpu::dot(x, r)).collect(),
-            Weights::Packed(t, w) => packed::matvec(*t, w, x)?,
-            Weights::Resident(slots) => {
-                let start = Instant::now();
-                let mut y = Vec::with_capacity(m.n);
-                for &slot in slots {
-                    y.extend(self.device.lock().unwrap().matvec(slot, x)?);
-                }
-                self.gpu_ns += start.elapsed().as_nanos();
-                self.trace.gpu(
-                    "gpu_matvec_host",
-                    start,
-                    self.device.lock().unwrap().take_dispatch(),
-                );
-                y
-            }
+        let label = match name.rsplit('.').next().unwrap_or(name) {
+            "attn_q" => "host_q",
+            "attn_k" => "host_k",
+            "attn_v" => "host_v",
+            "attn_qkv" => "host_qkv",
+            "attn_output" => "host_output",
+            "ffn_gate" => "host_gate",
+            "ffn_up" => "host_up",
+            "ffn_down" => "host_down",
+            "ffn_swiglu" => "host_gate_up",
+            _ => "host_logits",
         };
+        let y: Vec<f32> = infer_backend::profile::timed(label, size, || -> Result<Vec<f32>> {
+            Ok(match &m.w {
+                Weights::Dense(w) => w.chunks_exact(m.k).map(|r| infer_cpu::dot(x, r)).collect(),
+                Weights::Packed(t, w) => packed::matvec(*t, w, x)?,
+                Weights::Resident(slots) => {
+                    let start = Instant::now();
+                    let (&first, rest) = slots.split_first().context("empty GPU projection")?;
+                    let mut y = self.device.lock().unwrap().matvec(first, x)?;
+                    y.reserve(m.n.saturating_sub(y.len()));
+                    for &slot in rest {
+                        y.extend(self.device.lock().unwrap().matvec(slot, x)?);
+                    }
+                    self.gpu_ns += start.elapsed().as_nanos();
+                    self.trace.gpu(
+                        "gpu_matvec_host",
+                        start,
+                        self.device.lock().unwrap().take_dispatch(),
+                    );
+                    y
+                }
+            })
+        })?;
         ensure!(
             y.len() == size && y.iter().all(|v| v.is_finite()),
             "nonfinite projection"
@@ -663,15 +795,50 @@ impl Stage {
         Ok(y)
     }
     fn norm(&self, name: &str, x: &[f32]) -> Result<Vec<f32>> {
-        let mut w = self.matrix(name)?.at(0)?;
+        let mut out = Vec::new();
+        self.norm_into(name, x, &mut out)?;
+        Ok(out)
+    }
+    fn norm_into(&self, name: &str, x: &[f32], out: &mut Vec<f32>) -> Result<()> {
+        let Weights::Dense(w) = &self.matrix(name)?.w else {
+            anyhow::bail!("invalid norm storage")
+        };
         ensure!(w.len() == x.len(), "bad norm");
         let a = (infer_cpu::dot(x, x) / x.len() as f32 + self.plan.spec.eps)
             .sqrt()
             .recip();
-        for (v, u) in w.iter_mut().zip(x) {
-            *v *= *u * a;
+        out.clear();
+        out.extend(w.iter().zip(x).map(|(v, u)| v * (u * a)));
+        Ok(())
+    }
+    pub(super) fn select_window(&mut self, work: &[super::Work]) -> Result<Vec<u32>> {
+        let name = if self.plan.spec.tied && !self.weights.contains_key("output") {
+            "token_embd"
+        } else {
+            "output"
+        };
+        let slot = match &self.matrix(name)?.w {
+            Weights::Resident(ids) if ids.len() == 1 => Some(ids[0]),
+            _ => None,
+        };
+        let mut tokens = Vec::with_capacity(work.len());
+        for pair in work.chunks(2) {
+            if let (Some(slot), [a, b]) = (slot, pair) {
+                let mut inputs = self.norm("output_norm", &a.activation)?;
+                inputs.extend(self.norm("output_norm", &b.activation)?);
+                let start = Instant::now();
+                let greedy = self.device.lock().unwrap().greedy_pair(slot, &inputs)?;
+                if let Some(ids) = greedy {
+                    self.gpu_ns += start.elapsed().as_nanos();
+                    tokens.extend(ids);
+                    continue;
+                }
+            }
+            for w in pair {
+                tokens.push(self.select_token(&w.activation)?.0);
+            }
         }
-        Ok(w)
+        Ok(tokens)
     }
     pub fn select_token(&mut self, x: &[f32]) -> Result<(u32, f32)> {
         let begin = Instant::now();
@@ -684,10 +851,11 @@ impl Stage {
         let head = self.matrix(name)?;
         let total = self.plan.spec.vocab;
         let split = self.plan.vocab_shards.is_some();
+        let cut = self.plan.head_cut.unwrap_or(total / 2);
         let (offset, rows) = match (split, self.rank) {
             (false, _) => (0, total),
-            (true, 0) => (0, total / 2),
-            _ => (total / 2, total - total / 2),
+            (true, 0) => (0, cut),
+            _ => (cut, total - cut),
         };
         ensure!(
             head.n == rows && head.k == a.len(),
@@ -733,18 +901,32 @@ impl Stage {
         self.ffn_projection(l, &normalized, false)?.immediate()
     }
     pub fn ffn_projection(&mut self, l: usize, x: &[f32], defer: bool) -> Result<Pending> {
-        let rows = x.len() / self.plan.spec.dim;
+        self.ffn_rows(l, &[x], defer)
+    }
+    pub fn ffn_rows(&mut self, l: usize, inputs: &[&[f32]], defer: bool) -> Result<Pending> {
+        let rows = inputs.len();
         ensure!(
-            rows > 0 && rows * self.plan.spec.dim == x.len() && rows <= self.batch_limits[l].1,
+            rows > 0
+                && inputs.iter().all(|r| r.len() == self.plan.spec.dim)
+                && rows <= self.batch_limits[l].1,
             "invalid FFN batch"
         );
+        let x = inputs[0];
         let width = if self.plan.tensor {
             let cut = self
                 .plan
                 .tensor_layout
                 .as_ref()
                 .map_or(self.plan.spec.ffn / 2, |t| t.ffn_cuts[l]);
-            if self.rank == 0 {
+            if self.plan.weights.len() > 2 {
+                let spans = &self
+                    .plan
+                    .tensor_layout
+                    .as_ref()
+                    .context("missing FFN spans")?
+                    .ffn_spans;
+                spans[self.rank + 1] - spans[self.rank]
+            } else if self.rank == 0 {
                 cut
             } else {
                 self.plan.spec.ffn - cut
@@ -774,7 +956,7 @@ impl Stage {
                             .device
                             .lock()
                             .unwrap()
-                            .submit_batch(pair.0, pair.1, x, rows)?;
+                            .submit_ffn_rows(pair.0, pair.1, inputs)?;
                         self.gpu_ns += start.elapsed().as_nanos();
                         return Ok(result);
                     }
@@ -805,6 +987,61 @@ impl Stage {
             return self
                 .project(&format!("blk.{l}.ffn_down"), &gate, x.len())
                 .map(Pending::Ready);
+        }
+        if !self.gpu {
+            let gate = self
+                .weights
+                .get(&format!("blk.{l}.ffn_gate"))
+                .context("missing FFN gate")?;
+            let up = self
+                .weights
+                .get(&format!("blk.{l}.ffn_up"))
+                .context("missing FFN up")?;
+            ensure!(
+                gate.k == x.len() && up.k == x.len() && gate.n == width && up.n == width,
+                "invalid FFN shape"
+            );
+            let mut work = std::mem::take(&mut self.swiglu);
+            work.clear();
+            let mixed = infer_backend::profile::timed("host_gate_up", width, || -> Result<()> {
+                let swiglu = |g: f32, u: f32| -> Result<f32> {
+                    let value = (g / (1. + (-g).exp())) * u;
+                    ensure!(value.is_finite(), "nonfinite SwiGLU");
+                    Ok(value)
+                };
+                match (&gate.w, &up.w) {
+                    (Weights::Dense(g), Weights::Dense(u)) => {
+                        for (g, u) in g.chunks_exact(x.len()).zip(u.chunks_exact(x.len())) {
+                            work.push(swiglu(infer_cpu::dot(x, g), infer_cpu::dot(x, u))?);
+                        }
+                    }
+                    (Weights::Packed(gt, g), Weights::Packed(ut, u)) => {
+                        let g = packed::Rows::new(*gt, g, x.len())?;
+                        let u = packed::Rows::new(*ut, u, x.len())?;
+                        for (g, u) in g.dots(x)?.zip(u.dots(x)?) {
+                            work.push(swiglu(g?, u?)?);
+                        }
+                    }
+                    (Weights::Dense(g), Weights::Packed(ut, u)) => {
+                        let u = packed::Rows::new(*ut, u, x.len())?;
+                        for (g, u) in g.chunks_exact(x.len()).zip(u.dots(x)?) {
+                            work.push(swiglu(infer_cpu::dot(x, g), u?)?);
+                        }
+                    }
+                    (Weights::Packed(gt, g), Weights::Dense(u)) => {
+                        let g = packed::Rows::new(*gt, g, x.len())?;
+                        for (g, u) in g.dots(x)?.zip(u.chunks_exact(x.len())) {
+                            work.push(swiglu(g?, infer_cpu::dot(x, u))?);
+                        }
+                    }
+                    _ => anyhow::bail!("non-host CPU FFN weights"),
+                }
+                Ok(())
+            });
+            let result =
+                mixed.and_then(|()| self.project(&format!("blk.{l}.ffn_down"), &work, x.len()));
+            self.swiglu = work;
+            return result.map(Pending::Ready);
         }
         let mut gate = self.project(&format!("blk.{l}.ffn_gate"), x, width)?;
         let up = self.project(&format!("blk.{l}.ffn_up"), x, width)?;
@@ -956,6 +1193,7 @@ impl Stage {
                 self.project(&format!("blk.{l}.attn_v"), x, width)?,
             )
         };
+        let attention_time = infer_backend::profile::active().map(|s| (s, Instant::now()));
         for j in (0..d).step_by(2) {
             let (s, c) = (pos as f32 * base.powf(-(j as f32) / d as f32)).sin_cos();
             for row in q.chunks_exact_mut(d).chain(k.chunks_exact_mut(d)) {
@@ -964,8 +1202,11 @@ impl Stage {
         }
         cache.pages.push(self.host_pool.write(&k, &v)?);
         cache.cursor += 1;
-        let mut merged = vec![0.; n];
-        let mut scores = vec![0.; pos + 1];
+        let merged = &mut self.attention_output;
+        merged.resize(n, 0.);
+        merged.fill(0.);
+        let scores = &mut self.attention_scores;
+        scores.resize(pos + 1, 0.);
         for (i, head) in q.chunks_exact(d).enumerate() {
             let start = i / (h / kv) * d;
             for (t, z) in scores.iter_mut().enumerate() {
@@ -973,7 +1214,7 @@ impl Stage {
                     / (d as f32).sqrt();
             }
             let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            for z in &mut scores {
+            for z in scores.iter_mut() {
                 *z = (*z - max).exp();
             }
             let total = scores.iter().sum::<f32>();
@@ -986,10 +1227,39 @@ impl Stage {
                 }
             }
         }
-        self.project(&format!("blk.{l}.attn_output"), &merged, x.len())
-            .map(Pending::Ready)
+        if let Some((s, t)) = attention_time {
+            s.update(|v| {
+                v.operators
+                    .push(("host_attention", n, t.elapsed().as_nanos() as u64))
+            });
+        }
+        let merged = std::mem::take(&mut self.attention_output);
+        let result = self.project(&format!("blk.{l}.attn_output"), &merged, x.len());
+        self.attention_output = merged;
+        result.map(Pending::Ready)
     }
 }
+pub(super) fn add_residual(
+    dst: &mut [f32],
+    previous: Option<Box<dyn infer_backend::DecoderRead>>,
+    part: &[f32],
+) -> Result<()> {
+    let Some(slot) = previous else {
+        return add(dst, part);
+    };
+    let view = slot.read();
+    let values = view.as_ref().as_ref();
+    ensure!(
+        values.len() == dst.len() && part.len() == dst.len(),
+        "invalid residual width"
+    );
+    for ((out, a), b) in dst.iter_mut().zip(values).zip(part) {
+        *out = a + b;
+        ensure!(out.is_finite(), "nonfinite residual");
+    }
+    Ok(())
+}
+
 pub fn add(x: &mut [f32], y: &[f32]) -> Result<()> {
     ensure!(x.len() == y.len(), "wrong residual length");
     for (v, u) in x.iter_mut().zip(y) {

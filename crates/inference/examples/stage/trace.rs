@@ -9,6 +9,7 @@ const LIMIT: usize = 310;
 struct Dispatch {
     write_bytes: u64,
     readback_bytes: u64,
+    copy_bytes: u64,
     submits: u64,
     submit_ns: u64,
     wait_ns: u64,
@@ -17,6 +18,10 @@ struct Dispatch {
 
 #[derive(Serialize)]
 struct Event {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    step: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    accepted_offset_ns: Option<u64>,
     layer: Option<usize>,
     op: &'static str,
     start_ns: u64,
@@ -70,7 +75,32 @@ impl Trace {
         self.origin.map(|_| Instant::now())
     }
     pub fn record(&mut self, op: &'static str, start: Instant, bytes: usize) {
-        self.push(op, start, bytes, None);
+        self.push(op, start, bytes, None, None);
+    }
+    pub fn exchange<T>(
+        &mut self,
+        start: Instant,
+        step: u32,
+        done: &infer_transport::collective::Completion<T>,
+        bytes: usize,
+    ) {
+        let Some(times) = done.bytes_at else { return };
+        let first = self.events.len();
+        self.push("send", start, bytes, None, Some(done.sent));
+        if let Some(event) = self.events.get_mut(first) {
+            event.accepted_offset_ns = done
+                .accepted
+                .map(|t| t.duration_since(start).as_nanos() as u64);
+        }
+        let index = self.events.len();
+        self.push("receive_wait", done.sent, bytes, None, Some(done.received));
+        for event in &mut self.events[first..] {
+            event.step = Some(step);
+        }
+        if let Some(event) = self.events.get_mut(index) {
+            event.receive_offsets_ns =
+                Some(times.map(|t| t.duration_since(done.sent).as_nanos() as u64));
+        }
     }
     pub async fn receive_into<B: AsMut<[f32]>>(
         &mut self,
@@ -104,7 +134,7 @@ impl Trace {
         start: Instant,
         stats: Option<infer_backend::DispatchStats>,
     ) {
-        self.push(op, start, 0, stats);
+        self.push(op, start, 0, stats, None);
     }
     fn push(
         &mut self,
@@ -112,6 +142,7 @@ impl Trace {
         start: Instant,
         bytes: usize,
         stats: Option<infer_backend::DispatchStats>,
+        end: Option<Instant>,
     ) {
         let Some(origin) = self.origin else { return };
         if self.events.len() == LIMIT {
@@ -119,15 +150,21 @@ impl Trace {
             return;
         }
         self.events.push(Event {
+            step: None,
+            accepted_offset_ns: None,
             layer: self.layer,
             op,
             start_ns: start.duration_since(origin).as_nanos() as u64,
-            duration_ns: start.elapsed().as_nanos() as u64,
+            duration_ns: end
+                .unwrap_or_else(Instant::now)
+                .duration_since(start)
+                .as_nanos() as u64,
             bytes,
             receive_offsets_ns: None,
             gpu: stats.map(|s| Dispatch {
                 write_bytes: s.writes,
                 readback_bytes: s.readback,
+                copy_bytes: s.copy_bytes,
                 submits: s.submits,
                 submit_ns: s.submit_ns,
                 wait_ns: s.wait_ns,
@@ -152,6 +189,7 @@ fn trace_filters_positions_and_bounds_wire_size() {
             Some(infer_backend::DispatchStats {
                 writes: u64::MAX,
                 readback: u64::MAX,
+                copy_bytes: u64::MAX,
                 submits: u64::MAX,
                 submit_ns: u64::MAX,
                 wait_ns: u64::MAX,
