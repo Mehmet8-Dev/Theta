@@ -44,6 +44,15 @@ Bu tur, kalıcı hesaplama ve bellek yollarının kalan maliyetlerini kapatır. 
 
 Bu turda işlevsel test ve benchmark çalıştırılmadı. Yeni CUDA seçiminin ve Android çekirdek dağılımının fiziksel kabulü ile tüm decode yolunun tahsissiz olması genel kabul tablosunda açık kalır.
 
+### CUDA attention, KV ve decode belleği
+
+- [ ] CUDA Q/K/V projeksiyonlarını, RoPE, attention skoru, softmax, V toplamı ve çıkış projeksiyonunu aynı aygıt akışında çalıştır.
+- [ ] CUDA KV ve sayfa tablolarını model yüklemesinde ayır. Dizileri kabul sırasında rezerve et ve iptal veya bitişte iade et.
+- [ ] Tek parça ve dilimlenmiş dense/packed ağırlıkları aynı CUDA attention yolunda işle.
+- [ ] CUDA attention sonucunu çağıranın tekrar kullanılan tamponuna yaz. CPU’ya çıkan sınırı ve sayfa sahipliğini açıkça tanımla.
+- [ ] Decode sırasında token dizisi büyümesini, pencere ve hazır iş tamponlarını, seri hesaplama çıktılarını ve ağ için geçici matris tahsislerini azalt.
+- [ ] Linux ve Android derlemelerini yap. Uygulama kapsamını kaydet ve değişiklikleri commit’le.
+
 ## T0–T10 · TCP ve USB geçişi
 
 Tek isteğin kesinleşen token/s değeri önceliklidir. [Çalıştırma ve kabul koşulları](../tcp-usb.md) bu geçişteki destek sınırlarını açıklar. Geçiş öncesi çalışma ağacı `2edf7b9329cf1af5580737972dad89505322e35a` tabanlıydı ve kaydedilmemiş değişiklikler içeriyordu. Bu kimlik tek başına bir performans referansı sağlamaz.
