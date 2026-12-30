@@ -9,7 +9,7 @@ cd "${CARGO_TARGET_DIR:-target}/debug"
 
 ## Bir defalık eşleştirme
 
-1. İlk PC’nin yerel IP adresini belirle. Örnekte 192.168.1.20 kullanılıyor. C2_GRPC_ADDR bu IP üzerinde 18444 portunu dinlemeli. İlk PC merkez worker ise WORKER_QUIC_ADDR aynı IP üzerinde 19444 portunu kullanmalı. Yerel ağda ikinci PC’den ilkine TCP 18443, TCP 18444 ve UDP 19444 erişimi gerekir.
+1. İlk PC’nin yerel IP adresini belirle. Örnekte 192.168.1.20 kullanılıyor. C2_GRPC_ADDR bu IP üzerinde 18444 portunu dinlemeli. İlk PC merkez worker ise WORKER_TCP_ADDR aynı IP üzerinde 19444 portunu kullanmalı. Yerel ağda ikinci PC’den ilkine TCP 18443, TCP 18444 ve TCP 19444 erişimi gerekir.
 2. İkinci PC’de aşağıdaki dizini hazırla. Bu dizinde yeni PC’ye ait özel anahtar saklanır.
 
 ```bash
@@ -34,7 +34,7 @@ Aşağıdaki IP’yi ilk PC’nin adresiyle değiştir. Sonraki bağlantılarda 
 ./worker-daemon 192.168.1.20:18444 "$HOME/.local/share/theta/worker.pem"
 ```
 
-Terminal açık kaldıkça worker çalışır. Ctrl+C ile durdurabilirsin. Panelde yeni kimliğin Hazır görünmesini bekle. İki PC ile ilk deneme için ağ testi seç, ilk PC’yi merkez yap ve QUIC adresine 192.168.1.20:19444 yaz. 8 KiB ve 5 tur ile planı hazırla ve başlat.
+Terminal açık kaldıkça worker çalışır. Ctrl+C ile durdurabilirsin. Panelde yeni kimliğin Hazır görünmesini bekle. İki PC ile ilk deneme için ağ testi seç, ilk PC’yi merkez yap ve TCP adresine 192.168.1.20:19444 yaz. 8 KiB ve 5 tur ile planı hazırla ve başlat.
 
 Bu üyelik ağ testi, matris çarpımı, Reduce ve All-Reduce için kullanılabilir. C6 metin API’si henüz kayıtlı PC’lere GGUF işi göndermiyor.
 
