@@ -1,4 +1,4 @@
-"""Run isolated Linux QUIC groups and emit one JSON record per case."""
+"""Run isolated Linux TCP groups and emit one JSON record per case."""
 import argparse
 import hashlib
 import json
@@ -39,12 +39,12 @@ def summarize(rows, warm, samples, error, started):
     return dict(success=success, attempted=success+failed, failed=failed,
                 skipped=samples-success-failed, error=error,
                 latency_ns={f"p{p}": times[(success*p-1)//100] for p in (50, 95, 99)} if times else None,
-                udp_tx_bytes=sum(r[2] for r in measured), udp_rx_bytes=sum(r[3] for r in measured))
+                tcp_tx_bytes=sum(r[2] for r in measured), tcp_rx_bytes=sum(r[3] for r in measured))
 
 
 def run(binary, root, op, size, count, warm, samples):
     pins = credentials(root, count)
-    with socket.socket(type=socket.SOCK_DGRAM) as sock:
+    with socket.socket(type=socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         addr = f"127.0.0.1:{sock.getsockname()[1]}"
     procs = []

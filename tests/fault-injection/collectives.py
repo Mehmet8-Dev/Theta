@@ -20,7 +20,7 @@ def worker(rank, stage=""):
     log = stack.enter_context(logs[rank].open("ab"))
     env = dict(os.environ, THETA_TEST_PAUSE=stage)
     if rank == 0:
-        env["WORKER_QUIC_ADDR"] = hub
+        env["WORKER_TCP_ADDR"] = hub
     return launch(server.parent / "worker-daemon", addr, keys[rank],
                   stderr=log, env=env)
 

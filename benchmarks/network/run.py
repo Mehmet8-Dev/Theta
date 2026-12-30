@@ -44,7 +44,7 @@ def run(node, address, peers, size, rounds):
     samples = sorted(result["elapsed_us"])
     if len(samples)!=rounds:
         raise ValueError("incomplete measurements")
-    result.update(transport="quic-mtls", network="loopback" if host.is_loopback else "non-loopback",
+    result.update(transport="tcp-mtls", network="loopback" if host.is_loopback else "non-loopback",
                   peers=peers, p50_us=samples[math.ceil(.5*rounds)-1],
                   p95_us=samples[math.ceil(.95*rounds)-1],verified=True)
     print(json.dumps(result),flush=True)
@@ -53,7 +53,7 @@ def run(node, address, peers, size, rounds):
 if __name__ == "__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("node",help="PC worker node ID")
-    parser.add_argument("address",help="IP:UDP port, matching WORKER_QUIC_ADDR")
+    parser.add_argument("address",help="IP:TCP port, matching WORKER_TCP_ADDR")
     parser.add_argument("--peers",required=True,type=int)
     parser.add_argument("--rounds",default=5,type=int)
     parser.add_argument("--bytes",type=int,nargs="+",default=[8192,16777216])

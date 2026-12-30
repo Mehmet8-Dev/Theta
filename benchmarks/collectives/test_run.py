@@ -7,7 +7,7 @@ class ReportTests(unittest.TestCase):
         rows = [[0, 999, 999, 999]] + [[i, i, 1, 2] for i in range(100, 0, -1)]
         result = summarize(rows, 1, 100, None, 101)
         self.assertEqual(result["latency_ns"], {"p50": 50, "p95": 95, "p99": 99})
-        self.assertEqual((result["udp_tx_bytes"], result["udp_rx_bytes"]), (100, 200))
+        self.assertEqual((result["tcp_tx_bytes"], result["tcp_rx_bytes"]), (100, 200))
 
     def test_timeout_counts_only_started_rounds(self):
         result = summarize([[0, 42, 1, 1]], 0, 10, "timeout", 2)

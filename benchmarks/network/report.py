@@ -20,7 +20,7 @@ def summarize(rows, peers, size):
 
 
 def report(root):
-    output = ["# QUIC deney özeti", "",
+    output = ["# TCP deney özeti", "",
               "Süreler µs, yararlı çift yönlü hızlar MiB/s. Isınma ve kurulum RTT dışında. "
               "Başarısız planda kısmi turlar doğrulanamadığından dağılıma girmez. "
               "100 örnek altındaki p99 yalnızca gözlemdir.", "",

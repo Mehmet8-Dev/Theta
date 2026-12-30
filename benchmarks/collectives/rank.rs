@@ -99,7 +99,7 @@ async fn main() -> Result<()> {
         if hub {
             println!("begin {round}");
         }
-        let (tx, rx) = link.udp_bytes();
+        let (tx, rx) = link.tcp_bytes();
         let start = Instant::now();
         tokio::time::timeout(limit, async {
             if op == "broadcast" {
@@ -137,7 +137,7 @@ async fn main() -> Result<()> {
         .await??;
         let ns = start.elapsed().as_nanos();
         if hub {
-            let (sent, received) = link.udp_bytes();
+            let (sent, received) = link.tcp_bytes();
             println!("sample {round} {ns} {} {}", sent - tx, received - rx);
         }
     }
