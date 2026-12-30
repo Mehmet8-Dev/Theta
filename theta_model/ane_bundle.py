@@ -2,6 +2,7 @@
 import hashlib
 import json
 import platform
+import subprocess
 import tempfile
 from pathlib import Path
 
@@ -65,7 +66,21 @@ def accepted_bundle(bundle, evidence):
               for layer in contract["layers"]), "Core ML package digest mismatch")
 
 
-def prepare(model, args):
+def validate_metal4_bundle(bundle):
+    contract = json.loads((bundle / "manifest.json").read_text())
+    check(isinstance(contract, dict) and contract.get("engine") == "metal4"
+          and contract.get("version") == 2, "Expected a Metal 4 ML bundle")
+    layers = contract.get("layers")
+    packages = contract.get("packages")
+    check(isinstance(layers, list) and layers
+          and all(type(layer) is int and 0 <= layer < 256 for layer in layers)
+          and layers == sorted(set(layers)) and isinstance(packages, dict),
+          "Invalid Metal 4 ML bundle layers")
+    check(all(package_digest(bundle / f"{layer}.mtlpackage") == packages.get(str(layer))
+              for layer in layers), "Metal 4 ML package digest mismatch")
+
+
+def prepare(model, args, *, metal4=False):
     check(platform.system() == "Darwin" and platform.machine() == "arm64",
           "Core ML export requires Apple Silicon macOS")
     import coremltools as ct
@@ -140,13 +155,21 @@ def prepare(model, args):
                 outputs=[ct.TensorType(name="result",dtype=np.float32)],
                 compute_precision=ct.precision.FLOAT16,
             )
-            converted.save(str(out / f"{layer}.mlpackage"))
-        packages = {str(layer): package_digest(out / f"{layer}.mlpackage") for layer in selected}
-        (out / "manifest.json").write_text(json.dumps(dict(
+            source = (root if metal4 else out) / f"{layer}.mlpackage"
+            converted.save(str(source))
+            if metal4:
+                subprocess.run(["xcrun", "-sdk", "macosx", "metal-package-builder",
+                                "-ml", str(source), "-o", str(out / f"{layer}.mtlpackage")], check=True)
+        suffix = "mtlpackage" if metal4 else "mlpackage"
+        packages = {str(layer): package_digest(out / f"{layer}.{suffix}") for layer in selected}
+        manifest = dict(
             version=2, weights=plan["hashes"][0], gguf_sha256=gguf_sha256, rank=0,
             width=spec["dim"], shape=[1, spec["dim"]], input_type="fp32", output_type="fp32",
             compute_precision="fp16", converter=ct.__version__,
             layers=selected, bytes=pinned_bytes, context=args.context, packages=packages,
-        )))
+        )
+        if metal4:
+            manifest["engine"] = "metal4"
+        (out / "manifest.json").write_text(json.dumps(manifest))
         out.rename(target)
     return target

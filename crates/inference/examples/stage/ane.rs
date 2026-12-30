@@ -1,5 +1,5 @@
-//! Core ML helper with a fixed tensor protocol. The Metal stage remains in
-//! charge of sequence state; this helper runs only stateless FFN subgraphs.
+//! Apple FFN helpers with a fixed tensor protocol. The stage keeps sequence
+//! state while Core ML or the Metal 4 command queue executes stateless FFNs.
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 use std::path::Path;
@@ -11,9 +11,10 @@ struct Contract {
     width: usize,
     layers: Vec<usize>,
     bytes: usize,
+    engine: Option<String>,
 }
 
-pub(super) struct Ane {
+pub(super) struct AppleFfn {
     contract: Contract,
     stats: Stats,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -30,32 +31,38 @@ pub(super) struct Stats {
     pub repacked_bytes: u64,
 }
 
-impl Ane {
+impl AppleFfn {
     pub fn open(
         bundle: &Path,
         weights: &str,
         width: usize,
         layers: std::ops::Range<usize>,
         budget: usize,
+        metal4: bool,
     ) -> Result<Self> {
         let contract: Contract =
             serde_json::from_slice(&std::fs::read(bundle.join("manifest.json"))?)?;
         ensure!(
             matches!(contract.version, 1 | 2)
+                && (if metal4 {
+                    contract.version == 2 && contract.engine.as_deref() == Some("metal4")
+                } else {
+                    contract.engine.is_none()
+                })
                 && contract.weights == weights
                 && contract.width == width
                 && !contract.layers.is_empty()
                 && contract.layers.iter().all(|layer| layers.contains(layer))
                 && contract.layers.windows(2).all(|pair| pair[0] < pair[1]),
-            "ANE bundle does not match the authenticated rank weights"
+            "Apple FFN bundle does not match the selected engine or rank weights"
         );
         ensure!(
             contract.bytes > 0 && contract.bytes.saturating_add(64 << 20) <= budget,
-            "insufficient ANE workspace"
+            "insufficient Apple FFN workspace"
         );
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
-            let process = apple::Process::open(bundle)?;
+            let process = apple::Process::open(bundle, budget, metal4)?;
             Ok(Self {
                 contract,
                 process,
@@ -63,7 +70,7 @@ impl Ane {
             })
         }
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-        anyhow::bail!("Core ML helper requires Apple Silicon")
+        anyhow::bail!("Apple FFN helper requires Apple Silicon")
     }
 
     pub fn layers(&self) -> &[usize] {
@@ -84,18 +91,21 @@ impl Ane {
                 && input.len() == self.contract.width
                 && output.len() == self.contract.width
                 && input.iter().all(|x| x.is_finite()),
-            "invalid ANE FFN input"
+            "invalid Apple FFN input"
         );
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         {
             let _ = output;
-            Err(anyhow::anyhow!("Core ML helper unavailable"))
+            Err(anyhow::anyhow!("Apple FFN helper unavailable"))
         }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
             let start = std::time::Instant::now();
             let (prediction_ns, repacked_bytes) = self.process.call(layer as u32, input, output)?;
-            ensure!(output.iter().all(|x| x.is_finite()), "nonfinite ANE result");
+            ensure!(
+                output.iter().all(|x| x.is_finite()),
+                "nonfinite Apple FFN result"
+            );
             self.stats.rows += 1;
             self.stats.input_bytes += (input.len() * 4) as u64;
             self.stats.output_bytes += (output.len() * 4) as u64;
@@ -127,14 +137,19 @@ mod apple {
     }
 
     impl Process {
-        pub fn open(bundle: &Path) -> Result<Self> {
-            let helper = std::env::current_exe()?.with_file_name("theta-ane");
-            let mut child = Command::new(helper)
-                .arg(bundle)
+        pub fn open(bundle: &Path, budget: usize, metal4: bool) -> Result<Self> {
+            let name = if metal4 { "theta-metal4" } else { "theta-ane" };
+            let helper = std::env::current_exe()?.with_file_name(name);
+            let mut command = Command::new(helper);
+            command.arg(bundle);
+            if metal4 {
+                command.arg(budget.to_string());
+            }
+            let mut child = command
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .spawn()
-                .context("build or install the theta-ane helper beside stage")?;
+                .with_context(|| format!("build or install {name} beside stage"))?;
             let input = child.stdin.take().unwrap();
             let output = child.stdout.take().unwrap();
             let mut process = Self {
@@ -156,10 +171,14 @@ mod apple {
             let mut ready = [0; 4];
             process.read(&mut ready, Duration::from_secs(120))?;
             ensure!(
-                ready == *b"ANE1" || ready == *b"ANE2",
-                "invalid Core ML helper handshake"
+                if metal4 {
+                    ready == *b"MTL4"
+                } else {
+                    ready == *b"ANE1" || ready == *b"ANE2"
+                },
+                "invalid Apple FFN helper handshake"
             );
-            process.reports_prediction = ready == *b"ANE2";
+            process.reports_prediction = ready != *b"ANE1";
             Ok(process)
         }
 

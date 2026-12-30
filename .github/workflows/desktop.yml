@@ -50,7 +50,7 @@ jobs:
           cp target/debug/{infer-cli,worker-daemon} infrastructure/desktop/{Theta.command,README.md} LICENSE pack/
           if [[ "$(uname -m)" == "arm64" ]]; then
             mkdir -p pack/model pack/theta_model pack/benchmarks/collectives
-            cp target/release/examples/{stage,theta-ane} pack/model/
+            cp target/release/examples/{stage,theta-ane,theta-metal4} pack/model/
             cp theta theta_ops.py pack/
             cp theta_model/*.py pack/theta_model/
             cp benchmarks/collectives/run.py pack/benchmarks/collectives/

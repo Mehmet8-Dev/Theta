@@ -222,6 +222,17 @@ class Group:
                   "Mac TCP ring requires two or three explicitly addressed SSH workers and pipeline placement")
         self.ane_bundle = getattr(args, "ane_bundle", None)
         self.ane_mode = getattr(args, "ane", None)
+        self.metal4_ml_bundle = getattr(args, "metal4_ml_bundle", None)
+        if self.metal4_ml_bundle:
+            check(platform.system() == "Darwin" and platform.machine() == "arm64"
+                  and args.backends in ("metal", "metal:0")
+                  and not (self.macs or args.android or args.tensor or args.hybrid or args.ranks != 1
+                           or getattr(args, "groups", 1) != 1 or getattr(args, "prepare_pair", None)
+                           or getattr(args, "optimize", False)
+                           or self.ane_bundle or self.ane_mode in ("auto", "required")),
+                  "Metal 4 ML requires one Apple Silicon Metal rank and exclusive FFN selection")
+            from .ane_bundle import validate_metal4_bundle
+            validate_metal4_bundle(self.metal4_ml_bundle)
         self.ane_reason = "disabled"
         if self.ane_mode == "off":
             self.ane_bundle = None
@@ -559,6 +570,8 @@ class Group:
         if self.ane_bundle:
             self.plan["ane_bundle"] = str(self.ane_bundle.resolve())
             self.plan["ane_auto"] = self.ane_mode == "auto"
+        if self.metal4_ml_bundle:
+            self.plan["metal4_ml_bundle"] = str(self.metal4_ml_bundle.resolve())
         self.tensor = self.plan["tensor"]
         if self.usb_peer:
             paths = [self.usb_paths[serial] for serial in devices[1:]]
@@ -663,6 +676,8 @@ class Group:
         if self.ane_mode != "auto" and self.ane_bundle:
             check(self.ready[0].get("ane_plan_admitted"),
                   "Core ML plan was not admitted")
+        if self.metal4_ml_bundle:
+            check(self.ready[0].get("metal4_ml_admitted"), "Metal 4 ML plan was not admitted")
         self.ready[0]["ane_selection"] = self.ane_reason
         if self.rdma_ports or self.rdma_edges:
             expected = "tb-rdma-direct" if self.rdma_direct else "tb-rdma-staged"

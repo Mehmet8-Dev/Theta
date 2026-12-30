@@ -5,7 +5,7 @@ Bu liste P1-APPLE planının kod durumunu ve açık kabul koşullarını izler. 
 | Aşama | Kullanılabilir yol | Açık işler |
 | --- | --- | --- |
 | AP1 | Metal aileleri, çalışma kümesi önerisi, Core ML aygıtları, köprü üyeleri, IPv4 rota türü ve iki uçta Verbs port durumu | [ ] Ethernet, Thunderbolt IP ve Thunderbolt RDMA raporlarını aynı iki Mac’te kaydet |
-| AP2 | `metal:0` ile wgpu’nun Metal HAL’i üzerinden dense ve paketli projeksiyonlar. Metal 4 kuyruğu, derleyicisi ve GPU ailesi ayrı raporlanır | [ ] Fiziksel Metal’de F32, F16, Q8_0, Q5_0, Q4_K ve Q6_K referans karşılaştırmalarını tamamla. Metal 4 ML komut yolunu ayrıca geliştir ve doğrula |
+| AP2 | `metal:0` ile dense ve paketli projeksiyonlar. Sabit FFN dilimi için açık seçimli Metal 4 ML komut kuyruğu, giriş/çıkış tensörleri ve tamamlanma denetimi | [ ] Fiziksel Metal’de F32, F16, Q8_0, Q5_0, Q4_K ve Q6_K referans karşılaştırmalarını ve Metal 4 FFN izini doğrula |
 | AP3 | Tek GPU dilimine sığan F32, F16’dan F32’ye çevrilen ve paketli matrislerde kalıcı decoder, KV sayfaları ve uygun vocabulary head’de GPU greedy seçimi | [ ] Çok dilimli dense katmanları kalıcı yola al. Tek Mac’te EOS, iptal, eşzamanlı istekler ve bellek sınırını doğrula |
 | AP4 | SSH yaşam döngüsü, rank başına ağırlık parçası, bağlanmış IPv4 ve mTLS | [ ] İki Mac’te pipeline ve FFN/SUM çalıştır. C2 üyelik akışından model stage’i başlatmayı bağla |
 | AP5 | `MatrixLink` içinde TCP kontrolü, FP32 yan taşıyıcı, kredi ve token onayı, taklit Verbs ile sıralı yıldız SUM ve kısa alım testleri | [ ] Aynı sınırları fiziksel Verbs sağlayıcısında doğrula |
@@ -18,6 +18,8 @@ Bu liste P1-APPLE planının kod durumunu ve açık kabul koşullarını izler. 
 | AP12 | arm64 paketleme işi, aygıt raporu ve geri dönüş seçenekleri | [ ] macOS arm64 arşivini yerel olarak kurup çalıştır. Tek Mac, çift Mac TCP, ara tamponlu ve ortak tamponlu RDMA ile ANE açık/kapalı kabul kayıtlarını ayır |
 
 ## Fiziksel kurulum
+
+Metal 4 FFN için macOS 26 ve `metal-package-builder` içeren Xcode Metal araçlarıyla `./theta model prepare-metal4-ml MODEL.gguf BUNDLE --layer N` çalıştır. Yerel stage’i `--backends metal:0 --metal4-ml-bundle BUNDLE` ile aç. `metal4_ml_admitted` ve `metal4_ml_bridge` komut yolunu ve uygulama sınırındaki aktarımı raporlar. Fabrika ve aile raporu ile gerçek çalışma aygıtını Instruments izinde karşılaştır. [Apple Metal 4 ML komut yolu](https://developer.apple.com/documentation/metal/running-a-machine-learning-model-on-the-gpu-timeline)
 
 1. Her Mac’te `./theta model apple --peer PEER_IPV4 --rdma-port rdma_en2` raporunu kaydet. `--helper` ile `theta-ane` yolu verilebilir. Konfigürasyonda her kabloya numara ver ve iki uçtaki Mac, arayüz ve Verbs portunu birlikte kaydet. Yönetim IPv4’ü ile doğrudan Verbs portu ayrı ayarlardır. Verbs için macOS 26.2 veya sonrası, Thunderbolt 5 ve portun IPv4 eşlemeli GID’si gerekir. [Apple TN3205](https://developer.apple.com/documentation/technotes/tn3205-low-latency-communication-with-rdma-over-thunderbolt)
 2. İlk çift Mac çalıştırmasında `--backends metal:0 --mac USER@HOST --mac-stage /ABSOLUTE/PATH/model/stage --hub HUB_IPV4 --mac-ip PEER_IPV4 --transport tcp` kullan. Pipeline kabulünden sonra `--tensor --tensor-sync ffn` ile aynı model parçası ve çıktı sözleşmesini doğrula.

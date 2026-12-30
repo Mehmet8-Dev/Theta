@@ -19,12 +19,14 @@ def configure(commands):
     apple.add_argument("--helper", type=Path, help="Path to the packaged theta-ane inventory helper")
     apple.add_argument("--trace-digest", type=Path, metavar="INSTRUMENTS_TRACE",
                        help="Print the content digest for an ANE acceptance trace")
-    ane = sub.add_parser("prepare-ane", help="Export a local Core ML FFN bundle")
-    ane.add_argument("path", type=Path)
-    ane.add_argument("output", type=Path)
-    ane.add_argument("--context", type=int, default=512)
-    ane.add_argument("--memory", type=int, default=2048, help="Standalone Metal stage budget in MiB")
-    ane.add_argument("--layer", action="append", type=int, required=True)
+    for command, help_text in (("prepare-ane", "Export a local Core ML FFN bundle"),
+                               ("prepare-metal4-ml", "Export a Metal 4 ML FFN bundle")):
+        export = sub.add_parser(command, help=help_text)
+        export.add_argument("path", type=Path)
+        export.add_argument("output", type=Path)
+        export.add_argument("--context", type=int, default=512)
+        export.add_argument("--memory", type=int, default=2048, help="Standalone Metal stage budget in MiB")
+        export.add_argument("--layer", action="append", type=int, required=True)
     for op in ("inspect", "quantize", "run", "serve"):
         p = sub.add_parser(op)
         p.add_argument("path", type=Path)
@@ -86,6 +88,8 @@ def configure(commands):
             p.add_argument("--backends", default="cpu")
             p.add_argument("--ane-bundle", type=Path,
                            help="Use a locally exported Core ML FFN bundle with one Metal stage")
+            p.add_argument("--metal4-ml-bundle", type=Path,
+                           help="Dispatch selected FFNs using the Metal 4 ML command encoder")
             p.add_argument("--ane", choices=("auto", "required", "off"),
                            help="Select Core ML using physically accepted evidence for this Mac")
             p.add_argument("--ane-evidence", type=Path,
@@ -171,10 +175,10 @@ def main(args, root, data, kit):
         print(json.dumps(capabilities(args.peer, rdma_port=args.rdma_port, helper=helper), indent=2))
         return
     model = Model(args.path)
-    if args.op == "prepare-ane":
+    if args.op in ("prepare-ane", "prepare-metal4-ml"):
         from .ane_bundle import prepare
 
-        print(prepare(model, args))
+        print(prepare(model, args, metal4=args.op == "prepare-metal4-ml"))
         return
     if args.op == "inspect":
         print(

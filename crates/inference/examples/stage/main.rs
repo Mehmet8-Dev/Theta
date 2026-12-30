@@ -1114,10 +1114,18 @@ impl Stage {
                     "sum_rounds":count-rounds,"clock":"coordinator"});
             }
         }
-        report["ane_jobs"] = json!(timing.ane_jobs);
+        let metal4 = self.plan.metal4_ml_bundle.is_some();
+        report["ane_jobs"] = json!(if metal4 { 0 } else { timing.ane_jobs });
+        if metal4 {
+            report["metal4_ml_jobs"] = json!(timing.ane_jobs);
+        }
         if let (Some(before), Some(engine)) = (ane_before, &self.ane) {
             let after = engine.lock().unwrap().stats();
-            report["ane_bridge"] = json!({
+            report[if metal4 {
+                "metal4_ml_bridge"
+            } else {
+                "ane_bridge"
+            }] = json!({
                 "rows":after.rows-before.rows,"input_bytes":after.input_bytes-before.input_bytes,
                 "output_bytes":after.output_bytes-before.output_bytes,"elapsed_ns":after.bridge_ns-before.bridge_ns,
                 "prediction_ns":after.prediction_ns-before.prediction_ns,
@@ -1426,7 +1434,7 @@ async fn main() -> Result<()> {
             link.as_ref(),
             rank,
             1,
-            json!({"manifest":a[3],"weights":stage.plan.hashes[rank],"thermal":1,"coord":1,"window_ack":true,"dag_window":4,"pipeline_rows":stage.resident_limit,"paired":true,"profile_version":1,"driver":stage.driver(),"ready":stage.name(),"tensor_chain":stage.tensor_chain,"usb_bound":!stage.plan.usb_paths.is_empty(),"data_transport":link.as_ref().map_or("local", MatrixLink::data_transport),"ane_plan_admitted":stage.ane.is_some(),"ane_admission_error":stage.ane_admission_error,"activation":stage.plan.activation,"tensor":stage.plan.tensor,"rank":rank,"resident_bytes":stage.uploads,"direct":stage.plan.direct && n>=3}),
+            json!({"manifest":a[3],"weights":stage.plan.hashes[rank],"thermal":1,"coord":1,"window_ack":true,"dag_window":4,"pipeline_rows":stage.resident_limit,"paired":true,"profile_version":1,"driver":stage.driver(),"ready":stage.name(),"tensor_chain":stage.tensor_chain,"usb_bound":!stage.plan.usb_paths.is_empty(),"data_transport":link.as_ref().map_or("local", MatrixLink::data_transport),"ane_plan_admitted":stage.ane.is_some() && stage.plan.metal4_ml_bundle.is_none(),"metal4_ml_admitted":stage.ane.is_some() && stage.plan.metal4_ml_bundle.is_some(),"ane_admission_error":stage.ane_admission_error,"activation":stage.plan.activation,"tensor":stage.plan.tensor,"rank":rank,"resident_bytes":stage.uploads,"direct":stage.plan.direct && n>=3}),
         ),
     )
     .await??;

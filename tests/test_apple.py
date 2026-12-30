@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from tests.test_groups import options
 from tests.test_native_model import fixture
-from theta_model.ane_bundle import accepted_bundle, package_digest, trace_digest
+from theta_model.ane_bundle import accepted_bundle, package_digest, trace_digest, validate_metal4_bundle
 from theta_model.apple import _rdma_ports, cable_edges, capabilities, rdma_status, tcp_route
 from theta_model.gguf import Model
 from theta_model.mac_rank import MacRank
@@ -17,6 +17,21 @@ from theta_model.runtime import Group
 
 
 class AppleAdmission(unittest.TestCase):
+    def test_metal4_bundle_requires_the_exported_package(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            package = root / "0.mtlpackage"
+            package.mkdir()
+            data = package / "library"
+            data.write_bytes(b"metal package")
+            manifest = dict(version=2, engine="metal4", layers=[0],
+                            packages={"0": package_digest(package)})
+            (root / "manifest.json").write_text(json.dumps(manifest))
+            validate_metal4_bundle(root)
+            data.write_bytes(b"replaced package")
+            with self.assertRaisesRegex(ValueError, "Metal 4 ML package digest mismatch"):
+                validate_metal4_bundle(root)
+
     def test_ssh_host_key_verification_and_argument_boundaries(self):
         rank = MacRank("alice@studio.local", "/opt/Theta Rank/stage")
         argv = rank.command(rank.stage, "serve", "/tmp/name with spaces")

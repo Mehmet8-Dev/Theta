@@ -41,6 +41,8 @@ pub struct Plan {
     #[serde(default)]
     pub ane_bundle: Option<std::path::PathBuf>,
     #[serde(default)]
+    pub metal4_ml_bundle: Option<std::path::PathBuf>,
+    #[serde(default)]
     pub ane_auto: bool,
     #[serde(default)]
     pub rdma_ports: Vec<String>,
@@ -145,7 +147,8 @@ impl Plan {
                 || (!self.rdma_ports.is_empty()
                     && !self.tensor
                     && self.head_cut.is_none()
-                    && self.ane_bundle.is_none()),
+                    && self.ane_bundle.is_none()
+                    && self.metal4_ml_bundle.is_none()),
             "direct RDMA requires a two-rank resident Metal pipeline"
         );
         ensure!(
@@ -490,7 +493,7 @@ pub(super) enum Activation {
 }
 
 pub struct Stage {
-    pub(super) ane: Option<Arc<Mutex<super::ane::Ane>>>,
+    pub(super) ane: Option<Arc<Mutex<super::ane::AppleFfn>>>,
     pub(super) ane_layers: [bool; 256],
     pub(super) ane_admission_error: Option<String>,
     pub host_pool: super::pages::Pool,
@@ -539,13 +542,15 @@ impl Stage {
         budget: usize,
     ) -> Result<Self> {
         plan.check(rank)?;
+        let has_apple_ffn = plan.ane_bundle.is_some() || plan.metal4_ml_bundle.is_some();
         ensure!(
-            plan.ane_bundle.is_none()
-                || (backend.starts_with("metal")
-                    && !plan.tensor
-                    && plan.weights.len() == 1
-                    && plan.split.is_empty()),
-            "ANE bundles currently require a single Metal stage"
+            !(plan.ane_bundle.is_some() && plan.metal4_ml_bundle.is_some())
+                && (!has_apple_ffn
+                    || (matches!(backend, "metal" | "metal:0")
+                        && !plan.tensor
+                        && plan.weights.len() == 1
+                        && plan.split.is_empty())),
+            "Apple FFN selection requires one engine and a single Metal stage"
         );
         let (mut device, _, _) = infer_device::Device::logged(backend)?.into_parts();
         let cuda = device.name().starts_with("cuda:");
@@ -952,20 +957,24 @@ impl Stage {
         let ane = plan
             .ane_bundle
             .as_ref()
+            .or(plan.metal4_ml_bundle.as_ref())
             .map(|bundle| {
-                super::ane::Ane::open(
+                super::ane::AppleFfn::open(
                     bundle,
                     &plan.hashes[rank],
                     a.dim,
                     attention_layers.clone(),
                     budget.saturating_sub(used),
+                    plan.metal4_ml_bundle.is_some(),
                 )
                 .map(|engine| Arc::new(Mutex::new(engine)))
             })
             .transpose();
         let (ane, ane_admission_error) = match ane {
             Ok(engine) => (engine, None),
-            Err(error) if plan.ane_auto => (None, Some(format!("{error:#}"))),
+            Err(error) if plan.ane_auto && plan.metal4_ml_bundle.is_none() => {
+                (None, Some(format!("{error:#}")))
+            }
             Err(error) => return Err(error),
         };
         let mut ane_layers = [false; 256];
@@ -973,7 +982,7 @@ impl Stage {
             for &layer in engine.lock().unwrap().layers() {
                 ane_layers[layer] = true;
             }
-            // A fused Metal graph contains its own FFN and would bypass the ANE route.
+            // A fused Metal graph contains its own FFN and would bypass the selected helper.
             resident_limit = 0;
         }
         Ok(Self {
