@@ -196,6 +196,15 @@ class Model:
         take = stride(t, d - c)
         check(0 <= a < b <= n and 0 <= c < d <= k, "Invalid slice")
         start = self.data + off + a * row
+        if isinstance(f, memoryview):
+            end = start + (b-a-1)*row + skip + take
+            check(end <= len(f), "Truncated weight slice")
+            if take == row:
+                yield f[start:end]
+            else:
+                for offset in range(start+skip, end, row):
+                    yield f[offset:offset+take]
+            return
         if take == row:
             f.seek(start)
             left = (b - a) * row

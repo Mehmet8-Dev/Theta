@@ -2,6 +2,7 @@
 
 import hashlib
 import math
+import mmap
 
 from .gguf import BLOCK, check, stride
 
@@ -32,6 +33,15 @@ def parts(model, spec, cuts, split):
                 )
             )
     return groups
+
+
+def layer_cost(profile, layer, hidden, fallback):
+    """Use a measured width only when it matches exactly."""
+    return profile.get("layer_costs", {}).get(str(layer), {}).get(str(hidden), fallback)
+
+
+def span_cost(profile, start, end, hidden):
+    return sum(layer_cost(profile, layer, hidden, profile["ns"]) for layer in range(start, end))
 
 
 def schedule(model, spec, profiles, hybrid, *, latency=False):
@@ -95,11 +105,13 @@ def schedule(model, spec, profiles, hybrid, *, latency=False):
         nxt = {}
         for start, (slow, total, cuts) in prev.items():
             used = fixed[i]
+            elapsed = p["network_ns"]
             for end in range(start + 1, spec["layers"] + 2 - n + i):
                 used += costs[i][end - 1]
                 if used > p["budget"]:
                     break
-                elapsed = (end - start) * p["ns"] + p["network_ns"]
+                width = split[i+1] - split[i] if hybrid and end == 1 else spec["ffn"]
+                elapsed += layer_cost(p, end-1, width, p["ns"])
                 score = (max(slow, elapsed), total + elapsed, cuts + [end])
                 if end not in nxt or objective(*score) < objective(*nxt[end]):
                     nxt[end] = score
@@ -171,11 +183,14 @@ def tensor_layout(model, spec, percent, ffn_blocks=None, *, replicate=False):
 
 def tensor_parts(model, spec, profiles, layout=None, vocab_shards=None):
     """Two GQA shards, with replicated input embeddings and local KV."""
-    check(len(profiles) == 2, "Need two ranks")
+    spans = (layout or {}).get("ffn_spans")
+    check(len(profiles) == 2 or (spans and len(spans)==len(profiles)+1
+          and spans[0]==0 and spans[-1]==spec["ffn"] and all(a<b for a,b in zip(spans,spans[1:]))
+          and layout.get("replicate_attention") and not vocab_shards), "Invalid tensor group")
     layout = layout or tensor_layout(model, spec, 50)
     kv = layout["kv_cut"]
     replicate = layout.get("replicate_attention", False)
-    groups = [[], []]
+    groups = [[] for _ in profiles]
     for i, profile in enumerate(profiles):
         used = (
             8
@@ -197,7 +212,11 @@ def tensor_parts(model, spec, profiles, layout=None, vocab_shards=None):
                 cut = layout["ffn_cuts"][int(name.split(".")[1])]
             elif op in ("attn_q", "attn_k", "attn_v", "attn_output"):
                 cut = (k if op == "attn_output" else n) * kv // spec["kv"]
-            if replicate and op.startswith("attn_"):
+            if spans and op in ("ffn_gate","ffn_up"):
+                rows = spans[i], spans[i+1]
+            elif spans and op=="ffn_down":
+                cols = spans[i], spans[i+1]
+            elif replicate and op.startswith("attn_"):
                 pass  # full Q/K/V, output and norm on both ranks
             elif op in ("attn_q", "attn_k", "attn_v", "ffn_gate", "ffn_up"):
                 rows = (0, cut) if i == 0 else (cut, n)
@@ -243,31 +262,80 @@ def balanced_ffn(model, spec, profiles, vocab_shards):
     attention = 2 * spec["dim"] * (spec["heads"] + spec["kv"]) // spec["heads"]
     columns = attention + 3 * spec["ffn"]
 
-    def score(left):
-        work = [attention + 3 * block * share for share in (left, units - left)]
-        return max(c * w for c, w in zip(costs, work)), abs(2 * left - units)
+    def layer_time(layer, left):
+        times = []
+        for profile, cost, share in zip(profiles, costs, (left, units-left)):
+            width = block * share
+            fallback = cost * (attention + 3 * width)
+            measured = layer_cost(profile, layer, width, None)
+            times.append(measured * columns if measured is not None else fallback)
+        return max(times)
 
-    # Equal devices keep the alternating split for odd block counts.
+    calibrated = any(p.get("layer_costs") for p in profiles)
+
+    def score(left):
+        if calibrated:
+            total = sum(layer_time(layer, left) for layer in range(spec["layers"]))
+        else:
+            total = spec["layers"] * layer_time(0, left)
+        return total, abs(2 * left - units)
+
     candidates = sorted(range(1, units), key=score)
     if costs[0] == costs[1] and units % 2 and spec["layers"] % 2 == 0:
-        candidates.insert(0, None)
+        alternate = sum(layer_time(i, units//2 + i%2) for i in range(spec["layers"]))
+        if alternate <= score(candidates[0])[0]:
+            candidates.insert(0, None)
     for blocks in candidates:
         layout = tensor_layout(model, spec, 50, blocks, replicate=True)
         try:
             groups = tensor_parts(model, spec, profiles, layout, vocab_shards)
         except TensorBudgetError:
             continue
-        estimate = sum(score(cut // block)[0] for cut in layout["ffn_cuts"]) // columns
+        estimate = sum(layer_time(i, cut // block) for i, cut in enumerate(layout["ffn_cuts"])) // columns
         return layout, groups, estimate
     raise TensorBudgetError("No replicated FFN split fits both memory budgets")
 
 
+def head_parts(model, spec, profiles, percent):
+    """Keep KV on rank zero and divide the output rows across both devices."""
+    check(len(profiles) == 2 and spec["vocab"] >= 4, "Need two nonempty head shards")
+    check(percent is None or (type(percent) is int and 0 < percent < 100), "Invalid head split")
+    costs = [p["ns"] for p in profiles]
+    check(min(costs) > 0, "Invalid head calibration")
+    total = spec["vocab"]
+    cut = round(total * (costs[1] / sum(costs) if percent is None else percent / 100))
+    groups = [[], []]
+    fixed = [8 * spec["context"] * spec["layers"] * spec["kv"] * (spec["dim"] // spec["heads"]), 0]
+    for key, (shape, kind, _) in model.tensors.items():
+        name = key.removesuffix(".weight")
+        if name == "output":
+            continue
+        k, n = shape[0], math.prod(shape[1:])
+        for rank in ([0, 1] if name == "output_norm" else [0]):
+            dense = (profiles[rank]["gpu"] and n > 1 and name != "token_embd"
+                     and kind not in (6, 8, 12, 14))
+            fixed[rank] += n * (4 * k if dense else stride(kind, k))
+            groups[rank].append((key, (0, n), (0, k), dict(name=name, kind=kind, cols=k, rows=n)))
+    key = "token_embd.weight" if spec["tied"] else "output.weight"
+    (k, n), kind, _ = model.tensors[key]
+    check((k, n) == (spec["dim"], total), "Unexpected vocabulary dimensions")
+    capacity = [(p["budget"] - used) // (4 * k if p["gpu"] and kind not in (6, 8, 12, 14)
+                                         else stride(kind, k)) for p, used in zip(profiles, fixed)]
+    low, high = max(2, total - capacity[1]), min(total - 2, capacity[0])
+    if percent is None:
+        cut = max(low, min(high, cut))
+    check(low <= cut <= high, "Head split exceeds budget or leaves fewer than two rows")
+    for group, span in zip(groups, [(0, cut), (cut, total)]):
+        group.append((key, span, (0, k), dict(name="output", kind=kind, cols=k, rows=span[1]-span[0])))
+    return groups, cut
+
+
 def stage_files(
     model, spec, profiles, hybrid, root, pins, tensor=False, tensor_percent=None, ffn_blocks=None,
-    vocab_shards=None, reduce_block=None, tensor_sync="full",
+    vocab_shards=None, reduce_block=None, tensor_sync="full", placement=None,
 ):
     check(tensor or tensor_sync in ("full", "auto"), "Selected sync mode requires --tensor")
-    check(tensor_sync in ("auto", "full", "ffn", "layers", "adaptive"), "Invalid tensor sync mode")
+    check(tensor_sync in ("auto", "full", "ffn", "layers", "adaptive", "head"), "Invalid tensor sync mode")
     if tensor_sync in ("layers", "adaptive"):
         check(not hybrid and len(profiles) == 2 and tensor_percent is None and ffn_blocks is None
               and not vocab_shards and not reduce_block, "Layer planning requires two unconstrained ranks")
@@ -278,7 +346,19 @@ def stage_files(
     check(tensor or ffn_blocks is None, "--ffn-blocks requires --tensor")
     check(tensor or tensor_percent is None, "--tensor-percent requires --tensor")
     layout = None
-    if tensor:
+    head_cut = None
+    if placement is not None:
+        layout = placement["layout"]
+        cuts, split = placement["cuts"], []
+        tensor = layout is not None
+        groups = (tensor_parts(model, spec, profiles, layout) if tensor
+                  else parts(model, spec, cuts, split))
+    elif tensor_sync == "head":
+        check(not hybrid and not vocab_shards and reduce_block is None and ffn_blocks is None,
+              "Head mode cannot combine with another split")
+        groups, head_cut = head_parts(model, spec, profiles, tensor_percent)
+        tensor, vocab_shards, cuts, split = False, "rank0", [0, spec["layers"], spec["layers"]], []
+    elif tensor:
         check(not hybrid, "Choose either tensor or hybrid")
         cuts, split = [], []
 
@@ -303,7 +383,7 @@ def stage_files(
                     raise
             else:
                 network = max(p["network_ns"] for p in profiles)
-                serial = sum((b - a) * p["ns"] for a, b, p in zip(candidate, candidate[1:], profiles))
+                serial = sum(span_cost(p, a, b, spec["ffn"]) for a, b, p in zip(candidate, candidate[1:], profiles))
                 # A projection probe omits per-layer mapping and submission.
                 # Prefer one round trip in a close race (10% guard band).
                 if layout is None or 10 * (estimate + spec["layers"] * network) >= 9 * (serial + network):
@@ -316,21 +396,25 @@ def stage_files(
         cuts, split = schedule(model, spec, profiles, hybrid)
         groups = parts(model, spec, cuts, split)
     weights, hashes = [], []
-    with model.path.open("rb") as src:
+    with (model.path.open("rb") as source,
+          mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as mapped,
+          memoryview(mapped) as src):
         for i, group in enumerate(groups):
             digest = hashlib.sha256()
             bundles = list(fused_groups(group, profiles[i]["gpu"]))
             with (root / f"{i}.bin").open("xb") as dest:
                 for key, rows, cols, _ in (item for bundle, _ in bundles for item in bundle):
                     for block in model.blocks(src, key, rows, cols):
-                        dest.write(block)
-                        digest.update(block)
+                        with block:
+                            dest.write(block)
+                            digest.update(block)
             weights.append([desc for _, desc in bundles])
             hashes.append(digest.hexdigest())
     return dict(
         spec=spec,
         tensor=tensor,
         tensor_layout=layout,
+        head_cut=head_cut,
         vocab_shards=vocab_shards,
         reduce_block=reduce_block,
         cuts=cuts,
