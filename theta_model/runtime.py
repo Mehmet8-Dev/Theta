@@ -205,6 +205,14 @@ class Group:
             check(len({rank.host for rank in self.macs}) == len(self.macs)
                   and not ipaddress.ip_address(self.hub).is_loopback,
                   "Use a reachable --hub IPv4 address and distinct Mac SSH hosts")
+        ane_bundle = getattr(args,"ane_bundle",None)
+        if ane_bundle:
+            import platform
+            check(platform.system() == "Darwin" and platform.machine() == "arm64"
+                  and not (self.macs or args.android or args.tensor or args.hybrid or args.ranks != 1
+                           or getattr(args,"groups",1) != 1 or getattr(args,"prepare_pair",None))
+                  and args.backends in ("metal","metal:0","metal:1"),
+                  "ANE bundles require one local Apple Silicon Metal stage")
         self.rdma_ports = list(getattr(args,"rdma_port",()))
         if getattr(args,"transport","auto") == "tb-rdma":
             import platform
@@ -450,6 +458,8 @@ class Group:
         self.plan["generation"] = getattr(args,"generation",1)
         if self.rdma_ports:
             self.plan["rdma_ports"] = self.rdma_ports
+        if getattr(args,"ane_bundle",None):
+            self.plan["ane_bundle"] = str(args.ane_bundle.resolve())
         self.tensor = self.plan["tensor"]
         if self.usb_peer:
             paths = [self.usb_paths[serial] for serial in devices[1:]]
@@ -544,6 +554,8 @@ class Group:
             self.jobs[i] = proc
         self.ready = read(self.jobs[0])["stages"]
         check(len(self.ready) == self.n, "Incomplete group")
+        if getattr(args,"ane_bundle",None):
+            check(self.ready[0].get("ane_plan_admitted"), "Core ML plan was not admitted")
         if self.rdma_ports:
             check(all(s.get("data_transport") == "tb-rdma-staged" for s in self.ready),
                   "Each rank must acknowledge its Thunderbolt data lane")

@@ -15,6 +15,12 @@ def configure(commands):
     )
     apple = sub.add_parser("apple", help="Report Apple Silicon and Thunderbolt capabilities")
     apple.add_argument("--peer", metavar="IPV4", help="Inspect the route to a peer")
+    ane = sub.add_parser("prepare-ane", help="Export a local Core ML FFN bundle")
+    ane.add_argument("path", type=Path)
+    ane.add_argument("output", type=Path)
+    ane.add_argument("--context", type=int, default=512)
+    ane.add_argument("--memory", type=int, default=2048, help="Standalone Metal stage budget in MiB")
+    ane.add_argument("--layer", action="append", type=int, required=True)
     for op in ("inspect", "quantize", "run", "serve"):
         p = sub.add_parser(op)
         p.add_argument("path", type=Path)
@@ -66,6 +72,8 @@ def configure(commands):
                            help="Require an active Linux to Android USB tether for TCP")
             p.add_argument("--hub", default="127.0.0.1")
             p.add_argument("--backends", default="cpu")
+            p.add_argument("--ane-bundle", type=Path,
+                           help="Use a locally exported Core ML FFN bundle with one Metal stage")
             p.add_argument("--memory", default="2048", help="MiB per stage, comma-separated")
             p.add_argument("--optimize",action="store_true",help="Rank feasible placements and re-evaluate between requests")
             p.add_argument("--pin-workers", type=lambda s: tuple(int(i) for i in s.split(",")),
@@ -135,6 +143,11 @@ def main(args, root, data, kit):
         print(json.dumps(capabilities(args.peer), indent=2))
         return
     model = Model(args.path)
+    if args.op == "prepare-ane":
+        from .ane_bundle import prepare
+
+        print(prepare(model, args))
+        return
     if args.op == "inspect":
         print(
             json.dumps(

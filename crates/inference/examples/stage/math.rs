@@ -39,6 +39,8 @@ pub struct TensorLayout {
 #[derive(Deserialize)]
 pub struct Plan {
     #[serde(default)]
+    pub ane_bundle: Option<std::path::PathBuf>,
+    #[serde(default)]
     pub rdma_ports: Vec<String>,
     #[serde(default)]
     pub usb_bridge: Option<[std::net::Ipv4Addr; 2]>,
@@ -383,6 +385,7 @@ pub(super) enum Activation {
 }
 
 pub struct Stage {
+    pub(super) ane: Option<Arc<Mutex<super::ane::Ane>>>,
     pub host_pool: super::pages::Pool,
     pub resident_limit: usize,
     pub gpu_reduction: bool,
@@ -429,6 +432,14 @@ impl Stage {
         budget: usize,
     ) -> Result<Self> {
         plan.check(rank)?;
+        ensure!(
+            plan.ane_bundle.is_none()
+                || (backend.starts_with("metal")
+                    && !plan.tensor
+                    && plan.weights.len() == 1
+                    && plan.split.is_empty()),
+            "ANE bundles currently require a single Metal stage"
+        );
         let (mut device, _, _) = infer_device::Device::logged(backend)?.into_parts();
         let cuda = device.name().starts_with("cuda:");
         let shader_gpu =
@@ -781,7 +792,22 @@ impl Stage {
             .step_by(2)
             .map(|j| a.base.powf(-(j as f32) / head_dim as f32))
             .collect();
+        let ane = plan
+            .ane_bundle
+            .as_ref()
+            .map(|bundle| {
+                super::ane::Ane::open(
+                    bundle,
+                    &plan.hashes[rank],
+                    a.dim,
+                    attention_layers.clone(),
+                    budget.saturating_sub(used),
+                )
+                .map(|engine| Arc::new(Mutex::new(engine)))
+            })
+            .transpose()?;
         Ok(Self {
+            ane,
             host_pool,
             resident_limit,
             gpu_reduction,
@@ -844,6 +870,7 @@ impl Stage {
     }
     pub fn worker(&self) -> Self {
         Self {
+            ane: self.ane.clone(),
             host_pool: self.host_pool.clone(),
             resident_limit: self.resident_limit,
             gpu_reduction: self.gpu_reduction,
@@ -1359,6 +1386,20 @@ impl Stage {
             "invalid FFN batch"
         );
         let x = inputs[0];
+        if let Some(engine) = &self.ane {
+            let mut engine = engine.lock().unwrap();
+            if engine.contains(l) {
+                out.resize(rows * self.plan.spec.dim, 0.);
+                for (input, output) in inputs.iter().zip(out.chunks_exact_mut(self.plan.spec.dim)) {
+                    engine.ffn(l, input, output)?;
+                }
+                if rows == 1 {
+                    return Ok(None);
+                }
+                return Ok(Some(Pending::Ready(std::mem::take(out))));
+            }
+        }
+
         let width = if self.plan.tensor {
             let cut = self
                 .plan

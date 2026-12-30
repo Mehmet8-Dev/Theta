@@ -44,6 +44,10 @@ jobs:
           test "$(uname -m)" = "${{ matrix.arch }}"
           mkdir pack
           cp target/debug/{infer-cli,worker-daemon} infrastructure/desktop/{Theta.command,README.md} LICENSE pack/
+          if [[ "$(uname -m)" == "arm64" ]]; then
+            mkdir pack/model
+            cp target/release/examples/{stage,theta-ane} pack/model/
+          fi
           tar -czf ${{ matrix.name }}.tar.gz -C pack .
       - uses: actions/upload-artifact@v4
         with:
