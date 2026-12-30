@@ -25,6 +25,21 @@
 
 GPU Graph, eşleme ve affinity donanıma ve sürücüye bağlıdır. Android cihaz üstü termal ve AHardwareBuffer kontrolleri fiziksel cihaz gerektirir. Tamamen tahsissiz decode ve tüm backend’lerde GPU üzerinde eksiksiz decoder residency, ayrı kabul koşullarıdır.
 
+### C3, C5, C11 ve C14 · Uzatma işi
+
+Bu tur, kalıcı hesaplama ve bellek yollarının kalan maliyetlerini kapatır. Yüzde 30 ek ilerleme isteğini yeni bir uygulama paketi olarak ele alıyoruz. Genel kabul tablosunun yüzdesi, çalıştırılmayan deneylerden kredi almaz.
+
+- [ ] Katman ve projeksiyon anahtarlarını yüklemede hazırla.
+- [ ] Host projeksiyonlarına çağıranın sağladığı çıktı tamponunu ekle.
+- [ ] Q, K, V ve birleşik QKV çalışma belleğini işçi başına yeniden kullan.
+- [ ] Attention için RoPE katsayılarını ve skor ölçeğini hazırla.
+- [ ] CPU başlık seçiminde logits vektörü oluşturmadan kazananı hesapla.
+- [ ] CUDA başlığında dense ve paketli ağırlıkların logits değerlerini aygıtta tut ve yalnız kazananı oku.
+- [ ] Dilimlenmiş başlıkta adayları küçükten büyüğe sırayla birleştir ve eşitlikte küçük kimliği koru.
+- [ ] Android’de kalıcı işçileri farklı yüksek kapasiteli çekirdeklere dağıt ve termal baskıda izin maskesini geri yükle.
+- [ ] Pipeline’ın seri yolunda CPU satırını son TCP yazımına kadar elde tut ve sonraki konumda yeniden kullan.
+- [ ] Uygulama durumunu ve kalan fiziksel kabul koşullarını kaydet. Değişiklikleri commit’le.
+
 ## T0–T10 · TCP ve USB geçişi
 
 Tek isteğin kesinleşen token/s değeri önceliklidir. [Çalıştırma ve kabul koşulları](../tcp-usb.md) bu geçişteki destek sınırlarını açıklar. Geçiş öncesi çalışma ağacı `2edf7b9329cf1af5580737972dad89505322e35a` tabanlıydı ve kaydedilmemiş değişiklikler içeriyordu. Bu kimlik tek başına bir performans referansı sağlamaz.
