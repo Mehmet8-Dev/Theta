@@ -2,7 +2,7 @@ use super::*;
 use anyhow::{Context, Result, ensure};
 use infer_protocol::inference::v1::{Event, Generate, event::Payload};
 use prost::Message;
-use std::{io::Read, net::UdpSocket, path::PathBuf, process::Stdio};
+use std::{io::Read, net::TcpListener, path::PathBuf, process::Stdio};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::{Child, ChildStdout, Command},
@@ -97,7 +97,7 @@ impl Engine {
             );
             self.hub.context("missing LAN address")?
         };
-        let addr = UdpSocket::bind((ip, 0))?.local_addr()?;
+        let addr = TcpListener::bind((ip, 0))?.local_addr()?;
         let mut children = vec![];
         for rank in 0..self.pins.len() {
             let (mut command, cache) = self.command(rank, frame.len())?;

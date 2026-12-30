@@ -1,4 +1,4 @@
-//! P0 worker: keep the control loop responsive during bounded QUIC benchmarks.
+//! P0 worker: keep the control loop responsive during bounded TCP benchmarks.
 use anyhow::{Context, Result, ensure};
 use infer_core::{NodeId, TransferPlan};
 use infer_identity::{Credentials, enrolled_root, random};
@@ -70,11 +70,15 @@ async fn main() -> Result<()> {
     let limit = bytes("WORKER_LIMIT_MIB", 256)?;
     let device =
         infer_worker::Device::logged(&env::var("THETA_BACKEND").unwrap_or_else(|_| "auto".into()))?;
+    anyhow::ensure!(
+        env::var_os("WORKER_QUIC_ADDR").is_none(),
+        "Obsolete worker address. Set WORKER_TCP_ADDR"
+    );
     let worker = Worker {
         device: std::sync::Arc::new(std::sync::Mutex::new(device)),
         platform: Desktop {
             pem,
-            hub: env::var("WORKER_QUIC_ADDR")
+            hub: env::var("WORKER_TCP_ADDR")
                 .ok()
                 .map(|s| s.parse())
                 .transpose()?,

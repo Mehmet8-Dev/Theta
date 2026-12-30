@@ -81,7 +81,7 @@ try {
   expect((await exit)[0]).toBe(0);
   await check("Eşleştirildi");
   await label("PC worker").selectOption(node);
-  await label("QUIC adresi").fill(hub);
+  await label("TCP adresi").fill(hub);
   await button("Plan hazırla").click();
   await check("Prepared");
   const id = await page.locator("aside code").innerText();
@@ -96,7 +96,7 @@ try {
   );
   await label("İşlem").selectOption("matmul");
   await label("PC worker").selectOption(node);
-  await label("QUIC adresi").fill(hub);
+  await label("TCP adresi").fill(hub);
   await label("İkinci worker").selectOption({ index: 1 });
   await button("Plan hazırla").click();
   await check("Prepared");

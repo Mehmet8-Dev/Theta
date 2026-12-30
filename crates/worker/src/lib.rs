@@ -198,7 +198,7 @@ impl<P: Platform> Worker<P> {
                             outcome.graph_result = graph;
                             outcome.elapsed_us = samples;
                         }
-                        Ok(Err(e)) => eprintln!("QUIC transfer failed: {e}"),
+                        Ok(Err(e)) => eprintln!("TCP transfer failed: {e}"),
                         Err(_) => eprintln!("transfer task interrupted"),
                     }
                     held.take().unwrap().release(&self.pool)?;

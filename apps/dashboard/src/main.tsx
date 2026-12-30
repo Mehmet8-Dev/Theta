@@ -499,7 +499,7 @@ function App() {
                 </select>
               </label>
               <label>
-                QUIC adresi
+                TCP adresi
                 <input
                   required
                   value={address}

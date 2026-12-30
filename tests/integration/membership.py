@@ -50,10 +50,10 @@ def exercise(server, addr, port, first, second, second_id, extra, extra_id):
             time.sleep(.25)
         assert sock.exists()
         worker = server.parent / "worker-daemon"
-        with socket.socket(type=socket.SOCK_DGRAM) as udp:
-            udp.bind(("127.0.0.1",0))
-            hub = f"127.0.0.1:{udp.getsockname()[1]}"
-        launch(worker, addr, first, WORKER_QUIC_ADDR=hub)
+        with socket.socket(type=socket.SOCK_STREAM) as tcp:
+            tcp.bind(("127.0.0.1",0))
+            hub = f"127.0.0.1:{tcp.getsockname()[1]}"
+        launch(worker, addr, first, WORKER_TCP_ADDR=hub)
         peer = launch(worker, addr, second)
         initial = wait_until(ready)
         assert all(n["threads"] > 0 and "cpu" in n["backends"] for n in initial["nodes"])

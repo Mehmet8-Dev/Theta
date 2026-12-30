@@ -38,7 +38,7 @@ with ExitStack() as stack:
         time.sleep(.25)
     wait_until(lambda _: True)
     workers = [launch(server.parent / "worker-daemon", addr, pem,
-                      **({"WORKER_QUIC_ADDR": hub} if i == 0 else {}))
+                      **({"WORKER_TCP_ADDR": hub} if i == 0 else {}))
                for i, (_, pem) in enumerate(identities)]
     ready(len(workers))
     node = identities[0][0]
