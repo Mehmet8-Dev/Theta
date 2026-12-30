@@ -306,11 +306,41 @@ struct LayerWeights {
 }
 
 impl LayerWeights {
-    fn new(layer: usize, weights: &BTreeMap<String, Matrix>) -> Self {
+    fn new(
+        layer: usize,
+        weights: &BTreeMap<String, Matrix>,
+        device: &mut dyn Backend,
+    ) -> Result<Self> {
         let key = |operator| format!("blk.{layer}.{operator}");
         let attn_output = key("attn_output");
-        let resident_attention = qkv_slots(weights, layer).zip(packed_slot(weights, &attn_output));
-        Self {
+        let mut register = |name: &str| {
+            if let Some(Matrix {
+                w: Weights::Resident(stripes),
+                ..
+            }) = weights.get(name)
+            {
+                device.attention_matrix(stripes)
+            } else {
+                Ok(None)
+            }
+        };
+        let resident_attention = if let Some(output) = register(&attn_output)? {
+            if let Some(qkv) = register(&key("attn_qkv"))? {
+                Some((vec![qkv], output))
+            } else {
+                match (
+                    register(&key("attn_q"))?,
+                    register(&key("attn_k"))?,
+                    register(&key("attn_v"))?,
+                ) {
+                    (Some(q), Some(k), Some(v)) => Some((vec![q, k, v], output)),
+                    _ => None,
+                }
+            }
+        } else {
+            None
+        };
+        Ok(Self {
             attn_norm: key("attn_norm"),
             ffn_norm: key("ffn_norm"),
             q: key("attn_q"),
@@ -323,7 +353,7 @@ impl LayerWeights {
             down: key("ffn_down"),
             swiglu: key("ffn_swiglu"),
             resident_attention,
-        }
+        })
     }
 }
 
@@ -361,7 +391,11 @@ pub struct Stage {
     head_input: Vec<f32>,
     head_pair: Vec<f32>,
     serial_norm: Vec<f32>,
+    serial_attention: Vec<f32>,
+    pub(super) projection_rows: [Vec<f32>; 16],
     pub gpu: bool,
+    attention_layers: std::ops::Range<usize>,
+    cuda: bool,
     pub plan: Arc<Plan>,
     pub rank: usize,
     weights: Arc<BTreeMap<String, Matrix>>,
@@ -380,7 +414,13 @@ impl Stage {
     ) -> Result<Self> {
         plan.check(rank)?;
         let (mut device, _, _) = infer_device::Device::logged(backend)?.into_parts();
-        let gpu = device.name().starts_with("cuda:") || device.name().starts_with("vulkan:");
+        let cuda = device.name().starts_with("cuda:");
+        let gpu = cuda || device.name().starts_with("vulkan:");
+        let attention_layers = if plan.tensor {
+            0..plan.spec.layers
+        } else {
+            plan.cuts[rank]..plan.cuts[rank + 1]
+        };
         let mut hash = Sha256::new();
         let mut weights = BTreeMap::new();
         let a = &plan.spec;
@@ -604,9 +644,29 @@ impl Stage {
             resident_limit = 0;
         }
         let graphs = Arc::new(std::array::from_fn(|i| Graph::compile(&plan, rank, i + 1)));
-        let layer_weights = (0..a.layers)
-            .map(|layer| LayerWeights::new(layer, &weights))
-            .collect();
+        let layer_weights: Arc<[LayerWeights]> = (0..a.layers)
+            .map(|layer| LayerWeights::new(layer, &weights, &mut *device))
+            .collect::<Result<Vec<_>>>()?
+            .into();
+        if cuda && !attention_layers.is_empty() {
+            ensure!(
+                attention_layers
+                    .clone()
+                    .all(|layer| layer_weights[layer].resident_attention.is_some()),
+                "CUDA stage requires resident QKV and attention output matrices"
+            );
+            let kv = plan.local_kv(rank);
+            device.configure_attention_cache(infer_backend::AttentionCacheConfig {
+                context: a.context,
+                layers: attention_layers.len(),
+                heads: kv * (a.heads / a.kv),
+                kv_heads: kv,
+                dim: a.dim / a.heads,
+                base: a.base,
+                max_sequences: 32,
+                workspace_budget: budget.saturating_sub(used),
+            })?;
+        }
         let head_dim = a.dim / a.heads;
         let rope_frequency = (0..head_dim)
             .step_by(2)
@@ -655,7 +715,11 @@ impl Stage {
             head_input: Vec::new(),
             head_pair: Vec::new(),
             serial_norm: Vec::new(),
+            serial_attention: Vec::new(),
+            projection_rows: Default::default(),
             gpu,
+            attention_layers,
+            cuda,
             plan: Arc::new(plan),
             rank,
             weights: Arc::new(weights),
@@ -687,7 +751,11 @@ impl Stage {
             head_input: Vec::with_capacity(self.plan.spec.dim),
             head_pair: Vec::new(),
             serial_norm: Vec::new(),
+            serial_attention: Vec::new(),
+            projection_rows: Default::default(),
             gpu: self.gpu,
+            attention_layers: self.attention_layers.clone(),
+            cuda: self.cuda,
             plan: self.plan.clone(),
             rank: self.rank,
             weights: self.weights.clone(),
@@ -807,6 +875,25 @@ impl Stage {
         self.serial_norm = normalized;
         result
     }
+    pub(super) fn admit_attention(&self, caches: &mut [Cache], capacity: usize) -> Result<()> {
+        if self.cuda && !self.attention_layers.is_empty() {
+            let leases = self
+                .device
+                .lock()
+                .unwrap()
+                .reserve_attention_cache(capacity)?
+                .context("missing CUDA KV arena")?;
+            ensure!(
+                leases.len() == self.attention_layers.len(),
+                "incomplete CUDA KV lease"
+            );
+            for (cache, lease) in caches[self.attention_layers.clone()].iter_mut().zip(leases) {
+                cache.device = Some(lease);
+            }
+        }
+        Ok(())
+    }
+
     pub fn page_stats(&self) -> infer_backend::PageStats {
         self.device.lock().unwrap().page_stats()
     }
@@ -1202,20 +1289,28 @@ impl Stage {
         cache: &mut Cache,
         pos: usize,
     ) -> Result<()> {
-        let y = self.attention_part(l, x, cache, pos)?;
-        add(x, &y)
+        let mut row = std::mem::take(&mut self.serial_attention);
+        let result = self
+            .attention_part_into(l, x, cache, pos, &mut row)
+            .and_then(|()| add(x, &row));
+        self.serial_attention = row;
+        result
     }
-    pub fn attention_part(
+    pub fn attention_part_into(
         &mut self,
         l: usize,
         x: &[f32],
         cache: &mut Cache,
         pos: usize,
-    ) -> Result<Vec<f32>> {
+        output: &mut Vec<f32>,
+    ) -> Result<()> {
         self.with_normalized(Phase::Attention(l), x, |stage, normalized| {
-            stage
-                .attention_projection(l, normalized, cache, pos, false)?
-                .immediate()
+            if let Some(result) =
+                stage.attention_projection_into(l, normalized, cache, pos, false, output)?
+            {
+                *output = result.immediate()?;
+            }
+            Ok(())
         })
     }
     pub fn attention_batch(
@@ -1263,14 +1358,15 @@ impl Stage {
         }
         Ok(pending)
     }
-    pub fn attention_projection(
+    pub fn attention_projection_into(
         &mut self,
         l: usize,
         x: &[f32],
         cache: &mut Cache,
         pos: usize,
         defer: bool,
-    ) -> Result<Pending> {
+        destination: &mut Vec<f32>,
+    ) -> Result<Option<Pending>> {
         let s = &self.plan.spec;
         let kv = self.plan.local_kv(self.rank);
         let h = kv * (s.heads / s.kv);
@@ -1298,27 +1394,30 @@ impl Stage {
                     capacity: cache.capacity,
                     base,
                 };
+                let mut device = self.device.lock().unwrap();
+                if self.cuda {
+                    destination.resize(x.len(), 0.);
+                    ensure!(
+                        device.attention_into(op, &mut cache.device, destination)?,
+                        "CUDA attention cannot fall back to host KV"
+                    );
+                    self.gpu_ns += start.elapsed().as_nanos();
+                    self.trace
+                        .gpu("gpu_attention_host", start, device.take_dispatch());
+                    cache.cursor += 1;
+                    return Ok(None);
+                }
                 let result = if defer {
-                    self.device
-                        .lock()
-                        .unwrap()
-                        .submit_attention(op, &mut cache.device)?
+                    device.submit_attention(op, &mut cache.device)?
                 } else {
-                    self.device
-                        .lock()
-                        .unwrap()
-                        .attention(op, &mut cache.device)?
-                        .map(Pending::Ready)
+                    device.attention(op, &mut cache.device)?.map(Pending::Ready)
                 };
                 if let Some(y) = result {
                     self.gpu_ns += start.elapsed().as_nanos();
-                    self.trace.gpu(
-                        "gpu_attention_host",
-                        start,
-                        self.device.lock().unwrap().take_dispatch(),
-                    );
+                    self.trace
+                        .gpu("gpu_attention_host", start, device.take_dispatch());
                     cache.cursor += 1;
-                    return Ok(y);
+                    return Ok(Some(y));
                 }
             }
         }
@@ -1327,7 +1426,7 @@ impl Stage {
             "missing host KV history"
         );
         let mut scratch = std::mem::take(&mut self.qkv_work);
-        let result = (|| -> Result<Pending> {
+        let result = (|| -> Result<Option<Pending>> {
             let (q, k, v) = if self.weights.contains_key(&names.qkv) {
                 self.project_into(&names.qkv, x, n + 2 * width, &mut scratch.qkv)?;
                 let (q, rest) = scratch.qkv.split_at_mut(n);
@@ -1386,9 +1485,9 @@ impl Stage {
                 });
             }
             let merged = std::mem::take(&mut self.attention_output);
-            let result = self.project(&names.attn_output, &merged, x.len());
+            let result = self.project_into(&names.attn_output, &merged, x.len(), destination);
             self.attention_output = merged;
-            result.map(Pending::Ready)
+            result.map(|()| None)
         })();
         self.qkv_work = scratch;
         result

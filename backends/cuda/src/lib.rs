@@ -6,6 +6,7 @@ use infer_backend::Backend;
 ))]
 mod driver {
     use super::*;
+    mod attention;
     mod mapped;
     use cudarc::driver::{CudaEvent, sys};
     use cudarc::{
@@ -43,6 +44,9 @@ mod driver {
         kernel: CudaFunction,
         packed: CudaFunction,
         select: CudaFunction,
+        attention: attention::Kernels,
+        kv: Option<attention::Arena>,
+        attention_stripes: Vec<Box<[usize]>>,
         winner: cudarc::driver::CudaSlice<f32>,
         done: CudaEvent,
         a: cudarc::driver::CudaSlice<f32>,
@@ -79,6 +83,9 @@ mod driver {
             kernel: module.load_function("project")?,
             packed: module.load_function("packed_rows")?,
             select: select_module.load_function("select_row")?,
+            attention: attention::Kernels::new(&ctx)?,
+            kv: None,
+            attention_stripes: Vec::new(),
             winner: stream.alloc_zeros(2)?,
             done: ctx.new_event(Some(sys::CUevent_flags::CU_EVENT_BLOCKING_SYNC))?,
             a: stream.alloc_zeros(mapped::WIDTH)?,
@@ -87,6 +94,68 @@ mod driver {
         })
     }
     impl Backend for Cuda {
+        fn attention_matrix(&mut self, slots: &[usize]) -> anyhow::Result<Option<usize>> {
+            anyhow::ensure!(
+                slots.iter().all(|&slot| slot < self.weights.len()),
+                "invalid attention slot"
+            );
+            Ok(match slots {
+                [] => None,
+                [slot] => Some(*slot),
+                _ => {
+                    let id = usize::MAX - self.attention_stripes.len();
+                    self.attention_stripes.push(slots.into());
+                    Some(id)
+                }
+            })
+        }
+
+        fn configure_attention_cache(
+            &mut self,
+            config: infer_backend::AttentionCacheConfig,
+        ) -> anyhow::Result<()> {
+            if config.layers > 0 {
+                self.kv = Some(attention::Arena::new(&self.stream, config)?);
+            }
+            Ok(())
+        }
+
+        fn reserve_attention_cache(
+            &mut self,
+            capacity: usize,
+        ) -> anyhow::Result<Option<Vec<infer_backend::DeviceCache>>> {
+            self.kv
+                .as_mut()
+                .map(|kv| kv.reserve(&self.stream, capacity))
+                .transpose()
+        }
+
+        fn page_stats(&self) -> infer_backend::PageStats {
+            self.kv
+                .as_ref()
+                .map_or_else(Default::default, attention::Arena::stats)
+        }
+
+        fn attention_into(
+            &mut self,
+            op: infer_backend::Attention<'_>,
+            cache: &mut Option<infer_backend::DeviceCache>,
+            output: &mut [f32],
+        ) -> anyhow::Result<bool> {
+            self.run_attention(op, cache, output)
+        }
+
+        fn attention(
+            &mut self,
+            op: infer_backend::Attention<'_>,
+            cache: &mut Option<infer_backend::DeviceCache>,
+        ) -> anyhow::Result<Option<Vec<f32>>> {
+            let mut output = vec![0.; op.input.len()];
+            Ok(self
+                .run_attention(op, cache, &mut output)?
+                .then_some(output))
+        }
+
         fn pin_rows(&mut self, w: &[f32], k: usize) -> anyhow::Result<usize> {
             let n = infer_backend::stripe(w, k)?;
             self.weights

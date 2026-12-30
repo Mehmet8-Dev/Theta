@@ -6,10 +6,10 @@ use std::{ffi::c_void, ptr::NonNull};
 pub(super) const WIDTH: usize = 65536;
 const MAX_GRAPHS: usize = 512;
 
-struct Buffer {
+pub(super) struct Buffer {
     ctx: Arc<CudaContext>,
     host: NonNull<f32>,
-    device: sys::CUdeviceptr,
+    pub(super) device: sys::CUdeviceptr,
 }
 
 // SAFETY: both CPU access and GPU submissions are exclusive under the backend
@@ -34,10 +34,18 @@ impl Buffer {
         Ok(buffer)
     }
 
-    fn write(&mut self, data: &[f32]) {
+    pub(super) fn write(&mut self, data: &[f32]) {
         assert!(data.len() <= WIDTH);
         // SAFETY: the bounds above fit the CUDA allocation. No flight is active.
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.host.as_ptr(), data.len()) };
+    }
+
+    pub(super) fn read_into(&self, output: &mut [f32]) {
+        assert!(output.len() <= WIDTH);
+        // SAFETY: this prefix was initialized by a completed GPU submission.
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.host.as_ptr(), output.as_mut_ptr(), output.len())
+        };
     }
 
     fn read_winner(&self) -> [f32; 2] {
@@ -119,9 +127,9 @@ impl Drop for Graph {
 
 pub(super) struct Staging {
     graphs: std::collections::HashMap<(usize, Option<usize>), Option<Graph>>,
-    input: Buffer,
+    pub(super) input: Buffer,
     extra: Buffer,
-    output: Buffer,
+    pub(super) output: Buffer,
     allow_graphs: bool,
 }
 
@@ -166,7 +174,7 @@ impl Drop for Flight<'_> {
 }
 
 impl Cuda {
-    fn mapped_launch(
+    pub(super) fn mapped_launch(
         stream: &CudaStream,
         kernel: &CudaFunction,
         x: sys::CUdeviceptr,

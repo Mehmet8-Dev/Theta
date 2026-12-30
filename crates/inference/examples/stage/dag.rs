@@ -751,6 +751,8 @@ struct Lane {
     owned: Option<infer_backend::Bytes>,
     x: Vec<f32>,
     part: Vec<f32>,
+    projected: Vec<f32>,
+    host_projection: bool,
     cache: Option<Cache>,
 }
 #[derive(Default)]
@@ -797,7 +799,8 @@ impl Output {
             }
             Op::Project(phase) => {
                 let rows = self.batch.len() + 1;
-                self.projection = Some(match phase {
+                data.host_projection = false;
+                self.projection = match phase {
                     Phase::Attention(l) if rows > 1 => {
                         self.timing.attention_batches = 1;
                         self.timing.attention_rows = rows as u64;
@@ -810,15 +813,20 @@ impl Output {
                                 ))
                             })
                             .collect::<Result<Vec<_>>>()?;
-                        stage.attention_batch(l, inputs)?
+                        Some(stage.attention_batch(l, inputs)?)
                     }
-                    Phase::Attention(l) => stage.attention_projection(
-                        l,
-                        &data.part,
-                        data.cache.as_mut().context("missing KV")?,
-                        pos,
-                        true,
-                    )?,
+                    Phase::Attention(l) => {
+                        let result = stage.attention_projection_into(
+                            l,
+                            &data.part,
+                            data.cache.as_mut().context("missing KV")?,
+                            pos,
+                            true,
+                            &mut data.projected,
+                        )?;
+                        data.host_projection = result.is_none();
+                        result
+                    }
                     Phase::Ffn(l) => {
                         if rows > 1 {
                             self.timing.gpu_batches = 1;
@@ -829,21 +837,26 @@ impl Output {
                         for (slot, (_, lane)) in inputs[1..].iter_mut().zip(&self.batch) {
                             *slot = &lane.part;
                         }
-                        stage.ffn_rows(l, &inputs[..rows], true)?
+                        Some(stage.ffn_rows(l, &inputs[..rows], true)?)
                     }
-                });
+                };
                 self.timing.scheduled = rows as u64;
                 self.timing.steps = rows as u64 * u64::from(matches!(phase, Phase::Ffn(_)));
             }
             Op::Residual => {
                 data.local = None;
-                #[cfg(target_endian = "little")]
-                let owner = data.owned.take().context("missing residual projection")?;
-                #[cfg(target_endian = "little")]
-                let part = MatrixLink::values(&owner)?;
-                #[cfg(target_endian = "big")]
-                let part = data.part.as_slice();
-                super::math::add_residual(&mut data.x, data.mapped.take(), part)?;
+                if data.host_projection {
+                    data.host_projection = false;
+                    super::math::add_residual(&mut data.x, data.mapped.take(), &data.projected)?;
+                } else {
+                    #[cfg(target_endian = "little")]
+                    let owner = data.owned.take().context("missing residual projection")?;
+                    #[cfg(target_endian = "little")]
+                    let part = MatrixLink::values(&owner)?;
+                    #[cfg(target_endian = "big")]
+                    let part = data.part.as_slice();
+                    super::math::add_residual(&mut data.x, data.mapped.take(), part)?;
+                }
             }
             _ => anyhow::bail!("network operation on compute queue"),
         }
@@ -1054,7 +1067,19 @@ impl Window<'_> {
             }
             Op::Exchange(phase) => {
                 let step = 1 + (index * self.phases + phase) as u32;
-                if let Some(local) = out.lane.local.take() {
+                if out.lane.host_projection {
+                    out.lane.host_projection = false;
+                    out.timing
+                        .exchange_borrowed(
+                            self.link.context("missing reduction")?,
+                            &mut Trace::default(),
+                            step,
+                            &mut out.lane.x,
+                            out.lane.mapped.take(),
+                            &mut out.lane.projected,
+                        )
+                        .await?;
+                } else if let Some(local) = out.lane.local.take() {
                     self.reduce(step, local, &mut out).await?;
                 } else {
                     out.timing
@@ -1437,6 +1462,9 @@ impl Stage {
         for (lane, row) in lanes.iter_mut().zip(&mut self.norm_rows) {
             lane.part = std::mem::take(row);
         }
+        for (lane, row) in lanes.iter_mut().zip(&mut self.projection_rows) {
+            lane.projected = std::mem::take(row);
+        }
         let mut active_windows = 0usize;
         if !resident {
             for (lane, buf) in lanes.iter_mut().zip(&mut timing.host_rows).take(width) {
@@ -1636,8 +1664,9 @@ impl Stage {
             self.gpu_ns += out.gpu_ns;
             run.finish(id)?;
         }
-        for ((work, lane), buf) in micro.iter_mut().zip(lanes).zip(&mut self.norm_rows) {
-            *buf = std::mem::take(&mut lane.part);
+        for (i, (work, lane)) in micro.iter_mut().zip(lanes).enumerate() {
+            self.norm_rows[i] = std::mem::take(&mut lane.part);
+            self.projection_rows[i] = std::mem::take(&mut lane.projected);
             work.activation = std::mem::take(&mut lane.x);
             work.mapped = lane.mapped.take();
         }

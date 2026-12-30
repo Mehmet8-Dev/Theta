@@ -209,6 +209,98 @@ pub async fn all_reduce_sum(
     scratch: &mut [f32],
     trace: bool,
 ) -> Result<Completion> {
+    let done = duplex(link, call, &mut local, scratch, trace).await?;
+    let (accepted, sent, received, bytes_at) =
+        (done.accepted, done.sent, done.received, done.bytes_at);
+    Ok(Completion {
+        sum: local,
+        accepted,
+        sent,
+        received,
+        bytes_at,
+    })
+}
+
+/// Borrow both rows through the collective. Compact duplex updates the local
+/// row to the encoded precision before the sum, preserving peer agreement.
+pub async fn sum_borrowed<'a>(
+    link: &MatrixLink,
+    call: Call,
+    local: &'a mut [f32],
+    scratch: &'a mut [f32],
+    trace: bool,
+) -> Result<Completion<&'a [f32]>> {
+    let plan = link.plan();
+    if plan.peers.len() == 2 {
+        return duplex(link, call, local, scratch, trace).await;
+    }
+    ensure!(
+        (3..=4).contains(&plan.peers.len())
+            && (plan.rank as usize) < plan.peers.len()
+            && call.group == plan.run_id
+            && call.epoch == plan.epoch
+            && !link.compact(),
+        "invalid borrowed SUM contract"
+    );
+    let n = super::matrix::elements(plan, call.sequence, call.shape)?;
+    ensure!(
+        local.len() == n && scratch.len() == n && local.iter().all(|v| v.is_finite()),
+        "invalid borrowed SUM input"
+    );
+    let mut bytes_at = trace.then(|| [Instant::now(); 2]);
+    let sent;
+    if plan.rank == 0 {
+        sent = Instant::now();
+        link.receive_fold(
+            1,
+            call.sequence,
+            call.shape,
+            &mut *scratch,
+            bytes_at.as_mut(),
+            Some(super::matrix::Fold::Incoming(local)),
+        )
+        .await?;
+        let mut partial = link.partial.lock().await;
+        for peer in 2..plan.peers.len() {
+            link.receive_chunks(
+                peer,
+                call.sequence,
+                call.shape,
+                &mut partial[..n],
+                None,
+                Some(scratch),
+            )
+            .await?;
+        }
+        link.send(call.sequence, call.shape, scratch).await?;
+    } else {
+        link.send_to(0, call.sequence, call.shape, local).await?;
+        sent = Instant::now();
+        link.receive_into(
+            0,
+            call.sequence,
+            call.shape,
+            &mut *scratch,
+            bytes_at.as_mut(),
+        )
+        .await?;
+    }
+    Ok(Completion {
+        sum: scratch,
+        accepted: trace.then_some(sent),
+        sent,
+        received: Instant::now(),
+        bytes_at,
+    })
+}
+
+async fn duplex<'a>(
+    link: &impl Direct,
+    call: Call,
+    local: &'a mut [f32],
+    scratch: &mut [f32],
+    trace: bool,
+) -> Result<Completion<&'a [f32]>> {
     let p = link.plan();
     ensure!(
         p.peers.len() == 2 && p.rank < 2 && call.group == p.run_id && call.epoch == p.epoch,
@@ -223,14 +315,14 @@ pub async fn all_reduce_sum(
     let mut bytes_at = trace.then(|| [Instant::now(); 2]);
     let incremental = link.incremental() && n <= 4096;
     let sent = if incremental {
-        link.send(call, &mut local, accepted.as_mut()).await?;
+        link.send(call, local, accepted.as_mut()).await?;
         let at = Instant::now();
-        link.receive(call, scratch, bytes_at.as_mut(), Some(&mut local))
+        link.receive(call, scratch, bytes_at.as_mut(), Some(local))
             .await?;
         at
     } else {
         let push = async {
-            link.send(call, &mut local, accepted.as_mut()).await?;
+            link.send(call, local, accepted.as_mut()).await?;
             Ok::<_, anyhow::Error>(Instant::now())
         };
         tokio::try_join!(push, link.receive(call, scratch, bytes_at.as_mut(), None))?.0

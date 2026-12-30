@@ -69,19 +69,24 @@ struct Sequence {
     done: bool,
 }
 impl Sequence {
-    fn new(input: &[usize], limit: usize, layers: usize) -> Self {
-        Self {
-            tokens: input.to_vec(),
-            reserved: input.len() + limit,
+    fn new(stage: &Stage, input: &[usize], limit: usize) -> Result<Self> {
+        let reserved = input.len() + limit;
+        let mut tokens = Vec::with_capacity(reserved);
+        tokens.extend_from_slice(input);
+        let mut caches: Vec<_> = (0..stage.plan.spec.layers)
+            .map(|_| Cache::new(reserved))
+            .collect();
+        stage.admit_attention(&mut caches, reserved)?;
+        Ok(Self {
+            tokens,
+            reserved,
             receipt: None,
             limit,
             pos: 0,
-            output: vec![],
-            caches: (0..layers)
-                .map(|_| Cache::new(input.len() + limit))
-                .collect(),
+            output: Vec::with_capacity(limit),
+            caches,
             done: false,
-        }
+        })
     }
     // Prompt lookup: propose one continuation of the longest recent repeated suffix.
     fn draft(&self) -> Option<usize> {
@@ -143,7 +148,7 @@ struct Profile {
     tensor_layers: u64,
     tensor_rx_early: u64,
     ahb_reductions: u64,
-    rx: Option<infer_tensor::Arena>,
+    rx: Option<Vec<f32>>,
 }
 impl Profile {
     // Both ranks send their local contribution before reading the other half.
@@ -175,43 +180,56 @@ impl Profile {
         use infer_transport::collective::Call;
         let shape = [1, x.len()];
         let call = Call::new(link.transfer_plan(), step, shape);
-        let arena = self.rx.as_mut().context("tensor receive arena missing")?;
-        let handle = arena.reserve(infer_tensor::Layout::contiguous(&shape)?, 64)?;
-        let result = async {
-            let mut writer = arena.writer(handle)?;
-            let capture = trace.start().is_some();
-            let bytes = std::mem::size_of_val(x);
-            #[cfg(target_endian = "little")]
-            let done =
-                infer_transport::collective::sum_into(link, call, part, writer.as_mut(), capture)
-                    .await?;
-            #[cfg(target_endian = "big")]
-            let done = infer_transport::collective::all_reduce_sum(
-                link,
-                call,
-                part,
-                writer.as_mut(),
-                capture,
-            )
-            .await?;
-            trace.exchange(start, step, &done, bytes);
-            #[cfg(target_endian = "little")]
-            let sum = done.sum;
-            #[cfg(target_endian = "big")]
-            let sum = done.sum.as_slice();
-            math::add_residual(x, previous, sum)?;
-            #[cfg(target_endian = "little")]
-            {
-                self.tcp_owned_tx += 1;
-            }
-            Ok::<_, anyhow::Error>(done.received)
+        let scratch = self.rx.as_mut().context("tensor receive arena missing")?;
+        let capture = trace.start().is_some();
+        let bytes = std::mem::size_of_val(x);
+        #[cfg(target_endian = "little")]
+        let done =
+            infer_transport::collective::sum_into(link, call, part, scratch, capture).await?;
+        #[cfg(target_endian = "big")]
+        let done =
+            infer_transport::collective::all_reduce_sum(link, call, part, scratch, capture).await?;
+        trace.exchange(start, step, &done, bytes);
+        math::add_residual(x, previous, done.sum.as_ref())?;
+        #[cfg(target_endian = "little")]
+        {
+            self.tcp_owned_tx += 1;
         }
-        .await;
-        arena.release(handle)?;
-        let received = result?;
+        let received = done.received;
         self.network += received.duration_since(start).as_nanos();
         self.compute += received.elapsed().as_nanos();
         trace.record("reduce", received, 0);
+        self.all_reduce += 1;
+        Ok(())
+    }
+
+    async fn exchange_borrowed(
+        &mut self,
+        link: &MatrixLink,
+        trace: &mut trace::Trace,
+        step: u32,
+        x: &mut [f32],
+        previous: Option<Box<dyn infer_backend::DecoderRead>>,
+        part: &mut [f32],
+    ) -> Result<()> {
+        let start = Instant::now();
+        let bytes = std::mem::size_of_val(x);
+        let call = infer_transport::collective::Call::new(link.transfer_plan(), step, [1, x.len()]);
+        let scratch = self.rx.as_mut().context("tensor receive arena missing")?;
+        let done = infer_transport::collective::sum_borrowed(
+            link,
+            call,
+            part,
+            scratch,
+            trace.start().is_some(),
+        )
+        .await?;
+        trace.exchange(start, step, &done, bytes);
+        math::add_residual(x, previous, done.sum)?;
+        self.tcp_borrowed_tx += 1;
+        self.network += done.received.duration_since(start).as_nanos();
+        self.compute += done.received.elapsed().as_nanos();
+        trace.record("reduce", done.received, 0);
         self.all_reduce += 1;
         Ok(())
     }
@@ -254,20 +272,14 @@ impl Stage {
         let before = link.map(MatrixLink::tcp_bytes).unwrap_or_default();
         let mut timing = Profile::default();
         if self.plan.tensor {
-            // One outstanding exchange per rank. Allow 15 floats of alignment slack.
-            let elements = self.plan.spec.dim + 15;
-            timing.rx = Some(infer_tensor::Arena::new(
-                &infer_tensor::Pool::new(elements * 4),
-                elements,
-            )?);
+            timing.rx = Some(vec![0.; self.plan.spec.dim]);
         }
         let layers = self.plan.spec.layers;
-        let mut jobs = vec![Sequence::new(&req.input, req.count, layers)];
-        jobs.extend(
-            req.batch
-                .iter()
-                .map(|j| Sequence::new(&j.input, j.count, layers)),
-        );
+        let mut jobs = Vec::with_capacity(if req.live { 32 } else { 1 + req.batch.len() });
+        jobs.push(Sequence::new(self, &req.input, req.count)?);
+        for job in &req.batch {
+            jobs.push(Sequence::new(self, &job.input, job.count)?);
+        }
         let mut accepted = 0;
         let mut proposed = 0;
         let mut tick = 0usize;
@@ -315,6 +327,7 @@ impl Stage {
         let mut capacity =
             self.plan.spec.context - jobs.iter().map(|j| j.tokens.len() + j.limit).sum::<usize>();
         let mut micro = Vec::with_capacity(admission.max(2));
+        let mut attention = Vec::with_capacity(dim);
         while !queue.is_empty() {
             while req.live
                 && queue.len() < admission
@@ -349,7 +362,7 @@ impl Stage {
                     wait_for_admission(self).await?;
                     capacity -= j.count + j.input.len();
                     queue.push_back(jobs.len());
-                    jobs.push(Sequence::new(&j.input, j.count, layers));
+                    jobs.push(Sequence::new(self, &j.input, j.count)?);
                 } else {
                     break;
                 }
@@ -484,16 +497,23 @@ impl Stage {
                         let step =
                             1 + (if replicated { 1 } else { 2 }) * ((tick + j) * layers + l) as u32;
                         let t = Instant::now();
-                        let part = timing.capture.run("attention", Some(l), j, || {
-                            self.attention_part(l, &x, cache, pos)
+                        timing.capture.run("attention", Some(l), j, || {
+                            self.attention_part_into(l, &x, cache, pos, &mut attention)
                         })?;
                         timing.compute += t.elapsed().as_nanos();
                         self.trace.record("attention", t, 0);
                         if replicated {
-                            add(&mut x, &part)?;
+                            add(&mut x, &attention)?;
                         } else {
                             timing
-                                .exchange(conn, &mut self.trace, step, &mut x, part)
+                                .exchange_borrowed(
+                                    conn,
+                                    &mut self.trace,
+                                    step,
+                                    &mut x,
+                                    None,
+                                    &mut attention,
+                                )
                                 .await?;
                         }
                         let t = Instant::now();
@@ -882,7 +902,7 @@ impl Stage {
                             first_wait.get_or_insert(boundary);
                             last_wait = Some(boundary);
                         }
-                        println!("{}", json!({"token":id,"seq":work.seq,"ns":ns}));
+                        println!("{{\"token\":{id},\"seq\":{},\"ns\":{ns}}}", work.seq);
                     }
                 }
                 job.done = id == self.plan.spec.eos || job.output.len() == job.limit;

@@ -62,6 +62,17 @@ pub struct Attention<'a> {
     pub base: f32,
 }
 
+pub struct AttentionCacheConfig {
+    pub context: usize,
+    pub layers: usize,
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub dim: usize,
+    pub base: f32,
+    pub max_sequences: usize,
+    pub workspace_budget: usize,
+}
+
 pub type DeviceCache = Box<dyn std::any::Any + Send>;
 
 /// One GPU-resident projection row. Its lifetime pins the allocation while
@@ -262,6 +273,30 @@ pub trait Backend: Send {
         _predict: bool,
     ) -> Result<DecoderOutput> {
         anyhow::bail!("unsupported resident decoder")
+    }
+    /// Register a logical attention matrix at model load. Backends that can
+    /// dispatch several stripes may return a synthetic handle.
+    fn attention_matrix(&mut self, slots: &[usize]) -> Result<Option<usize>> {
+        Ok(match slots {
+            [id] => Some(*id),
+            _ => None,
+        })
+    }
+    fn configure_attention_cache(&mut self, _config: AttentionCacheConfig) -> Result<()> {
+        Ok(())
+    }
+    /// Return an exclusive device lease per local layer, in layer order.
+    fn reserve_attention_cache(&mut self, _capacity: usize) -> Result<Option<Vec<DeviceCache>>> {
+        Ok(None)
+    }
+    /// Backends with caller-owned output may finish without allocating a result.
+    fn attention_into(
+        &mut self,
+        _op: Attention<'_>,
+        _cache: &mut Option<DeviceCache>,
+        _output: &mut [f32],
+    ) -> Result<bool> {
+        Ok(false)
     }
     fn set_kv_context(&mut self, _context: usize) {}
     fn page_stats(&self) -> PageStats {
