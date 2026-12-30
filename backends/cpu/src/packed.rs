@@ -218,17 +218,49 @@ pub fn pack(t: u32, x: &[f32]) -> Result<Vec<u8>, Error> {
     }
     Ok(data)
 }
-pub fn matvec(t: u32, bytes: &[u8], x: &[f32]) -> Result<Vec<f32>, Error> {
-    let len = stride(t, x.len())?;
-    if bytes.is_empty() || bytes.len() % len != 0 {
-        return Err(Error::Length);
+pub struct Rows<'a> {
+    kind: u32,
+    block: usize,
+    size: usize,
+    width: usize,
+    stride: usize,
+    bytes: &'a [u8],
+}
+
+impl<'a> Rows<'a> {
+    pub fn new(kind: u32, bytes: &'a [u8], width: usize) -> Result<Self, Error> {
+        let stride = stride(kind, width)?;
+        if bytes.is_empty() || bytes.len() % stride != 0 {
+            return Err(Error::Length);
+        }
+        let (block, size) = layout(kind)?;
+        Ok(Self {
+            kind,
+            block,
+            size,
+            width,
+            stride,
+            bytes,
+        })
     }
-    let mut buf = [0.; 256];
-    let mut out = Vec::with_capacity(bytes.len() / len);
-    let (block, size) = layout(t)?;
-    for row in bytes.chunks_exact(len) {
+
+    pub fn dots<'b>(
+        &'b self,
+        x: &'b [f32],
+    ) -> Result<impl ExactSizeIterator<Item = Result<f32, Error>> + 'b, Error> {
+        if x.len() != self.width {
+            return Err(Error::Length);
+        }
+        Ok(self
+            .bytes
+            .chunks_exact(self.stride)
+            .map(move |row| self.dot(row, x)))
+    }
+
+    fn dot(&self, row: &[u8], x: &[f32]) -> Result<f32, Error> {
+        let mut buf = [0.; 256];
         let mut sum = 0.;
-        if t == 8 {
+        if self.kind == 8 {
             for (b, r) in row.chunks_exact(34).zip(x.chunks_exact(32)) {
                 let mut lanes = [0.; 8];
                 for i in 0..32 {
@@ -236,23 +268,26 @@ pub fn matvec(t: u32, bytes: &[u8], x: &[f32]) -> Result<Vec<f32>, Error> {
                 }
                 sum += half(b) * lanes.iter().sum::<f32>();
             }
-        } else if block > 1 {
-            for (b, r) in row.chunks_exact(size).zip(x.chunks_exact(block)) {
-                decode(t, b, &mut buf[..block]);
-                sum += super::dot(r, &buf[..block]);
+        } else if self.block > 1 {
+            for (b, r) in row.chunks_exact(self.size).zip(x.chunks_exact(self.block)) {
+                decode(self.kind, b, &mut buf[..self.block]);
+                sum += super::dot(r, &buf[..self.block]);
             }
         } else {
-            for (b, r) in row.chunks(size * 256).zip(x.chunks(256)) {
-                unpack(t, b, &mut buf[..r.len()])?;
+            for (b, r) in row.chunks(self.size * 256).zip(x.chunks(256)) {
+                unpack(self.kind, b, &mut buf[..r.len()])?;
                 sum += super::dot(r, &buf[..r.len()]);
             }
         }
         if !sum.is_finite() {
             return Err(Error::NonFinite);
         }
-        out.push(sum)
+        Ok(sum)
     }
-    Ok(out)
+}
+
+pub fn matvec(t: u32, bytes: &[u8], x: &[f32]) -> Result<Vec<f32>, Error> {
+    Rows::new(t, bytes, x.len())?.dots(x)?.collect()
 }
 
 #[cfg(test)]
