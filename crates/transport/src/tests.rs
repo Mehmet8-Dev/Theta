@@ -140,3 +140,76 @@ async fn explicit_client_address_reaches_hub() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn different_manifests_cannot_pair() {
+    let (mut nodes, _) = cluster(2, 256, 1);
+    nodes[1].plan.plan_hash[0] ^= 1;
+    let outcome = tokio::try_join!(nodes.remove(0).matrix_link(), nodes.remove(0).matrix_link());
+    assert!(outcome.is_err());
+}
+
+#[tokio::test]
+async fn stalled_data_lane_does_not_block_control_and_partial_abort_is_terminal() -> Result<()> {
+    let (mut nodes, _) = cluster(2, 1024, 1);
+    let peer = nodes.pop().unwrap();
+    let hub = nodes.pop().unwrap();
+    let (mut connections, leaf) = tokio::try_join!(
+        hub.endpoint.accept(&hub.plan, &hub.route, 1),
+        peer.endpoint
+            .connect(peer.route.hub, &peer.plan, &peer.route, 0)
+    )?;
+    let root = connections.remove(&1).unwrap();
+    let mut data = root.send(0).await?;
+    data.write_all(&[9; 64]).await?;
+    let mut incoming = leaf.recv(0).await?;
+    let mut first = [0; 1];
+    incoming.read_exact(&mut first).await?;
+    assert_eq!(first, [9]);
+    let mut ctrl = root.send(1).await?;
+    ctrl.block(b"ctrl", b"cancel", true).await?;
+    let mut rx = leaf.recv(1).await?;
+    assert_eq!(rx.read_to_end(10).await?, b"ctrlcancel");
+    drop(rx);
+    drop(incoming);
+    assert!(leaf.recv(1).await.is_err());
+    drop(data);
+    drop(ctrl);
+    assert!(root.send(0).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn bound_listener_per_subnet_handles_concurrent_pairs() -> Result<()> {
+    let (mut nodes, _) = cluster(3, 256, 1);
+    let mut root = nodes.remove(0);
+    let first = nodes.remove(0);
+    let mut second = nodes.remove(0);
+    let ip = std::net::Ipv4Addr::new(127, 0, 0, 2);
+    root.route.hub = root.endpoint.local_addr()?;
+    assert!(root.add_tether(ip).is_err());
+    root.endpoint
+        .add_listener(SocketAddr::new(ip.into(), root.route.hub.port()))?;
+    second.route.hub.set_ip(ip.into());
+    let (root, a, b) = tokio::try_join!(
+        root.matrix_link(),
+        first.matrix_link(),
+        second.matrix_link()
+    )?;
+    assert_eq!(root.peer_path(2)?.local, Some(ip.into()));
+    let (r, x, y) = tokio::try_join!(
+        root.agree_token(1, Some(4), 7),
+        a.agree_token(1, None, 7),
+        b.agree_token(1, None, 7)
+    )?;
+    assert_eq!([r, x, y], [4; 3]);
+    let scopes = [[1, 3], [2, 6]];
+    let (r, x, y) = tokio::try_join!(
+        root.agree_window(2, &scopes, Some(vec![1, 2]), 7),
+        a.agree_window(2, &scopes, None, 7),
+        b.agree_window(2, &scopes, None, 7)
+    )?;
+    assert_eq!(r, x);
+    assert_eq!(r, y);
+    Ok(())
+}

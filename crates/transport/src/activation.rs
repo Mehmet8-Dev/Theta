@@ -40,14 +40,25 @@ impl Mode {
         };
         Ok(bytes)
     }
+    #[cfg(test)]
     pub fn encode(self, x: &[f32]) -> Option<(u8, Vec<u8>)> {
+        let mut buf = Vec::new();
+        self.encode_into(x.iter().copied(), &mut buf)
+            .map(|tag| (tag, buf))
+    }
+    pub(super) fn encode_into(
+        self,
+        x: impl ExactSizeIterator<Item = f32> + Clone,
+        buf: &mut Vec<u8>,
+    ) -> Option<u8> {
         if self == Self::Full {
             return None;
         }
         // Automatic policy chooses the smallest passing representation.
         // Limit squared L2 distortion to (0.5%)² of block energy.
-        let energy = x.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>();
-        let mut buf = Vec::with_capacity(x.len() * 2);
+        let energy = x.clone().map(|v| f64::from(v).powi(2)).sum::<f64>();
+        buf.clear();
+        buf.reserve(x.len() * 2 + 4);
         for tag in [I8, F16, BF16] {
             let Ok(size) = self.size(tag, x.len()) else {
                 continue;
@@ -58,7 +69,7 @@ impl Mode {
             buf.clear();
             let mut error = 0.;
             let scale = if tag == I8 {
-                let peak = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+                let peak = x.clone().fold(0f32, |m, v| m.max(v.abs()));
                 let scale = if peak == 0. { 1. } else { peak / 127. };
                 if !scale.is_normal() {
                     continue;
@@ -68,7 +79,7 @@ impl Mode {
             } else {
                 1.
             };
-            for &v in x {
+            for v in x.clone() {
                 let restored = match tag {
                     I8 => {
                         let q = (v / scale).round_ties_even().clamp(-127., 127.) as i8;
@@ -89,7 +100,7 @@ impl Mode {
                 error += (f64::from(restored) - f64::from(v)).powi(2);
             }
             if error.is_finite() && (self != Self::Auto || error <= energy * 0.005f64.powi(2)) {
-                return Some((tag, buf));
+                return Some(tag);
             }
         }
         None
@@ -119,6 +130,47 @@ pub(super) fn validate_wire(tag: u8, bytes: &[u8]) -> Result<()> {
         _ => false,
     };
     ensure!(valid, "invalid encoded activation");
+    Ok(())
+}
+
+/// Expand the received prefix backwards into its final aligned f32 storage.
+/// INT8's four-byte scale shifts samples 0 and 1 into the same output word.
+pub(super) fn expand(tag: u8, dst: &mut [f32]) -> Result<()> {
+    let bytes = Mode::Auto.size(tag, dst.len())?;
+    ensure!(
+        bytes <= std::mem::size_of_val(dst),
+        "invalid compact extent"
+    );
+    match tag {
+        I8 => {
+            let wire: &[u8] = bytemuck::cast_slice(dst);
+            let scale = f32::from_le_bytes(wire[..4].try_into()?);
+            ensure!(scale.is_normal() && scale > 0., "invalid INT8 scale");
+            let first = wire[4];
+            for i in (0..dst.len()).rev() {
+                let q = if i == 0 {
+                    first
+                } else {
+                    bytemuck::cast_slice::<_, u8>(dst)[4 + i]
+                };
+                ensure!(q != 128, "invalid signed activation");
+                dst[i] = (q as i8) as f32 * scale;
+            }
+        }
+        F16 | BF16 => {
+            for i in (0..dst.len()).rev() {
+                let wire: &[u8] = bytemuck::cast_slice(dst);
+                let bits = u16::from_le_bytes(wire[i * 2..i * 2 + 2].try_into()?);
+                dst[i] = if tag == F16 {
+                    f16::from_bits(bits).to_f32()
+                } else {
+                    bf16::from_bits(bits).to_f32()
+                };
+            }
+        }
+        _ => bail!("expected a compact activation"),
+    }
+    ensure!(dst.iter().all(|v| v.is_finite()), "nonfinite activation");
     Ok(())
 }
 
@@ -174,6 +226,25 @@ impl Stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_prefix_expands_in_place_even_at_scale_overlap() {
+        for n in [2, 3, 4, 127, 512, 2049] {
+            let input: Vec<_> = (0..n).map(|i| (i as f32 - 1.5) / 4.).collect();
+            for mode in [Mode::Int8, Mode::Half, Mode::Bfloat] {
+                let (tag, bytes) = mode.encode(&input).unwrap();
+                let mut expected = vec![0.; n];
+                decode(tag, &bytes, &mut expected).unwrap();
+                let mut actual = vec![0.; n];
+                bytemuck::cast_slice_mut(&mut actual)[..bytes.len()].copy_from_slice(&bytes);
+                expand(tag, &mut actual).unwrap();
+                assert_eq!(expected, actual);
+            }
+        }
+        let mut bad = [1f32, 0.];
+        bytemuck::cast_slice_mut::<_, u8>(&mut bad)[4] = 128;
+        assert!(expand(I8, &mut bad).is_err());
+    }
 
     #[test]
     fn auto_respects_distortion_and_falls_back_on_range_errors() {
