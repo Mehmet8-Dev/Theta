@@ -42,6 +42,8 @@ mod driver {
         stream: Arc<CudaStream>,
         kernel: CudaFunction,
         packed: CudaFunction,
+        select: CudaFunction,
+        winner: cudarc::driver::CudaSlice<f32>,
         a: cudarc::driver::CudaSlice<f32>,
         b: cudarc::driver::CudaSlice<f32>,
         weights: Vec<(usize, usize, u32, bool, cudarc::driver::CudaSlice<f32>)>,
@@ -66,6 +68,7 @@ mod driver {
         unsafe {
             sys::cuDriverGetVersion(&mut version).result()?;
         }
+        let select_module = ctx.load_module(Ptx::from_src(include_str!("select.ptx")))?;
         let stream = ctx.new_stream()?;
         Ok(Cuda {
             staging: mapped::Staging::new(&ctx, version >= 12000).ok(),
@@ -74,6 +77,8 @@ mod driver {
             stream: stream.clone(),
             kernel: module.load_function("project")?,
             packed: module.load_function("packed_rows")?,
+            select: select_module.load_function("select_row")?,
+            winner: stream.alloc_zeros(2)?,
             a: stream.alloc_zeros(mapped::WIDTH)?,
             b: stream.alloc_zeros(mapped::WIDTH)?,
             weights: Vec::new(),
@@ -239,6 +244,14 @@ mod driver {
             }
             Ok(result)
         }
+        fn greedy_score(&mut self, slot: usize, x: &[f32]) -> anyhow::Result<Option<(usize, f32)>> {
+            self.best_row(slot, x).map(Some)
+        }
+
+        fn greedy(&mut self, slot: usize, x: &[f32]) -> anyhow::Result<Option<usize>> {
+            self.best_row(slot, x).map(|(row, _)| Some(row))
+        }
+
         fn driver(&self) -> &str {
             &self.driver
         }

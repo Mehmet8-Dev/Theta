@@ -40,6 +40,11 @@ impl Buffer {
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.host.as_ptr(), data.len()) };
     }
 
+    fn read_winner(&self) -> [f32; 2] {
+        // SAFETY: the selection kernel finished writing exactly two floats.
+        unsafe { self.host.as_ptr().cast::<[f32; 2]>().read() }
+    }
+
     fn read(&self, len: usize) -> Vec<f32> {
         assert!(len <= WIDTH);
         // SAFETY: only called after the kernel initialized this range and completed.
@@ -145,8 +150,13 @@ impl Flight<'_> {
     fn finish(mut self, event: &CudaEvent) -> anyhow::Result<()> {
         event.record(self.0.unwrap())?;
         event.synchronize()?;
-        self.0 = None;
+        self.disarm();
         Ok(())
+    }
+}
+impl Flight<'_> {
+    fn disarm(&mut self) {
+        self.0 = None;
     }
 }
 impl Drop for Flight<'_> {
@@ -291,6 +301,105 @@ impl Cuda {
             }
         }
         Ok(Some(values))
+    }
+
+    pub(super) fn best_row(&mut self, slot: usize, x: &[f32]) -> anyhow::Result<(usize, f32)> {
+        let (k, n, kind, gated, weights) = self
+            .weights
+            .get(slot)
+            .ok_or_else(|| anyhow::anyhow!("invalid vocabulary slot"))?;
+        anyhow::ensure!(
+            !gated && *k == x.len() && x.iter().all(|v| v.is_finite()),
+            "invalid CUDA vocabulary input"
+        );
+        let s = &self.stream;
+        s.context().bind_to_thread()?;
+        if let Some(slots) = &mut self.staging {
+            slots.input.write(x);
+        } else {
+            s.memcpy_htod(x, &mut self.a.slice_mut(..x.len()))?;
+        }
+        let start = mark(s)?;
+        {
+            let mut flight = Flight(Some(s));
+            let (input, _input) = self.a.device_ptr(s);
+            let (weights, _weights) = weights.device_ptr(s);
+            let (logits, _logits) = self.b.device_ptr_mut(s);
+            let (winner, _winner) = self.winner.device_ptr_mut(s);
+            let input = self
+                .staging
+                .as_ref()
+                .map_or(input, |slots| slots.input.device);
+            let winner = self
+                .staging
+                .as_ref()
+                .map_or(winner, |slots| slots.output.device);
+            let count = *n as u32;
+            Self::mapped_launch(
+                s,
+                if *kind == 0 {
+                    &self.kernel
+                } else {
+                    &self.packed
+                },
+                input,
+                weights,
+                logits,
+                [count, if *kind == 0 { count } else { 0 }, *k as u32, *kind],
+            )?;
+            let projected = mark(s)?;
+            let mut select = s.launch_builder(&self.select);
+            select.arg(&logits).arg(&winner).arg(&count);
+            // SAFETY: one fixed-size block consumes exactly count initialized
+            // floats and writes two floats to the resident result slot.
+            unsafe {
+                select.launch(LaunchConfig {
+                    grid_dim: (1, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+            }
+            profile::count(|v| v.submits += 1);
+            let selected = mark(s)?;
+            let wait = profile::active().map(|_| std::time::Instant::now());
+            if let Some(slots) = &self.staging {
+                flight.finish(&slots.done)?;
+                let [row, value] = slots.output.read_winner();
+                elapsed(start.as_ref(), projected.as_ref(), "logits", *n)?;
+                elapsed(projected.as_ref(), selected.as_ref(), "argmax", *n)?;
+                profile::count(|v| {
+                    v.mapped_in += std::mem::size_of_val(x) as u64;
+                    v.mapped_out += 8;
+                    v.host_copy_bytes += std::mem::size_of_val(x) as u64 + 8;
+                    if let Some(wait) = wait {
+                        v.poll_ns += wait.elapsed().as_nanos() as u64;
+                    }
+                });
+                return Self::candidate(row, value, *n);
+            }
+            drop(_winner);
+            let result = s.memcpy_dtov(&self.winner)?;
+            // The pageable readback completed before copying the winner.
+            flight.disarm();
+            elapsed(start.as_ref(), projected.as_ref(), "logits", *n)?;
+            elapsed(projected.as_ref(), selected.as_ref(), "argmax", *n)?;
+            profile::count(|v| {
+                v.write_bytes += std::mem::size_of_val(x) as u64;
+                v.readback_bytes += 8;
+                if let Some(wait) = wait {
+                    v.poll_ns += wait.elapsed().as_nanos() as u64;
+                }
+            });
+            Self::candidate(result[0], result[1], *n)
+        }
+    }
+
+    fn candidate(row: f32, value: f32, width: usize) -> anyhow::Result<(usize, f32)> {
+        anyhow::ensure!(
+            row >= 0. && row < width as f32 && row.fract() == 0. && value.is_finite(),
+            "invalid CUDA vocabulary score"
+        );
+        Ok((row as usize, value))
     }
 
     pub(super) fn mapped_dispatch(

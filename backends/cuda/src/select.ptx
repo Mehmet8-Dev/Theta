@@ -1,0 +1,95 @@
+// Reduce a resident FP32 vocabulary stripe. One block of 256 threads writes
+// [local row, score]. An invalid score takes priority over every real row.
+.version 8.4
+.target sm_52
+.address_size 64
+
+.visible .entry select_row(
+    .param .u64 logits,
+    .param .u64 winner,
+    .param .u32 count
+)
+.reqntid 256, 1, 1
+{
+    .reg .pred %p<8>;
+    .reg .b32 %r<14>;
+    .reg .b64 %a<9>;
+    .reg .f32 %f<4>;
+    .shared .align 4 .b8 scores[1024];
+    .shared .align 4 .b8 rows[1024];
+
+    ld.param.u64 %a0, [logits];
+    ld.param.u64 %a1, [winner];
+    ld.param.u32 %r0, [count];
+    mov.u32 %r1, %tid.x;
+    mov.u32 %r2, %r1;
+    mov.f32 %f0, 0fFF800000;
+    mov.u32 %r3, 0xffffffff;
+
+scan:
+    setp.ge.u32 %p0, %r2, %r0;
+    @%p0 bra store;
+    mul.wide.u32 %a2, %r2, 4;
+    add.u64 %a2, %a0, %a2;
+    ld.global.f32 %f1, [%a2];
+    testp.finite.f32 %p1, %f1;
+    @!%p1 bra invalid;
+    // This thread visits rows in increasing order.
+    setp.gt.f32 %p2, %f1, %f0;
+    @%p2 mov.f32 %f0, %f1;
+    @%p2 mov.u32 %r3, %r2;
+    add.u32 %r2, %r2, 256;
+    bra scan;
+
+invalid:
+    mov.u32 %r3, 0xfffffffe;
+
+store:
+    mul.wide.u32 %a3, %r1, 4;
+    mov.u64 %a4, scores;
+    mov.u64 %a5, rows;
+    add.u64 %a6, %a4, %a3;
+    add.u64 %a7, %a5, %a3;
+    st.shared.f32 [%a6], %f0;
+    st.shared.u32 [%a7], %r3;
+    bar.sync 0;
+
+    mov.u32 %r4, 128;
+reduce:
+    setp.ge.u32 %p3, %r1, %r4;
+    @%p3 bra sync;
+    mul.wide.u32 %a8, %r4, 4;
+    add.u64 %a2, %a6, %a8;
+    ld.shared.f32 %f1, [%a2];
+    add.u64 %a2, %a7, %a8;
+    ld.shared.u32 %r5, [%a2];
+    setp.eq.u32 %p4, %r3, 0xfffffffe;
+    @%p4 bra sync;
+    setp.eq.u32 %p5, %r5, 0xfffffffe;
+    @%p5 bra accept;
+    setp.gt.f32 %p5, %f1, %f0;
+    setp.eq.f32 %p6, %f1, %f0;
+    setp.lt.u32 %p7, %r5, %r3;
+    and.pred %p6, %p6, %p7;
+    or.pred %p5, %p5, %p6;
+    @!%p5 bra sync;
+
+accept:
+    mov.f32 %f0, %f1;
+    mov.u32 %r3, %r5;
+    st.shared.f32 [%a6], %f0;
+    st.shared.u32 [%a7], %r3;
+
+sync:
+    bar.sync 0;
+    shr.u32 %r4, %r4, 1;
+    setp.ne.u32 %p0, %r4, 0;
+    @%p0 bra reduce;
+
+    setp.ne.u32 %p0, %r1, 0;
+    @%p0 ret;
+    cvt.rn.f32.u32 %f2, %r3;
+    st.global.f32 [%a1], %f2;
+    st.global.f32 [%a1+4], %f0;
+    ret;
+}
