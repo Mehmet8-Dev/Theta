@@ -192,11 +192,13 @@ struct Matrix {
     n: usize,
     k: usize,
     w: Weights,
+    tile_rows: usize,
 }
 impl Matrix {
     fn read(t: &Tensor, b: &mut Vec<u8>, dev: &mut dyn Backend, gpu: bool) -> Result<Self> {
         let (k, n) = (t.cols, t.rows);
         let stride = packed::stride(t.kind, k)?;
+        let mut tile_rows = n;
         let w = if n == 1 || (!gpu && t.kind == 0) {
             let mut row = vec![0.; k * n];
             packed::unpack(t.kind, b, &mut row)?;
@@ -214,9 +216,11 @@ impl Matrix {
                 k,
                 n: if gated { n / 2 } else { n },
                 w: Weights::Resident(slots),
+                tile_rows: if gated { n / 2 } else { tile },
             });
         } else if gpu {
             let tile = (4 * 1024 * 1024 / k).min(65536);
+            tile_rows = tile;
             let mut slots = vec![];
             for block in b.chunks(tile * stride) {
                 let mut w = vec![0.; block.len() / stride * k];
@@ -227,7 +231,7 @@ impl Matrix {
         } else {
             Weights::Packed(t.kind, std::mem::take(b))
         };
-        Ok(Self { k, n, w })
+        Ok(Self { k, n, w, tile_rows })
     }
     fn at(&self, i: usize) -> Result<Vec<f32>> {
         let mut row = vec![0.; self.k];
@@ -359,6 +363,7 @@ pub struct Stage {
     attention_scores: Vec<f32>,
     attention_output: Vec<f32>,
     swiglu: Vec<f32>,
+    head_input: Vec<f32>,
     pub gpu: bool,
     pub plan: Arc<Plan>,
     pub rank: usize,
@@ -431,8 +436,13 @@ impl Stage {
                     );
                     Ok(values)
                 };
+                let tile_rows = if on_gpu {
+                    (4 * 1024 * 1024 / k).min(65536)
+                } else {
+                    n
+                };
                 let w = if on_gpu {
-                    let tile = (4 * 1024 * 1024 / k).min(65536);
+                    let tile = tile_rows;
                     let mut slots = Vec::new();
                     for start in (0..n).step_by(tile) {
                         slots.push(device.pin_rows(&read(tile.min(n - start))?, k)?);
@@ -442,7 +452,9 @@ impl Stage {
                     Weights::Dense(read(n)?)
                 };
                 ensure!(
-                    weights.insert(t.name.clone(), Matrix { k, n, w }).is_none(),
+                    weights
+                        .insert(t.name.clone(), Matrix { k, n, w, tile_rows })
+                        .is_none(),
                     "duplicate tensor"
                 );
                 continue;
@@ -555,6 +567,7 @@ impl Stage {
                                 w: Weights::Resident(ids),
                                 n,
                                 k,
+                                ..
                             }),
                             Some(Matrix {
                                 w: Weights::Dense(norm),
@@ -642,6 +655,7 @@ impl Stage {
             attention_scores: Vec::new(),
             attention_output: Vec::new(),
             swiglu: Vec::new(),
+            head_input: Vec::new(),
             gpu,
             plan: Arc::new(plan),
             rank,
@@ -671,6 +685,7 @@ impl Stage {
             attention_scores: Vec::with_capacity(self.plan.spec.context),
             attention_output: Vec::with_capacity(self.plan.spec.dim),
             swiglu: Vec::with_capacity(if self.gpu { 0 } else { self.plan.spec.ffn }),
+            head_input: Vec::with_capacity(self.plan.spec.dim),
             gpu: self.gpu,
             plan: self.plan.clone(),
             rank: self.rank,
@@ -917,14 +932,22 @@ impl Stage {
         Ok(tokens)
     }
     pub fn select_token(&mut self, x: &[f32]) -> Result<(u32, f32)> {
+        let mut normalized = std::mem::take(&mut self.head_input);
+        let result = self
+            .norm_into("output_norm", x, &mut normalized)
+            .and_then(|()| self.select_normalized(&normalized));
+        self.head_input = normalized;
+        result
+    }
+
+    fn select_normalized(&mut self, x: &[f32]) -> Result<(u32, f32)> {
         let begin = Instant::now();
-        let a = self.norm("output_norm", x)?;
         let name = if self.plan.spec.tied && !self.weights.contains_key("output") {
             "token_embd"
         } else {
             "output"
         };
-        let head = self.matrix(name)?;
+        let head = self.weights.get(name).context("missing output head")?;
         let total = self.plan.spec.vocab;
         let split = self.plan.vocab_shards.is_some();
         let cut = self.plan.head_cut.unwrap_or(total / 2);
@@ -934,43 +957,63 @@ impl Stage {
             _ => (cut, total - cut),
         };
         ensure!(
-            head.n == rows && head.k == a.len(),
+            head.n == rows && head.k == x.len(),
             "invalid vocabulary shape"
         );
-        if let Weights::Resident(slots) = &head.w {
-            if slots.len() == 1 {
-                let slot = slots[0];
-                let start = Instant::now();
-                let greedy = if split {
-                    self.device.lock().unwrap().greedy_score(slot, &a)?
-                } else {
-                    self.device
-                        .lock()
-                        .unwrap()
-                        .greedy(slot, &a)?
-                        .map(|id| (id, 0.))
-                };
-                if let Some((id, value)) = greedy {
-                    ensure!(id < rows && value.is_finite(), "bad local candidate");
-                    self.gpu_ns += start.elapsed().as_nanos();
-                    self.trace.gpu(
-                        "gpu_greedy_host",
-                        start,
-                        self.device.lock().unwrap().take_dispatch(),
-                    );
-                    self.trace.record("logits_argmax", begin, 0);
-                    return Ok(((id + offset) as u32, value));
+        let mut best = None;
+        let mut accept = |id: usize, value: f32| -> Result<()> {
+            ensure!(id < rows && value.is_finite(), "bad local candidate");
+            if best.is_none_or(|(prior, score)| value > score || (value == score && id < prior)) {
+                best = Some((id, value));
+            }
+            Ok(())
+        };
+        match &head.w {
+            Weights::Resident(slots) => {
+                let mut device = self.device.lock().unwrap();
+                ensure!(
+                    head.tile_rows > 0 && slots.len() == rows.div_ceil(head.tile_rows),
+                    "invalid vocabulary stripes"
+                );
+                for (tile, &slot) in slots.iter().enumerate() {
+                    let start = tile * head.tile_rows;
+                    let width = head.tile_rows.min(rows - start);
+                    if let Some((id, score)) = device.greedy_score(slot, x)? {
+                        ensure!(id < width, "invalid vocabulary stripe candidate");
+                        accept(start + id, score)?;
+                    } else {
+                        let stripe = device.matvec(slot, x)?;
+                        ensure!(stripe.len() == width, "invalid vocabulary stripe width");
+                        for (id, score) in stripe.into_iter().enumerate() {
+                            accept(start + id, score)?;
+                        }
+                    }
                 }
+                self.gpu_ns += begin.elapsed().as_nanos();
+                self.trace
+                    .gpu("gpu_greedy_host", begin, device.take_dispatch());
+            }
+            Weights::Dense(w) => {
+                infer_backend::profile::timed("host_logits", rows, || -> Result<()> {
+                    for (id, row) in w.chunks_exact(head.k).enumerate() {
+                        accept(id, infer_cpu::dot(x, row))?;
+                    }
+                    Ok(())
+                })?
+            }
+            Weights::Packed(kind, w) => {
+                infer_backend::profile::timed("host_logits", rows, || -> Result<()> {
+                    let stripes = packed::Rows::new(*kind, w, head.k)?;
+                    for (id, score) in stripes.dots(x)?.enumerate() {
+                        accept(id, score?)?;
+                    }
+                    Ok(())
+                })?
             }
         }
-        let logits = self.project(name, &a, rows)?;
-        self.trace.record("logits", begin, 0);
-        let select = self.trace.start();
-        let id = (1..logits.len()).fold(0, |a, b| if logits[b] > logits[a] { b } else { a });
-        if let Some(t) = select {
-            self.trace.record("argmax", t, 0);
-        }
-        Ok(((id + offset) as u32, logits[id]))
+        let (id, score) = best.context("empty output head")?;
+        self.trace.record("logits_argmax", begin, 0);
+        Ok(((id + offset) as u32, score))
     }
     pub fn ffn(&mut self, l: usize, x: &[f32]) -> Result<Vec<f32>> {
         let normalized = self.normalize(Phase::Ffn(l), x)?;
