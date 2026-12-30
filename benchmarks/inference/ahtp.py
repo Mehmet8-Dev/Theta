@@ -13,6 +13,7 @@ from statistics import median
 
 from theta_model.gguf import Model, check
 from theta_model.runtime import Group
+from theta_model.plan import TensorBudgetError
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -96,13 +97,40 @@ def independent(make_group, devices, prompt, count, requests):
             )
 
 
+def schedule(cases, repeat):
+    if not cases:
+        return
+    for i in range(repeat):
+        offset = i % len(cases)
+        for case in cases[offset:] + cases[:offset]:
+            yield i, case
+
+
+def counters(row):
+    positions = len(row["input_ids"]) + len(row["tokens"]) - 1
+    reports = row["profile"]
+    check(len(reports) == 2, "Expected both tensor ranks")
+    expected = positions * 22 * (1 if reports[0]["replicated_attention"] else 2)
+    actual = [r["all_reduce"] for r in reports]
+    sent = [r["activation_tx"]["bytes"] for r in reports]
+    return dict(
+        positions=positions,
+        expected_all_reduce=expected,
+        fp32_bytes_per_direction=expected * 8192,
+        actual=actual,
+        sent_bytes=sent,
+        valid=actual == [expected] * 2 and sent == [expected * 8192] * 2,
+    )
+
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("model", type=Path)
     parser.add_argument("devices", nargs="+")
     parser.add_argument("--hub", default="127.0.0.1")
     parser.add_argument(
-        "--cases", nargs="+", choices=["phone", "tablet", "pipeline", "tp50", "tp75", "independent"]
+        "--cases", nargs="+", choices=["phone", "phone2", "tablet", "pipeline", "tp50", "tp75", "independent"]
     )
     parser.add_argument("--repeat", type=int, default=5)
     parser.add_argument("--tokens", type=int, default=100)
@@ -110,27 +138,37 @@ def main():
     parser.add_argument("--memory", default="1536")
     args = parser.parse_args()
     cases = args.cases or (
-        ["phone"] if len(args.devices) == 1 else ["phone", "tp75", "tablet", "tp50", "pipeline"]
+        ["phone"] if len(args.devices) == 1 else ["phone", "tp75", "phone2", "tp50", "pipeline"]
     )
     check(
         len(args.devices) in (1, 2) and (len(args.devices) == 2 or cases == ["phone"]),
-        "Expected phone and optional tablet",
+        "Expected phone and optional second phone",
     )
     check(len(set(args.devices)) == len(args.devices), "Use distinct Android serials")
     check(1 <= args.repeat <= 1000 and 2 <= args.tokens <= 100, "Invalid repeat or token count")
+    check(len(args.memory.split(",")) in (1, len(args.devices)), "Expected one budget or one per phone")
+    cases = ["phone2" if c == "tablet" else c for c in cases]
+    check(len(set(cases)) == len(cases), "Duplicate case")
     dist = Path(os.getenv("CARGO_TARGET_DIR", ROOT / "target"))
     arm = dist / "aarch64-linux-android/release/examples/stage"
     model = Model(args.model)
+    spec = model.spec(128)
     with args.model.open("rb") as src:
         emit(
             sha256=hashlib.file_digest(src, "sha256").hexdigest(),
             stage_sha256=hashlib.sha256(arm.read_bytes()).hexdigest(),
+            prompt="Once upon a time", memory=args.memory, hub=args.hub,
             context=128,
             window=1,
             tokens=args.tokens,
         )
     prompt = "Once upon a time"
     reference = None
+
+    budgets = args.memory.split(",")
+    if len(budgets) == 1:
+        budgets *= len(args.devices)
+    memory = dict(zip(args.devices, budgets, strict=True))
 
     def make_group(devices, case="phone"):
         opts = argparse.Namespace(
@@ -141,7 +179,7 @@ def main():
             apk=False,
             backends="vulkan",
             context=128,
-            memory=args.memory,
+            memory=",".join(memory[d] for d in devices),
             hybrid=False,
             profile=None,
             tensor=case.startswith("tp"),
@@ -151,15 +189,27 @@ def main():
         )
         return Group(ROOT, dist / "release/examples/stage", arm, model, opts)
 
-    for case in cases:
-        if case == "independent":
-            independent(make_group, args.devices, prompt, args.tokens, args.repeat)
+    if "independent" in cases:
+        independent(make_group, args.devices, prompt, args.tokens, args.repeat)
+        cases.remove("independent")
+    measurements = {case: [] for case in cases}
+    skipped = set()
+    for i, case in schedule(cases, args.repeat):
+        if case in skipped:
             continue
-        devices = {"phone": args.devices[:1], "tablet": args.devices[1:]}.get(case, args.devices)
+        devices = {"phone": args.devices[:1], "phone2": args.devices[1:]}.get(case, args.devices)
         start = time.monotonic()
-        with make_group(devices, case) as group:
+        with ExitStack() as stack:
+            try:
+                group = stack.enter_context(make_group(devices, case))
+            except TensorBudgetError as error:
+                skipped.add(case)
+                measurements[case].clear()
+                emit(case=case, iteration=i, skipped=str(error))
+                continue
             emit(
                 case=case,
+                iteration=i,
                 setup_s=time.monotonic() - start,
                 ready=group.ready,
                 cuts=group.plan["cuts"],
@@ -167,24 +217,30 @@ def main():
                 profiles=group.profiles,
             )
             warm = group.generate(prompt, args.tokens)
-            emit(case=case, warmup_s=warm["total_s"])
+            emit(case=case, iteration=i, warmup_s=warm["total_s"])
             if reference is None:
                 reference = warm["tokens"]
-            measurements = []
-            for i in range(args.repeat):
-                group.args.trace_position = len(warm["input_ids"]) if i % 2 else None
+            position = None
+            for traced in (False, True):
+                if traced and position is None:
+                    break
+                group.args.trace_position = position
                 row = group.generate(prompt, args.tokens)
-                match = row["tokens"] == reference
-                emit(case=case, iteration=i, matches_reference=match, **row)
-                measurements.append(
+                position = row["slow_decode_position"]
+                audit = counters(row) if case.startswith("tp") and spec["layers"] == 22 and spec["dim"] == 2048 else None
+                match = warm["tokens"] == row["tokens"] == reference
+                emit(case=case, iteration=i, traced=traced, counters=audit, matches_reference=match, **row)
+                measurements[case].append(
                     {
                         "traced": group.args.trace_position is not None,
-                        "matches_reference": match,
+                        "matches_reference": match and (audit is None or audit["valid"]),
                         **{k: row[k] for k in ("total_s", "decode_tps", "ttft_s", "interval_s")},
                     }
                 )
             end = time.monotonic()
-        emit(case=case, shutdown_s=time.monotonic() - end, summary=summarize(measurements))
+        emit(case=case, iteration=i, shutdown_s=time.monotonic() - end)
+    for case, rows in measurements.items():
+        emit(case=case, summary=summarize(rows))
 
 
 if __name__ == "__main__":

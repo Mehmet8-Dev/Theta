@@ -21,7 +21,7 @@ parser.add_argument("--backend", default=os.getenv("THETA_BACKEND", "auto"),
                     help="cpu, cuda:0, vulkan:0, auto or comma-separated rank choices")
 parser.add_argument("--android", action="append", default=[], metavar="SERIAL",
                     help="one authorized ADB device per additional rank")
-parser.add_argument("--hub", type=IPv4Address, help="PC LAN IPv4 address for QUIC only")
+parser.add_argument("--hub", type=IPv4Address, help="PC LAN IPv4 address for TCP only")
 args = parser.parse_args()
 args.ranks = args.ranks or max(2, 1 + len(args.android))
 if args.android:

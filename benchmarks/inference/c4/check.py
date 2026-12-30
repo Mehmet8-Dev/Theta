@@ -49,7 +49,7 @@ def group(root, count, tokens, model):
     reference = sp.check_output([BIN/"c4", ids, "reference", model], timeout=30)
     pins = credentials(root, count)
     digest = hashlib.sha256((root/"manifest.pb").read_bytes()).hexdigest()
-    with socket.socket(type=socket.SOCK_DGRAM) as sock:
+    with socket.socket(type=socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         addr = f"127.0.0.1:{sock.getsockname()[1]}"
 

@@ -31,4 +31,4 @@ Her rank ayrı bir yerel süreçte kendi dosyalarını doğrular. Yalnız eksik 
 
 Ölçüm yalnız ağırlık baytlarını sayar. Manifest ve kontrol istekleri her koşuda iletilir. Bu modelde embedding ve sözlük projeksiyonunun içeriği aynıdır. Rank 0 bu veriyi bir kez alır. Mantıksal ağırlık bütçesi her iki tensörü ayrı sayar. KV, aktivasyon, geçici alan ve ağ bütçeleri C4 kapsamındadır.
 
-Testler yerel süreçler ve dosya önbelleğiyle sınırlıdır. Üretim worker servislerine QUIC üzerinden dağıtım, fiziksel Android ve parçalarla ortak ileri geçiş henüz doğrulanmadı.
+Testler yerel süreçler ve dosya önbelleğiyle sınırlıdır. Üretim worker servislerine TCP üzerinden dağıtım, fiziksel Android ve parçalarla ortak ileri geçiş henüz doğrulanmadı.

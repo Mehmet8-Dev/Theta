@@ -1,4 +1,4 @@
-"""Distributed generation, with local C3 staging and fresh authenticated QUIC links."""
+"""Distributed generation, with local C3 staging and fresh authenticated TCP links."""
 import argparse
 import hashlib
 import json
@@ -29,7 +29,7 @@ def generate(root, model, ranks, prompt, count, sampling, victim=None):
     encoded = helper("encode", model, prompt).strip()
     pins = collectives.credentials(root, ranks)
     digest = hashlib.sha256((root/"manifest.pb").read_bytes()).hexdigest()
-    with socket.socket(type=socket.SOCK_DGRAM) as sock:
+    with socket.socket(type=socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         addr = f"127.0.0.1:{sock.getsockname()[1]}"
     jobs = []

@@ -13,7 +13,7 @@ python3 -B benchmarks/inference/c4/check.py "$work/model.gguf" > "$work/c4.jsonl
 python3 -B -m unittest discover -s benchmarks/inference/c4
 ```
 
-C3 üst süreci model dosyasını okuyup ağırlıkları yerel dosya önbelleklerine yerleştirir. Ayrı referans süreci tam modelle tek CPU hesabı yapar. Her katılımcı kendi sürecinde yalnız atanmış ağırlıkları yükler. Manifest özeti, sıra, boyut ve ağırlık özetleri doğrulanır. Test her koşuda geçici sertifikalarla yeni bir loopback QUIC grubu kurar. Koşu kimliği manifest özetini, token dizisini ve sıralı sertifika parmak izlerini bağlar.
+C3 üst süreci model dosyasını okuyup ağırlıkları yerel dosya önbelleklerine yerleştirir. Ayrı referans süreci tam modelle tek CPU hesabı yapar. Her katılımcı kendi sürecinde yalnız atanmış ağırlıkları yükler. Manifest özeti, sıra, boyut ve ağırlık özetleri doğrulanır. Test her koşuda geçici sertifikalarla yeni bir loopback TCP grubu kurar. Koşu kimliği manifest özetini, token dizisini ve sıralı sertifika parmak izlerini bağlar.
 
 ## Bir ileri geçiş
 
@@ -29,6 +29,6 @@ C3 üst süreci model dosyasını okuyup ağırlıkları yerel dosya önbellekle
 
 JSONL satırları rank sayısını, girdi uzunluğunu, All-Reduce sayısını ve aşama başına en büyük mutlak farkları verir. Ara çıktılar yalnız doğrulama için geçici dosyalara yazılır. Test ayrıca eksik bütçeyi, değiştirilmiş manifest özetini ve kesilmiş ağırlık parçasını reddeder.
 
-Her süreç için 10 MiB hesaplama bütçesi kullanılır. Ağırlıklar, F32 KV alanı, aktivasyonlar, GGML havuzu, geçici yükleme alanı ve QUIC veri rezervasyonu önceden hesaplanır. Süreç RSS'i, TLS ve işletim sistemi giderleri bu hesabın dışındadır.
+Her süreç için 10 MiB hesaplama bütçesi kullanılır. Ağırlıklar, F32 KV alanı, aktivasyonlar, GGML havuzu, geçici yükleme alanı ve TCP veri rezervasyonu önceden hesaplanır. Süreç RSS'i, TLS ve işletim sistemi giderleri bu hesabın dışındadır.
 
 Kapsam tek Linux makinesinde ayrı CPU süreçleridir. Test doğrudan kütüphaneleri çağırır. C2 sunucusu ve worker-daemon entegrasyonu, fiziksel Android, dağıtık GPU ve C5 token döngüsü açık kalır.

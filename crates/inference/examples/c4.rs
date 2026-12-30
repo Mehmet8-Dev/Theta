@@ -1,4 +1,4 @@
-//! Separate processes for the full CPU oracle and the sharded QUIC participants.
+//! Separate processes for the full CPU oracle and the sharded TCP participants.
 use anyhow::{Result, ensure};
 mod common;
 use infer_inference::parallel::reference;

@@ -1,6 +1,7 @@
-"""Run identical two-rank QUIC probes locally or via two ADB devices."""
+"""Run identical two-rank TCP probes locally or via two ADB devices."""
 
 import argparse
+import hashlib
 import ipaddress
 import json
 import os
@@ -13,6 +14,22 @@ from pathlib import Path
 from theta_model.runtime import credentials
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def annotate(rows):
+    """Pair delayed samples only within this connection, rank and workload."""
+    baseline = {}
+    for row in rows:
+        key = tuple(row[k] for k in ("rank", "mode", "bytes", "rounds", "sample"))
+        if not row["delay_ms"]:
+            baseline[key] = row
+        elif key not in baseline:
+            raise ValueError("Missing undelayed sample")
+        else:
+            reference = baseline[key]
+            row["elapsed_delta_ns"] = row["elapsed_ns"] - reference["elapsed_ns"]
+            row["receive_delta_ns"] = row["receive_ns"] - reference["receive_ns"]
+        yield row
 
 
 def main():
@@ -31,6 +48,7 @@ def main():
     if args.android:
         dist /= "aarch64-linux-android"
     binary = dist / "release/examples/ahtp_net"
+    digest = hashlib.sha256(binary.read_bytes()).hexdigest()
     hub = f"{args.hub}:{49000 + secrets.randbelow(15000)}"
     with ExitStack() as stack:
         root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
@@ -60,13 +78,14 @@ def main():
             procs.append(proc)
         for proc in procs:
             if proc.wait(timeout=310):
-                raise RuntimeError("QUIC probe failed")
+                raise RuntimeError("TCP probe failed")
         for log in logs:
             log.seek(0)
-            for line in log:
+            for row in annotate(map(json.loads, log)):
                 print(
                     json.dumps(
-                        dict(route="android" if args.android else "loopback", **json.loads(line))
+                        dict(route="android" if args.android else "loopback",
+                             hub=str(args.hub), binary_sha256=digest, **row)
                     )
                 )
 

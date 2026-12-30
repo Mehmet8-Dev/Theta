@@ -1,6 +1,6 @@
 # P0-C6 · C2 yerel metin API’si
 
-C2 iki ayrı istemciye hizmet verir. Operatör paneli worker yönetimi için 18081 portunu kullanır. CLI araçları doğrudan C2’nin 127.0.0.1:18082 adresine bağlanır. Panel kapalıyken de üretim çalışır. Kayıt, kaynak, pil ve koşu raporları worker’dan C2’ye mTLS gRPC üzerinden ulaşır. Matrisler ve ara sonuçlar worker’lar arasında QUIC üzerinden taşınır. Web paneli yalnızca yönetim verilerini görür.
+C2 iki ayrı istemciye hizmet verir. Operatör paneli worker yönetimi için 18081 portunu kullanır. CLI araçları doğrudan C2’nin 127.0.0.1:18082 adresine bağlanır. Panel kapalıyken de üretim çalışır. Kayıt, kaynak, pil ve koşu raporları worker’dan C2’ye mTLS gRPC üzerinden ulaşır. Matrisler ve ara sonuçlar worker’lar arasında TCP üzerinden taşınır. Web paneli yalnızca yönetim verilerini görür.
 
 ## Çalıştırma
 
@@ -56,7 +56,7 @@ python3 -B benchmarks/inference/c6/launch.py "$work/model.gguf" --ranks 3 --back
 THETA_BACKEND=cuda:0,vulkan:0,cpu tests/integration/c2-restart.sh --api-android "$work/model.gguf"
 ```
 
-İlk komut gerçek sürücüler gerektirir. İkinci komut iki ADB hedefini Linux üzerinde taklit eder, aynı model parçalarıyla gerçek hesaplama ve QUIC trafiği üretir. Telefon bağlamaz. AMP veya quantization kullanılmaz. Model F32 Stories260K ile sınırlıdır.
+İlk komut gerçek sürücüler gerektirir. İkinci komut iki ADB hedefini Linux üzerinde taklit eder, aynı model parçalarıyla gerçek hesaplama ve TCP trafiği üretir. Telefon bağlamaz. AMP veya quantization kullanılmaz. Model F32 Stories260K ile sınırlıdır.
 
 [Android GPU deneyi](../../../docs/quick-start.md#gpu) için `--android SERI` ve `--hub PC_IP` kullan. Bu seçimde 0 numaralı süreç bilgisayardadır. Kalan her süreç için bir Android ARM64 hedefi gerekir. CLI her cihazın geçici dosyalarını ayrı tutar. USB bağlantısı koparsa cihaz tarafındaki süreç kendi süre sınırına kadar çalışabilir. Yerel model API’si yalnız loopback üzerinde kalır.
 
