@@ -14,13 +14,19 @@ def credentials(root, count):
     def openssl(*args):
         return sp.check_output(["openssl", *args], cwd=root, stderr=sp.PIPE)
 
-    key = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes"]
-    openssl("req", "-x509", *key, "-days", "1", "-subj", "/CN=B7",
-            "-addext", "basicConstraints=critical,CA:TRUE", "-keyout", "ca.key", "-out", "ca.pem")
+    # The model launcher also calls this on Macs with the system LibreSSL.
+    (root / "ca.cnf").write_text(
+        "[req]\ndistinguished_name=subject\nx509_extensions=ca\n"
+        "[subject]\ncommonName=Theta\n[ca]\nbasicConstraints=critical,CA:TRUE\n"
+    )
+    openssl("ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", "ca.key")
+    openssl("req", "-x509", "-new", "-key", "ca.key", "-config", "ca.cnf",
+            "-days", "1", "-subj", "/CN=Theta", "-out", "ca.pem")
     (root / "ext").write_text("subjectAltName=DNS:worker.infer\nextendedKeyUsage=clientAuth,serverAuth\n")
     pins = []
     for i in range(count):
-        openssl("req", "-new", *key, "-subj", f"/CN=rank{i}", "-keyout", "key", "-out", "csr")
+        openssl("ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", "key")
+        openssl("req", "-new", "-key", "key", "-subj", f"/CN=rank{i}", "-out", "csr")
         openssl("x509", "-req", "-in", "csr", "-CA", "ca.pem", "-CAkey", "ca.key",
                        "-days", "1", "-set_serial", str(i+1), "-extfile", "ext", "-out", "leaf")
         pins.append(hashlib.sha256(openssl("x509", "-in", "leaf", "-outform", "DER")).hexdigest())

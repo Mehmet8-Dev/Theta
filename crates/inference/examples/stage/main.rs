@@ -275,6 +275,10 @@ impl Stage {
         let host_before = self.host_pool.stats();
         let before = link.map(MatrixLink::tcp_bytes).unwrap_or_default();
         let rdma_before = link.and_then(MatrixLink::rdma_bytes);
+        let ane_before = self
+            .ane
+            .as_ref()
+            .map(|engine| engine.lock().unwrap().stats());
         let mut timing = Profile::default();
         if self.plan.tensor {
             timing.rx = Some(vec![0.; self.plan.spec.dim]);
@@ -1038,6 +1042,26 @@ impl Stage {
             if let (Some(start), Some(end)) = (rdma_before, link.rdma_bytes()) {
                 report["rdma_bytes"] = json!([end[0] - start[0], end[1] - start[1]]);
                 report["data_transport"] = json!(link.data_transport());
+                let edges: Vec<_> = link
+                    .rdma_observations()
+                    .map(|(peer, observations)| {
+                        let [tx, rx] = observations.map(|row| {
+                            json!({
+                                "completions":row.completions,"host_copy_bytes":row.host_copy_bytes,
+                                "last_shared_span":row.last_shared_span.map(|span| json!({
+                                    "allocation":span.allocation,"offset":span.offset,
+                                    "bytes":span.bytes,"step":span.step
+                                }))
+                            })
+                        });
+                        json!({"peer":peer,"tx":tx,"rx":rx})
+                    })
+                    .collect();
+                if edges.len() == 1 {
+                    report["rdma_observations"] = edges.into_iter().next().unwrap();
+                } else {
+                    report["rdma_edges"] = json!(edges);
+                }
             }
             let [fp32, fp16, bf16, int8, bytes, raw] = link.activation_stats();
             report["activation_tx"] = json!({"fp32":fp32,"fp16":fp16,"bf16":bf16,"int8":int8,"bytes":bytes,"fp32_bytes":raw});
@@ -1049,6 +1073,15 @@ impl Stage {
             }
         }
         report["ane_jobs"] = json!(timing.ane_jobs);
+        if let (Some(before), Some(engine)) = (ane_before, &self.ane) {
+            let after = engine.lock().unwrap().stats();
+            report["ane_bridge"] = json!({
+                "rows":after.rows-before.rows,"input_bytes":after.input_bytes-before.input_bytes,
+                "output_bytes":after.output_bytes-before.output_bytes,"elapsed_ns":after.bridge_ns-before.bridge_ns,
+                "prediction_ns":after.prediction_ns-before.prediction_ns,
+                "helper_repacked_bytes":after.repacked_bytes-before.repacked_bytes
+            });
+        }
         report["tcp_borrowed_tx"] = json!(timing.tcp_borrowed_tx);
         report["replicated_attention"] = json!(self.plan.replicated_attention());
         report["ack_with_seal"] = json!(sealed);
@@ -1158,7 +1191,11 @@ async fn main() -> Result<()> {
         Some("pack") => return convert(),
         Some("identity") if a.len() == 2 => {
             let (d, _, _) = infer_device::Device::logged(&a[1])?.into_parts();
-            println!("{}", json!({"backend":d.name(),"driver":d.driver()}));
+            println!(
+                "{}",
+                json!({"backend":d.name(),"driver":d.driver(),
+                       "thunderbolt_compiled":infer_transport::thunderbolt_compiled()})
+            );
             return Ok(());
         }
         Some("probe") if (3..=4).contains(&a.len()) => {
@@ -1309,20 +1346,35 @@ async fn main() -> Result<()> {
             .context("missing reduction link")?
             .set_reduction_block(bytes)?;
     }
-    if let Some(port) = stage.plan.rdma_ports.get(rank) {
-        tokio::time::timeout(
-            Duration::from_secs(30),
-            link.as_mut()
-                .context("missing Thunderbolt control link")?
-                .enable_thunderbolt(port, stage.plan.rdma_direct),
-        )
-        .await??;
-    }
     if stage.plan.direct && n >= 3 {
-        tokio::time::timeout(
-            Duration::from_secs(20),
-            link.as_mut().context("missing pipeline")?.pipeline(&pem),
-        )
+        let link = link.as_mut().context("missing pipeline")?;
+        tokio::time::timeout(Duration::from_secs(20), link.pipeline(&pem)).await??;
+        if let Some(local) = rank.checked_sub(1).and_then(|i| stage.plan.mac_ips.get(i)) {
+            for peer in [rank.checked_sub(1), rank.checked_add(1)]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(remote) = peer.checked_sub(1).and_then(|i| stage.plan.mac_ips.get(i)) {
+                    let path = link.peer_path(peer)?;
+                    ensure!(
+                        path.local == Some((*local).into())
+                            && path.remote.ip() == std::net::IpAddr::V4(*remote),
+                        "TCP pipeline edge does not match the authorized Mac plan"
+                    );
+                }
+            }
+        }
+    }
+    let rdma_links = stage.plan.rdma_links(rank);
+    if !rdma_links.is_empty() {
+        let link = link.as_mut().context("missing Thunderbolt control link")?;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            for (peer, port) in rdma_links {
+                link.enable_thunderbolt(peer, port, stage.plan.rdma_direct)
+                    .await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
         .await??;
     }
     tokio::time::timeout(
@@ -1331,7 +1383,7 @@ async fn main() -> Result<()> {
             link.as_ref(),
             rank,
             1,
-            json!({"manifest":a[3],"weights":stage.plan.hashes[rank],"thermal":1,"coord":1,"window_ack":true,"dag_window":4,"pipeline_rows":stage.resident_limit,"paired":true,"profile_version":1,"driver":stage.driver(),"ready":stage.name(),"tensor_chain":stage.tensor_chain,"usb_bound":!stage.plan.usb_paths.is_empty(),"data_transport":link.as_ref().map_or("local", MatrixLink::data_transport),"ane_plan_admitted":stage.ane.is_some(),"activation":stage.plan.activation,"tensor":stage.plan.tensor,"rank":rank,"resident_bytes":stage.uploads,"direct":stage.plan.direct && n>=3}),
+            json!({"manifest":a[3],"weights":stage.plan.hashes[rank],"thermal":1,"coord":1,"window_ack":true,"dag_window":4,"pipeline_rows":stage.resident_limit,"paired":true,"profile_version":1,"driver":stage.driver(),"ready":stage.name(),"tensor_chain":stage.tensor_chain,"usb_bound":!stage.plan.usb_paths.is_empty(),"data_transport":link.as_ref().map_or("local", MatrixLink::data_transport),"ane_plan_admitted":stage.ane.is_some(),"ane_admission_error":stage.ane_admission_error,"activation":stage.plan.activation,"tensor":stage.plan.tensor,"rank":rank,"resident_bytes":stage.uploads,"direct":stage.plan.direct && n>=3}),
         ),
     )
     .await??;

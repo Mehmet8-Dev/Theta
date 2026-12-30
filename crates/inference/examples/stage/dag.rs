@@ -557,19 +557,13 @@ pub struct Workers {
 }
 impl Workers {
     fn new(stage: &Stage) -> Result<Self> {
-        let mut ane_layers = [false; 256];
-        if let Some(engine) = &stage.ane {
-            for &layer in engine.lock().unwrap().layers() {
-                ane_layers[layer] = true;
-            }
-        }
         Ok(Self {
             ane: if stage.ane.is_some() {
                 Some(Queue::new(stage, "ane", 1, 0)?)
             } else {
                 None
             },
-            ane_layers,
+            ane_layers: stage.ane_layers,
             cpu: Queue::new(stage, "cpu", 2, usize::from(stage.gpu))?,
             gpu: stage
                 .gpu

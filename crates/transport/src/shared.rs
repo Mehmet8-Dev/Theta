@@ -3,14 +3,19 @@ use anyhow::{Result, ensure};
 use std::{
     alloc::Layout,
     ptr::NonNull,
-    sync::{Arc, Mutex, OnceLock, Weak},
+    sync::{
+        Arc, Mutex, OnceLock, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 static REGIONS: OnceLock<Mutex<Vec<Weak<SharedRegion>>>> = OnceLock::new();
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 pub struct SharedRegion {
     pointer: NonNull<u8>,
     layout: Layout,
+    id: u64,
 }
 
 // SAFETY: this object only owns storage. It exposes an address, not a safe
@@ -50,7 +55,12 @@ impl SharedRegion {
         // SAFETY: layout has a nonzero length and valid alignment.
         let pointer = NonNull::new(unsafe { std::alloc::alloc_zeroed(layout) })
             .ok_or_else(|| anyhow::anyhow!("shared allocation failed"))?;
-        let this = Arc::new(Self { pointer, layout });
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let this = Arc::new(Self {
+            pointer,
+            layout,
+            id,
+        });
         let mut registry = REGIONS.get_or_init(Default::default).lock().unwrap();
         registry.retain(|entry| entry.strong_count() != 0);
         registry.push(Arc::downgrade(&this));
@@ -62,6 +72,10 @@ impl SharedRegion {
     }
     pub fn bytes(&self) -> usize {
         self.layout.size()
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     #[cfg(theta_tb_verbs)]
@@ -76,7 +90,6 @@ impl SharedRegion {
         })
     }
 
-    #[cfg(theta_tb_verbs)]
     pub(super) fn locate(pointer: *const u8, bytes: usize) -> Option<(Arc<Self>, usize)> {
         REGIONS.get()?.lock().unwrap().iter().find_map(|entry| {
             let region = entry.upgrade()?;

@@ -15,8 +15,19 @@ struct Contract {
 
 pub(super) struct Ane {
     contract: Contract,
+    stats: Stats,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     process: apple::Process,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Stats {
+    pub rows: u64,
+    pub input_bytes: u64,
+    pub output_bytes: u64,
+    pub bridge_ns: u128,
+    pub prediction_ns: u128,
+    pub repacked_bytes: u64,
 }
 
 impl Ane {
@@ -30,7 +41,7 @@ impl Ane {
         let contract: Contract =
             serde_json::from_slice(&std::fs::read(bundle.join("manifest.json"))?)?;
         ensure!(
-            contract.version == 1
+            matches!(contract.version, 1 | 2)
                 && contract.weights == weights
                 && contract.width == width
                 && !contract.layers.is_empty()
@@ -45,7 +56,11 @@ impl Ane {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
             let process = apple::Process::open(bundle)?;
-            Ok(Self { contract, process })
+            Ok(Self {
+                contract,
+                process,
+                stats: Stats::default(),
+            })
         }
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         anyhow::bail!("Core ML helper requires Apple Silicon")
@@ -59,6 +74,10 @@ impl Ane {
         self.contract.layers.binary_search(&layer).is_ok()
     }
 
+    pub fn stats(&self) -> Stats {
+        self.stats
+    }
+
     pub fn ffn(&mut self, layer: usize, input: &[f32], output: &mut [f32]) -> Result<()> {
         ensure!(
             self.contains(layer)
@@ -67,8 +86,6 @@ impl Ane {
                 && input.iter().all(|x| x.is_finite()),
             "invalid ANE FFN input"
         );
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        self.process.call(layer as u32, input, output)?;
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         {
             let _ = output;
@@ -76,7 +93,15 @@ impl Ane {
         }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
+            let start = std::time::Instant::now();
+            let (prediction_ns, repacked_bytes) = self.process.call(layer as u32, input, output)?;
             ensure!(output.iter().all(|x| x.is_finite()), "nonfinite ANE result");
+            self.stats.rows += 1;
+            self.stats.input_bytes += (input.len() * 4) as u64;
+            self.stats.output_bytes += (output.len() * 4) as u64;
+            self.stats.bridge_ns += start.elapsed().as_nanos();
+            self.stats.prediction_ns += u128::from(prediction_ns);
+            self.stats.repacked_bytes += repacked_bytes;
             Ok(())
         }
     }
@@ -94,20 +119,11 @@ mod apple {
         time::{Duration, Instant},
     };
 
-    #[repr(C)]
-    struct PollFd {
-        fd: i32,
-        events: i16,
-        revents: i16,
-    }
-    unsafe extern "C" {
-        fn poll(fd: *mut PollFd, n: u32, timeout: i32) -> i32;
-    }
-
     pub(super) struct Process {
         child: Child,
         input: ChildStdin,
         output: ChildStdout,
+        reports_prediction: bool,
     }
 
     impl Process {
@@ -125,33 +141,94 @@ mod apple {
                 child,
                 input,
                 output,
+                reports_prediction: false,
             };
+            let fd = process.input.as_raw_fd();
+            // SAFETY: fd is the owned write end of the helper's pipe.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if flags < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            // SAFETY: preserve the pipe's flags and add nonblocking writes.
+            if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
             let mut ready = [0; 4];
             process.read(&mut ready, Duration::from_secs(120))?;
-            ensure!(ready == *b"ANE1", "invalid Core ML helper handshake");
+            ensure!(
+                ready == *b"ANE1" || ready == *b"ANE2",
+                "invalid Core ML helper handshake"
+            );
+            process.reports_prediction = ready == *b"ANE2";
             Ok(process)
         }
 
-        pub fn call(&mut self, layer: u32, input: &[f32], output: &mut [f32]) -> Result<()> {
-            self.input.write_all(&layer.to_le_bytes())?;
-            self.input.write_all(bytemuck::cast_slice(input))?;
-            self.read(bytemuck::cast_slice_mut(output), Duration::from_secs(10))
+        pub fn call(
+            &mut self,
+            layer: u32,
+            input: &[f32],
+            output: &mut [f32],
+        ) -> Result<(u64, u64)> {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            self.write(&layer.to_le_bytes(), deadline)?;
+            self.write(bytemuck::cast_slice(input), deadline)?;
+            self.read(bytemuck::cast_slice_mut(output), Duration::from_secs(10))?;
+            if !self.reports_prediction {
+                return Ok((0, 0));
+            }
+            let mut stats = [0; 16];
+            self.read(&mut stats, Duration::from_secs(10))?;
+            let ns = u64::from_le_bytes(stats[..8].try_into()?);
+            let bytes = u64::from_le_bytes(stats[8..].try_into()?);
+            ensure!(
+                bytes == 0 || bytes == (output.len() * 4) as u64,
+                "invalid Core ML copy count"
+            );
+            Ok((ns, bytes))
+        }
+
+        fn write(&mut self, mut bytes: &[u8], deadline: Instant) -> Result<()> {
+            while !bytes.is_empty() {
+                Self::wait(self.input.as_raw_fd(), libc::POLLOUT, deadline)?;
+                match self.input.write(bytes) {
+                    Ok(0) => anyhow::bail!("Core ML helper input closed"),
+                    Ok(n) => bytes = &bytes[n..],
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                        ) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            Ok(())
         }
 
         fn read(&mut self, mut out: &mut [u8], allowed: Duration) -> Result<()> {
             let deadline = Instant::now() + allowed;
-            let mut fd = PollFd {
-                fd: self.output.as_raw_fd(),
-                events: 1,
+            while !out.is_empty() {
+                Self::wait(self.output.as_raw_fd(), libc::POLLIN, deadline)?;
+                let n = self.output.read(out)?;
+                ensure!(n > 0, "Core ML helper stopped");
+                out = &mut out[n..];
+            }
+            Ok(())
+        }
+
+        fn wait(fd: i32, events: i16, deadline: Instant) -> Result<()> {
+            let mut descriptor = libc::pollfd {
+                fd,
+                events,
                 revents: 0,
             };
-            while !out.is_empty() {
+            loop {
                 let left = deadline
                     .saturating_duration_since(Instant::now())
                     .as_millis();
                 ensure!(left > 0, "Core ML helper timed out");
                 // SAFETY: one initialized poll descriptor for an owned pipe.
-                let ready = unsafe { poll(&mut fd, 1, left.min(i32::MAX as u128) as i32) };
+                let ready =
+                    unsafe { libc::poll(&mut descriptor, 1, left.min(i32::MAX as u128) as i32) };
                 if ready < 0 {
                     let error = std::io::Error::last_os_error();
                     if error.kind() == std::io::ErrorKind::Interrupted {
@@ -160,11 +237,8 @@ mod apple {
                     return Err(error.into());
                 }
                 ensure!(ready > 0, "Core ML helper timed out");
-                let n = self.output.read(out)?;
-                ensure!(n > 0, "Core ML helper stopped");
-                out = &mut out[n..];
+                return Ok(());
             }
-            Ok(())
         }
     }
 

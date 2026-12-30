@@ -7,7 +7,12 @@ use std::{
 };
 
 unsafe extern "C" {
-    fn theta_tb_open(name: *const c_char, size: usize, info: *mut u8) -> *mut c_void;
+    fn theta_tb_open(
+        name: *const c_char,
+        size: usize,
+        info: *mut u8,
+        status: *mut i32,
+    ) -> *mut c_void;
     fn theta_tb_close(peer: *mut c_void) -> i32;
     fn theta_tb_quiesce(peer: *mut c_void) -> i32;
     fn theta_tb_register(peer: *mut c_void, index: u32, addr: *mut u8, len: usize) -> i32;
@@ -47,12 +52,18 @@ impl Engine {
     pub fn open(port: &str, capacity: usize) -> Result<(Self, [u8; 32])> {
         let name = CString::new(port)?;
         let mut info = [0; 32];
-        // SAFETY: the driver copies the terminated name and writes 32 bytes.
-        let peer = unsafe { theta_tb_open(name.as_ptr(), capacity, info.as_mut_ptr()) };
+        let mut status = 0;
+        // SAFETY: name is NUL terminated and the writable outputs match the ABI.
+        let peer =
+            unsafe { theta_tb_open(name.as_ptr(), capacity, info.as_mut_ptr(), &mut status) };
         Ok((
             Self(
-                NonNull::new(peer)
-                    .context("could not open active Thunderbolt Verbs port with IPv4 GID")?,
+                NonNull::new(peer).with_context(|| {
+                    format!(
+                        "Thunderbolt Verbs port {port}: {}",
+                        std::io::Error::from_raw_os_error(status)
+                    )
+                })?,
                 Vec::with_capacity(32),
             ),
             info,

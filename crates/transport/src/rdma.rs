@@ -11,7 +11,10 @@ use std::{
 
 #[cfg(theta_tb_verbs)]
 mod native;
-#[cfg(not(theta_tb_verbs))]
+#[cfg(all(test, not(theta_tb_verbs)))]
+#[path = "rdma/mock.rs"]
+mod native;
+#[cfg(all(not(test), not(theta_tb_verbs)))]
 mod native {
     use anyhow::{Result, bail};
     pub(super) enum Engine {}
@@ -51,6 +54,8 @@ const TX: i32 = 2;
 pub(super) const CREDIT_TAG: u32 = 32;
 pub(super) const HELLO_TAG: u32 = 33;
 pub(super) const RECEIPT_TAG: u32 = 34;
+pub(super) const PROBE_TAG: u32 = 35;
+pub(super) const WIRE_VERSION: u8 = 1;
 
 struct State {
     engine: native::Engine,
@@ -66,6 +71,22 @@ pub(super) struct Lane {
     pub direct: bool,
     pub sent: AtomicU64,
     pub received: AtomicU64,
+    pub observations: Mutex<[Observation; 2]>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Observation {
+    pub completions: u64,
+    pub host_copy_bytes: u64,
+    pub last_shared_span: Option<SharedSpan>,
+}
+
+#[derive(Clone, Copy)]
+pub struct SharedSpan {
+    pub allocation: u64,
+    pub offset: usize,
+    pub bytes: usize,
+    pub step: u32,
 }
 pub(super) struct Transfer<'a> {
     lane: &'a Lane,
@@ -76,7 +97,8 @@ impl Drop for Transfer<'_> {
     fn drop(&mut self) {
         if !self.finished {
             self.lane.failed.store(true, Ordering::Release);
-            if self.lane.direct && !self.lane.state.lock().unwrap().engine.quiesce() {
+            let stopped = self.lane.state.lock().unwrap().engine.quiesce();
+            if self.lane.direct && !stopped {
                 // A caller could reuse this GPU buffer as soon as its lease
                 // drops. Never continue if the driver cannot stop DMA.
                 std::process::abort();
@@ -101,27 +123,54 @@ impl Lane {
         if direct {
             engine.prepare_shared()?;
         }
-        Ok((
-            Self {
-                state: Mutex::new(State {
-                    engine,
-                    ready: 0,
-                    received: 0,
-                }),
-                failed: AtomicBool::new(false),
-                rx: Default::default(),
-                tx: Default::default(),
-                timeout,
-                direct,
-                sent: Default::default(),
-                received: Default::default(),
-            },
-            info,
-        ))
+        Ok((Self::new(engine, timeout, direct), info))
+    }
+
+    fn new(engine: native::Engine, timeout: Duration, direct: bool) -> Self {
+        Self {
+            state: Mutex::new(State {
+                engine,
+                ready: 0,
+                received: 0,
+            }),
+            failed: AtomicBool::new(false),
+            rx: Default::default(),
+            tx: Default::default(),
+            timeout,
+            direct,
+            sent: Default::default(),
+            received: Default::default(),
+            observations: Default::default(),
+        }
+    }
+
+    #[cfg(all(test, not(theta_tb_verbs)))]
+    pub fn mock_pair(capacity: usize) -> [Self; 2] {
+        native::Engine::pair(capacity)
+            .map(|engine| Self::new(engine, Duration::from_secs(2), false))
     }
 
     pub fn connect(&self, peer: &[u8; 32]) -> Result<()> {
         self.state.lock().unwrap().engine.connect(peer)
+    }
+
+    pub fn observe(&self, direction: usize, step: u32, bytes: &[u8]) -> Result<()> {
+        let mut observations = self.observations.lock().unwrap();
+        let record = &mut observations[direction];
+        if self.direct {
+            let (region, offset) = crate::SharedRegion::locate(bytes.as_ptr(), bytes.len())
+                .ok_or_else(|| anyhow::anyhow!("completed RDMA span lost its Metal allocation"))?;
+            record.last_shared_span = Some(SharedSpan {
+                allocation: region.id(),
+                offset,
+                bytes: bytes.len(),
+                step,
+            });
+        } else {
+            record.host_copy_bytes += bytes.len() as u64;
+        }
+        record.completions += 1;
+        Ok(())
     }
 
     pub async fn begin_receive(&self, len: usize) -> Result<Transfer<'_>> {

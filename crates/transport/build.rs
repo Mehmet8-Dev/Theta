@@ -9,26 +9,24 @@ fn main() {
     {
         return;
     }
-    let Ok(sdk) = Command::new("xcrun")
-        .args(["--sdk", "macosx", "--show-sdk-path"])
-        .output()
-    else {
-        return;
-    };
-    if !sdk.status.success() {
-        return;
-    }
-    let Ok(sdk) = String::from_utf8(sdk.stdout) else {
-        return;
-    };
-    let sdk = PathBuf::from(sdk.trim());
+    let sdk = env::var_os("SDKROOT").map(PathBuf::from).or_else(|| {
+        let output = Command::new("xcrun")
+            .args(["--sdk", "macosx", "--show-sdk-path"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        Some(PathBuf::from(String::from_utf8(output.stdout).ok()?.trim()))
+    });
+    let Some(sdk) = sdk else { return };
     if !sdk.join("usr/include/infiniband/verbs.h").is_file() {
         return;
     }
     cc::Build::new()
         .file("native/thunderbolt.c")
         .flag("-isysroot")
-        .flag(sdk.as_os_str().to_str().unwrap())
+        .flag(sdk.as_os_str())
         .warnings(true)
         .compile("theta_thunderbolt");
     println!("cargo:rustc-cfg=theta_tb_verbs");

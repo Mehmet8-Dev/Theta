@@ -73,6 +73,8 @@ Dönüşüm manifesti GGUF özeti, rank, katman aralığı, şekiller, veri tür
 
 Aşama tablosundaki kutu, fiziksel kabul dahil tüm ölçüt tamamlandığında kapanır.
 
+[Yazılım durumu, fiziksel kabul ve açık işler](P1-APPLE-TODO.md).
+
 - [ ] AP1: Okunabilir yetenek raporu ve fiziksel rota kaydı.
 - [ ] AP2–AP3: Metal stage, yerleşik decoder ve tek Mac doğrulaması.
 - [ ] AP4: SSH üzerinden rank yaşam döngüsü ve iki Mac TCP doğrulaması.

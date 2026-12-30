@@ -11,6 +11,12 @@ use futures_util::future::try_join_all;
 use infer_core::{MAX_PAYLOAD_BYTES, TransferPlan};
 pub use matrix::{MatrixLink, PeerPath};
 pub use shared::SharedRegion;
+
+/// Whether the stage was built against an Apple SDK with the Verbs ABI.
+pub const fn thunderbolt_compiled() -> bool {
+    cfg!(theta_tb_verbs)
+}
+
 mod tcp;
 use rustls::{
     RootCertStore,

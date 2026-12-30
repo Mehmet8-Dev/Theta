@@ -20,6 +20,10 @@ def choose(model, spec, profiles, args):
         "Automatic placement conflicts with a pinned split")
     sync = getattr(args, "tensor_sync", "auto")
     modes = ("single", "pipeline", "full", "ffn")
+    mac = bool(getattr(args, "mac", ()))
+    mac_ring = mac and getattr(args, "mac_topology", "star") == "ring"
+    if mac_ring:
+        modes = ("single", "pipeline")
     if args.tensor:
         modes = {"full":("full",), "ffn":("ffn",), "auto":("full","ffn"),
                  "layers":("pipeline",), "adaptive":("pipeline","full","ffn")}.get(sync)
@@ -37,8 +41,9 @@ def choose(model, spec, profiles, args):
                       phase=getattr(args,"cost_phase","decode"),
                       activation=getattr(args,"activation","fp32"),
                       fixed_hub=bool(args.android) and (not getattr(args,"usb_tether",False) or
-                                getattr(args,"android_only",False) or args.apk), relay=getattr(args,"relay",False) or getattr(args,"usb_tether",False),
-                      shell_only=args.apk)
+                                getattr(args,"android_only",False) or args.apk),
+                      relay=getattr(args,"relay",False) or getattr(args,"usb_tether",False) or (mac and not mac_ring),
+                      shell_only=args.apk, fixed_origin=mac)
 
 
 def transition(current, decision, profiles, tokens, setup_ns):
@@ -135,7 +140,7 @@ class Adaptive:
                     p.pop("unavailable")
                 for k in ("ns","network_ns","links","route","bytes_per_s","reserve_bytes",
                           "embedding_ns","selection_ns","logits_ns","migration_ns","unavailable"):
-                    if k in entry and not (k=="route" and self.active.usb_paths):
+                    if k in entry and not (k=="route" and (self.active.usb_paths or self.active.mac_ips)):
                         p[k] = entry[k]
                 if "budget" in entry:
                     p["budget"]=min(p["capacity"],entry["budget"])
@@ -223,6 +228,7 @@ class Adaptive:
             if rdma_recovery:
                 cfg.transport = "tcp"
                 cfg.rdma_port = []
+                cfg.rdma_edge = []
                 cfg.rdma_direct = False
                 cfg.rdma_tcp_recovery = False
             if attempt > 1:
@@ -335,7 +341,8 @@ class Adaptive:
         scope = digest([self.model_stamp,
                         str(self.model.path.resolve()), row["input_ids"],row["tokens"],
                         self.args.window,self.args.backends,self.spec["context"],
-                        self.args.android, self.args.hub, getattr(self.args,"activation","fp32"),
+                        self.args.android, getattr(self.args,"mac",()), self.args.hub,
+                        getattr(self.args,"activation","fp32"),
                         self.routes, self.active.inventory_keys, self.hub, self.usb_paths, self.binary.stat().st_mtime_ns,
                         self.arm.stat().st_mtime_ns if self.args.android and self.arm else None])
         observed = row["stage_decode_ns"]/(len(row["tokens"])-1)

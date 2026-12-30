@@ -7,6 +7,7 @@ import itertools
 import json
 import math
 import os
+import platform
 import secrets
 import select
 import shlex
@@ -199,12 +200,14 @@ class Group:
             check(not (args.android or args.apk or getattr(args, "android_only", False)
                        or getattr(args, "usb_tether", False) or args.ranks != 1
                        or getattr(args, "groups", 1) != 1 or args.cost_table
-                       or getattr(args, "optimize", False) or getattr(args, "pin_workers", None)
                        or getattr(args, "prepare_pair", None)),
                   "Mac SSH rank groups currently require a fixed local coordinator and standalone stages")
             check(len({rank.host for rank in self.macs}) == len(self.macs)
                   and not ipaddress.ip_address(self.hub).is_loopback,
                   "Use a reachable --hub IPv4 address and distinct Mac SSH hosts")
+            if getattr(args,"optimize",False):
+                check(args.profile or getattr(args,"pin_workers",None),
+                      "Mac automatic placement needs a cost profile or pinned ranks")
         self.mac_ips = [ipaddress.IPv4Address(ip) for ip in getattr(args,"mac_ip",())]
         if self.mac_ips:
             check(len(self.mac_ips) == len(self.macs)
@@ -212,26 +215,61 @@ class Group:
                   and not any(ip.is_loopback or ip.is_multicast or ip.is_unspecified
                               for ip in [*self.mac_ips, ipaddress.IPv4Address(self.hub)]),
                   "Mac TCP addresses must be distinct, non-loopback IPv4 addresses")
-        ane_bundle = getattr(args,"ane_bundle",None)
-        if ane_bundle:
-            import platform
-            check(platform.system() == "Darwin" and platform.machine() == "arm64"
-                  and not (self.macs or args.android or args.tensor or args.hybrid or args.ranks != 1
-                           or getattr(args,"groups",1) != 1 or getattr(args,"prepare_pair",None))
-                  and args.backends in ("metal","metal:0","metal:1"),
-                  "ANE bundles require one local Apple Silicon Metal stage")
+        self.mac_ring = getattr(args, "mac_topology", "star") == "ring"
+        if self.mac_ring:
+            check(len(self.mac_ips) >= 2 and not getattr(args, "relay", False)
+                  and not args.hybrid and not args.tensor,
+                  "Mac TCP ring requires two or three explicitly addressed SSH workers and pipeline placement")
+        self.ane_bundle = getattr(args, "ane_bundle", None)
+        self.ane_mode = getattr(args, "ane", None)
+        self.ane_reason = "disabled"
+        if self.ane_mode == "off":
+            self.ane_bundle = None
+        elif self.ane_bundle or self.ane_mode in ("auto", "required"):
+            try:
+                check(platform.system() == "Darwin" and platform.machine() == "arm64"
+                      and not (self.macs or args.android or args.tensor or args.hybrid or args.ranks != 1
+                               or getattr(args,"groups",1) != 1 or getattr(args,"prepare_pair",None)
+                               or getattr(args,"optimize",False))
+                      and args.backends in ("metal","metal:0"),
+                      "ANE bundles require one local Apple Silicon Metal stage")
+                if self.ane_mode:
+                    from .ane_bundle import accepted_bundle
+                    accepted_bundle(self.ane_bundle, getattr(args, "ane_evidence", None))
+                self.ane_reason = "accepted_evidence" if self.ane_mode else "compute_plan_only"
+            except (ValueError, OSError, KeyError, TypeError) as error:
+                if self.ane_mode != "auto":
+                    raise
+                self.ane_bundle = None
+                self.ane_reason = str(error)
         self.rdma_ports = list(getattr(args,"rdma_port",()))
+        rdma_edges = getattr(args, "rdma_edge", ())
+        self.rdma_edges = []
         if getattr(args,"transport","auto") == "tb-rdma":
-            import platform
             import re
+            from .apple import cable_edges
+
             check(platform.system() == "Darwin" and platform.machine() == "arm64"
-                  and len(self.macs) == 1 and len(self.rdma_ports) == 2
-                  and all(re.fullmatch(r"rdma_en[0-9]+", p) for p in self.rdma_ports)
+                  and 1 <= len(self.macs) == len(self.mac_ips) <= 3
                   and getattr(args,"activation","fp32") == "fp32"
                   and not args.hybrid,
-                  "tb-rdma requires two Apple Silicon stages, two Verbs ports and FP32 activations")
+                  "tb-rdma requires Apple Silicon, explicit --mac-ip for each worker and FP32 activations")
+            if len(self.macs) == 1:
+                check(not rdma_edges and len(self.rdma_ports) == 2
+                      and all(re.fullmatch(r"rdma_en[0-9]+", p) for p in self.rdma_ports)
+                      and not getattr(args, "optimize", False),
+                      "Two-rank RDMA requires fixed ranks and two --rdma-port values")
+            else:
+                ranks = 1 + len(self.macs)
+                pinned = getattr(args, "pin_workers", None) == tuple(range(ranks))
+                ffn_star = args.tensor and args.tensor_sync == "ffn" and getattr(args, "optimize", False) and pinned
+                pipeline_ring = self.mac_ring and (not getattr(args, "optimize", False) or pinned)
+                check(not self.rdma_ports and (ffn_star or pipeline_ring),
+                      "Multi-rank RDMA needs a pipeline ring or an FFN star with all workers pinned")
+                self.rdma_edges = cable_edges(rdma_edges, ranks, ring=pipeline_ring)
         else:
-            check(not self.rdma_ports, "--rdma-port requires explicit --transport tb-rdma")
+            check(not (self.rdma_ports or rdma_edges),
+                  "--rdma-port and --rdma-edge require explicit --transport tb-rdma")
             check(not getattr(args,"rdma_tcp_recovery",False),
                   "--rdma-tcp-recovery requires explicit --transport tb-rdma")
         self.rdma_direct = getattr(args,"rdma_direct",False)
@@ -239,7 +277,7 @@ class Group:
             check(self.rdma_ports and not args.tensor and not args.hybrid and args.window == 1
                   and not getattr(args,"also",()) and not getattr(args,"speculate",False)
                   and getattr(args,"trace_position",None) is None
-                  and all(backend in ("metal","metal:0","metal:1") for backend in args.backends.split(",")),
+                  and all(backend in ("metal","metal:0") for backend in args.backends.split(",")),
                   "--rdma-direct requires explicit Metal backends, one sequence and --window 1")
         check(all(s.strip() for s in args.android), "Empty Android serial")
         self.mobile_only = getattr(args, "android_only", False)
@@ -297,6 +335,8 @@ class Group:
         self.stack.close()
 
     def setup(self):
+        from .apple import _run as apple_command, rdma_status, tcp_route
+
         args = self.args
         root = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
         self.placement = None
@@ -318,6 +358,13 @@ class Group:
         if len(mem) == 1:
             mem *= self.n
         check(len(mem) == self.n and all(0 < v <= 1 << 40 for v in mem), "Invalid memory budgets")
+        if self.rdma_ports or self.rdma_edges:
+            endpoints = list(enumerate(self.rdma_ports)) or [end for cable in self.rdma_edges for end in cable]
+            probes = [apple_command, *(mac.probe for mac in self.macs)]
+            reports = [(i, port, rdma_status(port, probes[i])) for i, port in endpoints]
+            check(all(reason == "port_active" for _, _, reason in reports),
+                  "Thunderbolt RDMA unavailable: " + ", ".join(
+                      f"rank {i} {port}={reason}" for i, port, reason in reports))
         if getattr(args, "cost_table", None):
             check(not args.profile, "Choose either measured costs or a manual profile")
             target = args.cost_context if args.cost_context is not None else self.spec["context"]
@@ -365,10 +412,15 @@ class Group:
                 kind = 8
             # A fixed single-rank placement has no cuts to calibrate.
             fixed = self.n == 1 and names[i] != "auto" and not apps
-            if self.macs:
+            apple_local = (platform.system() == "Darwin" and platform.machine() == "arm64"
+                           and not args.android and self.n == 1)
+            if self.macs or (apple_local and names[i] == "auto"):
                 # Do not invoke the timing probe for Apple group admission.
-                identity = stage_probe(self.command(serial, d, ["identity", names[i]]))
-                names[i] = identity["backend"].split()[0]
+                probe = stage_probe(self.command(serial, d, ["identity", names[i]]))
+                if self.rdma_ports or self.rdma_edges:
+                    check(probe.get("thunderbolt_compiled") is True,
+                          f"Rank {i} stage was built without Apple Thunderbolt Verbs")
+                names[i] = probe["backend"].split()[0]
                 gpu = not names[i].startswith("cpu:")
                 names[i] = names[i] if gpu else "cpu"
                 cost = 1
@@ -393,6 +445,27 @@ class Group:
                 network = wireless_rtt(serial, self.hub)
 
             profile = dict(gpu=gpu, ns=cost, network_ns=network, budget=mem[i], capacity=mem[i])
+            if self.mac_ips:
+                profile["route"] = ["mac-tcp", self.hub,
+                                    self.hub if i == 0 else str(self.mac_ips[i-1])]
+                if i:
+                    profile["tcp_route"] = tcp_route(self.hub, serial.probe)
+                    if self.mac_ring:
+                        profile["tcp_ring_routes"] = {
+                            str(ip): tcp_route(str(ip), serial.probe)
+                            for j, ip in enumerate(self.mac_ips, 1)
+                            if i != j
+                        }
+                elif platform.system() == "Darwin":
+                    profile["tcp_routes"] = [tcp_route(str(ip), apple_command) for ip in self.mac_ips]
+            if self.rdma_ports:
+                profile["rdma_port"] = self.rdma_ports[i]
+                profile["route"] += [self.rdma_ports[i]]
+            if self.rdma_edges:
+                profile["rdma_ports"] = {str(peer): port
+                    for ends in self.rdma_edges for (rank, port), (peer, _) in (ends, ends[::-1])
+                    if rank == i}
+                profile["route"] += [profile["rdma_ports"]]
             if self.usb_paths:
                 profile["bytes_per_s"] = 40_000_000
                 profile["usb_host"] = serial is None
@@ -419,7 +492,7 @@ class Group:
                     continue
                 if getattr(args,"optimize",False):
                     for k in ("links","route","bytes_per_s","reserve_bytes","embedding_ns","selection_ns","logits_ns","unavailable","migration_ns"):
-                        if k in entry and not (k=="route" and self.usb_paths):
+                        if k in entry and not (k=="route" and (self.usb_paths or self.mac_ips)):
                             p[k]=entry[k]
                 for k in ("ns", "network_ns", "budget"):
                     if k in entry:
@@ -470,13 +543,17 @@ class Group:
         )
         self.devices = devices
         self.plan["generation"] = getattr(args,"generation",1)
-        if self.mac_ips:
-            self.plan["mac_ips"] = list(map(str, self.mac_ips))
+        if self.mac_ips and self.n > 1:
+            addresses = dict(zip(self.macs, self.mac_ips, strict=True))
+            self.plan["mac_ips"] = [str(addresses[rank]) for rank in devices[1:]]
         if self.rdma_ports:
             self.plan["rdma_ports"] = self.rdma_ports
             self.plan["rdma_direct"] = self.rdma_direct
-        if getattr(args,"ane_bundle",None):
-            self.plan["ane_bundle"] = str(args.ane_bundle.resolve())
+        if self.rdma_edges:
+            self.plan["rdma_edges"] = self.rdma_edges
+        if self.ane_bundle:
+            self.plan["ane_bundle"] = str(self.ane_bundle.resolve())
+            self.plan["ane_auto"] = self.ane_mode == "auto"
         self.tensor = self.plan["tensor"]
         if self.usb_peer:
             paths = [self.usb_paths[serial] for serial in devices[1:]]
@@ -524,7 +601,12 @@ class Group:
             for path in self.plan["usb_paths"]:
                 relay = TetherRelay(path,self.plan["usb_bridge"],port)
                 self.stack.callback(relay.close)
-        self.plan["direct"] = self.n >= 3 and not self.tensor and not self.usb_peer and not getattr(args, "relay", False)
+        self.plan["direct"] = (self.n >= 3 and not self.tensor and not self.usb_peer
+                               and (not self.macs or self.mac_ring)
+                               and not getattr(args,"relay",False))
+        if self.macs:
+            self.plan["tcp_topology"] = ("local" if self.n == 1 else "ring"
+                                         if self.plan["direct"] else "star")
         raw = json.dumps(self.plan, separators=(",", ":"), allow_nan=False).encode()
         (root / "plan.json").write_bytes(raw)
         digest = hashlib.sha256(raw).hexdigest()
@@ -571,12 +653,17 @@ class Group:
             self.jobs[i] = proc
         self.ready = read(self.jobs[0])["stages"]
         check(len(self.ready) == self.n, "Incomplete group")
-        if getattr(args,"ane_bundle",None):
-            check(self.ready[0].get("ane_plan_admitted"), "Core ML plan was not admitted")
-        if self.rdma_ports:
+        if self.ane_mode != "auto" and self.ane_bundle:
+            check(self.ready[0].get("ane_plan_admitted"),
+                  "Core ML plan was not admitted")
+        self.ready[0]["ane_selection"] = self.ane_reason
+        if self.rdma_ports or self.rdma_edges:
             expected = "tb-rdma-direct" if self.rdma_direct else "tb-rdma-staged"
             check(all(s.get("data_transport") == expected for s in self.ready),
                   "Each rank must acknowledge its Thunderbolt data lane")
+        if self.macs:
+            for stage in self.ready:
+                stage["tcp_topology"] = self.plan["tcp_topology"]
         if self.usb_peer:
             check(all(s.get("usb_bound") for s in self.ready), "Update all USB workers")
         if activation != "fp32":

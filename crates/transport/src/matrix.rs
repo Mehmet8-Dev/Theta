@@ -19,7 +19,7 @@ pub struct MatrixLink {
     block: usize,
     channel: Channel,
     peers: BTreeMap<usize, Connection>,
-    rdma: Option<super::rdma::Lane>,
+    rdma: BTreeMap<usize, super::rdma::Lane>,
 }
 
 /// Transport observations for one directed peer connection.
@@ -55,7 +55,7 @@ impl Channel {
                 Vec::new()
             }),
             relay: Default::default(),
-            rdma: None,
+            rdma: BTreeMap::new(),
             mode: Mode::Full,
             stats: Default::default(),
             block: CHUNK,
@@ -159,36 +159,66 @@ pub(super) enum Fold<'a> {
 }
 
 impl MatrixLink {
-    /// Enable a dedicated FP32 two-rank RDMA data lane. The existing mTLS
+    /// Enable a dedicated FP32 RDMA data lane. The existing mTLS
     /// connection continues to carry lifecycle control and receive credits.
-    pub async fn enable_thunderbolt(&mut self, port: &str, direct: bool) -> Result<()> {
+    pub async fn enable_thunderbolt(
+        &mut self,
+        peer: usize,
+        port: &str,
+        direct: bool,
+    ) -> Result<()> {
         let plan = self.transfer_plan();
         ensure!(
-            plan.peers.len() == 2 && !self.compact() && self.rdma.is_none(),
-            "Thunderbolt RDMA requires two ranks and FP32 activation"
+            (!direct || plan.peers.len() == 2)
+                && !self.compact()
+                && self.peers.contains_key(&peer)
+                && !self.rdma.contains_key(&peer),
+            "Thunderbolt RDMA requires an authenticated peer and FP32 activation"
         );
-        let peer = 1 - plan.rank as usize;
         let timeout = std::time::Duration::from_millis(u64::from(plan.timeout_ms));
         let capacity = (plan.payload_bytes as usize)
             .checked_add(72)
             .context("RDMA capacity overflow")?;
         let (lane, local) = super::rdma::Lane::open(port, capacity, timeout, direct)?;
-        let mut offer = [0; 33];
+        let mut offer = [0; 38];
         offer[..32].copy_from_slice(&local);
         offer[32] = u8::from(direct);
+        offer[33] = super::rdma::WIRE_VERSION;
+        offer[34..].copy_from_slice(&u32::try_from(capacity)?.to_be_bytes());
         self.send_control(peer, super::rdma::HELLO_TAG, &offer)
             .await?;
-        let mut remote = [0; 33];
+        let mut remote = [0; 38];
         self.control_exact(peer, super::rdma::HELLO_TAG, &mut remote)
             .await?;
-        ensure!(remote[32] == offer[32], "Thunderbolt data modes disagree");
+        ensure!(
+            remote[32..] == offer[32..],
+            "Thunderbolt mode, version or capacity disagrees"
+        );
         lane.connect(remote[..32].try_into()?)?;
-        self.rdma = Some(lane);
+        // Bind this QP to the authenticated peer by exchanging a fresh
+        // challenge over mTLS and receiving the peer's challenge over Verbs.
+        let mut challenge = [0; 16];
+        getrandom::getrandom(&mut challenge)
+            .map_err(|_| anyhow::anyhow!("Thunderbolt probe randomness unavailable"))?;
+        let receive = lane.begin_receive(challenge.len()).await?;
+        self.send_control(peer, super::rdma::PROBE_TAG, &challenge)
+            .await?;
+        let mut expected = [0; 16];
+        self.control_exact(peer, super::rdma::PROBE_TAG, &mut expected)
+            .await?;
+        let mut received = [0; 16];
+        let send = lane.begin_send().await?;
+        tokio::try_join!(
+            send.send(&[], &challenge),
+            receive.receive(&mut [], &mut received),
+        )?;
+        ensure!(received == expected, "Thunderbolt peer probe did not match");
+        self.rdma.insert(peer, lane);
         Ok(())
     }
 
     pub fn data_transport(&self) -> &'static str {
-        match &self.rdma {
+        match self.rdma.values().next() {
             Some(lane) if lane.direct => "tb-rdma-direct",
             Some(_) => "tb-rdma-staged",
             None => "tcp-mtls",
@@ -199,16 +229,26 @@ impl MatrixLink {
     /// forward pipeline edge; its return edge uses authenticated TCP.
     pub fn rdma_bytes(&self) -> Option<[u64; 2]> {
         use std::sync::atomic::Ordering;
-        self.rdma.as_ref().map(|lane| {
-            [
-                lane.sent.load(Ordering::Relaxed),
-                lane.received.load(Ordering::Relaxed),
-            ]
+        (!self.rdma.is_empty()).then(|| {
+            self.rdma.values().fold([0, 0], |[tx, rx], lane| {
+                [
+                    tx + lane.sent.load(Ordering::Relaxed),
+                    rx + lane.received.load(Ordering::Relaxed),
+                ]
+            })
         })
     }
 
-    fn rdma_for(&self, step: u32, outgoing: bool) -> Option<&super::rdma::Lane> {
-        let lane = self.rdma.as_ref()?;
+    pub fn rdma_observations(
+        &self,
+    ) -> impl Iterator<Item = (usize, [super::rdma::Observation; 2])> + '_ {
+        self.rdma
+            .iter()
+            .map(|(&peer, lane)| (peer, *lane.observations.lock().unwrap()))
+    }
+
+    fn rdma_for(&self, peer: usize, step: u32, outgoing: bool) -> Option<&super::rdma::Lane> {
+        let lane = self.rdma.get(&peer)?;
         if !lane.direct || (step % 16 == 3 && (self.channel.plan.rank == 0) == outgoing) {
             Some(lane)
         } else {
@@ -243,6 +283,7 @@ impl MatrixLink {
         } else {
             transfer.send(&frame, bytes).await?;
         }
+        lane.observe(0, step, bytes)?;
         lane.sent
             .fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
         self.stats.record(0, bytes.len() / 4, bytes.len());
@@ -378,7 +419,7 @@ impl MatrixLink {
             elements(p, step, shape)? == part.len() && part.iter().all(|v| v.is_finite()),
             "invalid contribution"
         );
-        if let Some(lane) = self.rdma_for(step, true) {
+        if let Some(lane) = self.rdma_for(peer, step, true) {
             self.send_rdma(lane, peer, step, shape, bytemuck::cast_slice(part))
                 .await?;
             if let Some(accepted) = accepted {
@@ -739,6 +780,9 @@ impl MatrixLink {
         );
         p.epoch = infer_core::Epoch::new(epoch)?;
         self.stats = Default::default();
+        for lane in self.rdma.values() {
+            *lane.observations.lock().unwrap() = Default::default();
+        }
         Ok(())
     }
     fn control_header(&self, peer: usize, tag: u32, reply: bool) -> [u8; 68] {
@@ -896,7 +940,7 @@ impl MatrixLink {
                 .all(|b| f32::from_le_bytes(b.try_into().unwrap()).is_finite()),
             "invalid matrix value"
         );
-        if let Some(lane) = self.rdma_for(step, true) {
+        if let Some(lane) = self.rdma_for(peer, step, true) {
             self.send_rdma(lane, peer, step, shape, &payload).await?;
             return Ok(None);
         }
@@ -959,7 +1003,7 @@ impl MatrixLink {
         shape: [usize; 2],
         values: &[f32],
     ) -> Result<()> {
-        if let Some(lane) = self.rdma_for(step, true) {
+        if let Some(lane) = self.rdma_for(peer, step, true) {
             return self
                 .send_rdma(lane, peer, step, shape, bytemuck::cast_slice(values))
                 .await;
@@ -1110,7 +1154,7 @@ impl MatrixLink {
         }
         let values = buffer.as_mut();
         ensure!(values.len() == n, "incorrect receive buffer size");
-        if let Some(lane) = self.rdma_for(step, false) {
+        if let Some(lane) = self.rdma_for(peer, step, false) {
             let expected = header(p, peer, step, peer != 0, shape, 0, n);
             let mut frame = [0; 72];
             let start = Instant::now();
@@ -1135,6 +1179,7 @@ impl MatrixLink {
                 frame == expected && values.iter().all(|v| v.is_finite()),
                 "invalid Thunderbolt activation"
             );
+            lane.observe(1, step, bytemuck::cast_slice(values))?;
             if let Some(stamps) = stamps {
                 *stamps = [start, Instant::now()];
             }
@@ -1254,6 +1299,82 @@ impl MatrixLink {
 mod tests {
     use super::*;
     use crate::tests::cluster;
+
+    #[cfg(not(theta_tb_verbs))]
+    #[tokio::test]
+    async fn staged_rdma_star_preserves_rank_order_and_token_acknowledgement() -> Result<()> {
+        use crate::{collective, rdma::Lane};
+        let (mut channels, _) = cluster(3, 128, 1);
+        let (mut hub, mut a, mut b) = tokio::try_join!(
+            channels.remove(0).matrix_link(),
+            channels.remove(0).matrix_link(),
+            channels.remove(0).matrix_link()
+        )?;
+        for (rank, leaf) in [(1, &mut a), (2, &mut b)] {
+            let [tx, rx] = Lane::mock_pair(128 + 72);
+            hub.rdma.insert(rank, tx);
+            leaf.rdma.insert(0, rx);
+        }
+        let shape = [1, 1];
+        let call = collective::Call::new(hub.transfer_plan(), 3, shape);
+        let (mut hub_rx, mut a_rx, mut b_rx) = ([0.], [0.], [0.]);
+        let (h, x, y) = tokio::try_join!(
+            collective::sum_into(
+                &hub,
+                call,
+                MatrixLink::owned_f32(vec![16777216.]),
+                &mut hub_rx,
+                false
+            ),
+            collective::sum_into(
+                &a,
+                call,
+                MatrixLink::owned_f32(vec![-16777216.]),
+                &mut a_rx,
+                false
+            ),
+            collective::sum_into(&b, call, MatrixLink::owned_f32(vec![1.]), &mut b_rx, false),
+        )?;
+        assert_eq!([h.sum, x.sum, y.sum], [&[1.][..]; 3]);
+        assert_eq!(hub.rdma_bytes(), Some([8, 8]));
+        let scopes = [[0, 4], [1, 7]];
+        let (h, x, y) = tokio::try_join!(
+            hub.agree_window(4, &scopes, Some(vec![9, 2]), 10),
+            a.agree_window(4, &scopes, None, 10),
+            b.agree_window(4, &scopes, None, 10),
+        )?;
+        assert_eq!([h, x, y], [vec![9, 2], vec![9, 2], vec![9, 2]]);
+        Ok(())
+    }
+
+    #[cfg(not(theta_tb_verbs))]
+    #[tokio::test]
+    async fn short_rdma_completion_aborts_the_lane_before_publication() -> Result<()> {
+        use crate::rdma::{CREDIT_TAG, Lane};
+        let (mut channels, _) = cluster(2, 128, 1);
+        let (mut hub, mut leaf) = tokio::try_join!(
+            channels.remove(0).matrix_link(),
+            channels.remove(0).matrix_link()
+        )?;
+        let [rx, tx] = Lane::mock_pair(128 + 72);
+        hub.rdma.insert(1, rx);
+        leaf.rdma.insert(0, tx);
+        let send_short = async {
+            let mut expected = [0; 72];
+            leaf.control_exact(0, CREDIT_TAG, &mut expected).await?;
+            leaf.rdma[&0]
+                .begin_send()
+                .await?
+                .send(&expected, &[0; 2])
+                .await
+        };
+        let (receive, send) = tokio::join!(hub.receive_from(1, 3, [1, 1]), send_short);
+        send?;
+        assert!(receive.is_err());
+        assert_eq!(hub.rdma_bytes(), Some([0, 0]));
+        assert!(hub.receive_from(1, 4, [1, 1]).await.is_err());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn relay_preserves_original_fragments_and_rejects_trailing_bytes() -> Result<()> {

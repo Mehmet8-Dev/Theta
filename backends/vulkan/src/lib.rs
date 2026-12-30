@@ -90,13 +90,21 @@ fn open_compute(index: usize, backend: wgpu::Backends, kind: &str) -> Result<Box
         })
         .nth(index)
         .with_context(|| format!("no matching {kind} GPU"))?;
+    let limits = adapter.limits();
+    let mut required_limits = wgpu::Limits::downlevel_defaults().using_alignment(limits.clone());
+    if backend == wgpu::Backends::METAL {
+        // Apple Silicon shares memory with the CPU. Use the device's binding
+        // limits while the stage applies its separate resident memory budget.
+        required_limits.max_buffer_size = limits.max_buffer_size;
+        required_limits.max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size;
+    }
     let desc = wgpu::DeviceDescriptor {
         required_features: adapter.features()
             & (wgpu::Features::TIMESTAMP_QUERY
                 | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
                 | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES
                 | wgpu::Features::MAPPABLE_PRIMARY_BUFFERS),
-        required_limits: wgpu::Limits::downlevel_defaults().using_alignment(adapter.limits()),
+        required_limits,
         ..Default::default()
     };
     let standard = || pollster::block_on(adapter.request_device(&desc, None));

@@ -1,4 +1,5 @@
 """Export static FFN subgraphs from a standalone Metal rank's exact GGUF weights."""
+import hashlib
 import json
 import platform
 import tempfile
@@ -8,6 +9,38 @@ from .gguf import check, stride
 from .plan import stage_files
 
 
+def package_digest(path):
+    digest = hashlib.sha256()
+    check(path.is_dir() and not path.is_symlink(), "Missing Core ML package")
+    for entry in sorted(path.rglob("*")):
+        check(not entry.is_symlink(), "Core ML package contains a symbolic link")
+        if entry.is_file():
+            with entry.open("rb") as source:
+                digest.update(entry.relative_to(path).as_posix().encode() + b"\0")
+                digest.update(hashlib.file_digest(source, "sha256").digest())
+    return digest.hexdigest()
+
+
+def accepted_bundle(bundle, evidence):
+    from .apple import _run
+
+    check(bundle is not None and evidence is not None, "ANE bundle and physical evidence required")
+    trace = json.loads(evidence.read_text())
+    manifest = (bundle / "manifest.json").read_bytes()
+    contract = json.loads(manifest)
+    hardware = (_run("sysctl", "-n", "hw.model") or "").strip()
+    build = (_run("sw_vers", "-buildVersion") or "").strip()
+    check(contract.get("version") == 2 and hardware and build
+          and trace.get("bundle_sha256") == hashlib.sha256(manifest).hexdigest()
+          and trace.get("hardware") == hardware and trace.get("os_build") == build
+          and trace.get("observed_device") == "ane"
+          and trace.get("layers") == contract.get("layers")
+          and trace.get("accuracy_passed") is True and trace.get("gain_passed") is True,
+          "ANE evidence does not cover this bundle, hardware, OS build and acceptance criteria")
+    check(all(package_digest(bundle / f"{layer}.mlpackage") == contract["packages"][str(layer)]
+              for layer in contract["layers"]), "Core ML package digest mismatch")
+
+
 def prepare(model, args):
     check(platform.system() == "Darwin" and platform.machine() == "arm64",
           "Core ML export requires Apple Silicon macOS")
@@ -15,6 +48,8 @@ def prepare(model, args):
     import numpy as np
     import torch
 
+    with model.path.open("rb") as source:
+        gguf_sha256 = hashlib.file_digest(source, "sha256").hexdigest()
     spec = model.spec(args.context)
     selected = sorted(set(args.layer))
     check(selected and all(0 <= layer < spec["layers"] for layer in selected),
@@ -82,9 +117,12 @@ def prepare(model, args):
                 compute_precision=ct.precision.FLOAT16,
             )
             converted.save(str(out / f"{layer}.mlpackage"))
+        packages = {str(layer): package_digest(out / f"{layer}.mlpackage") for layer in selected}
         (out / "manifest.json").write_text(json.dumps(dict(
-            version=1, weights=plan["hashes"][0], width=spec["dim"],
-            layers=selected, bytes=pinned_bytes, context=args.context,
+            version=2, weights=plan["hashes"][0], gguf_sha256=gguf_sha256, rank=0,
+            width=spec["dim"], shape=[1, spec["dim"]], input_type="fp32", output_type="fp32",
+            compute_precision="fp16", converter=ct.__version__,
+            layers=selected, bytes=pinned_bytes, context=args.context, packages=packages,
         )))
         out.rename(target)
     return target

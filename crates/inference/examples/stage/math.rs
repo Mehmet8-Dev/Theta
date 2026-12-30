@@ -41,7 +41,11 @@ pub struct Plan {
     #[serde(default)]
     pub ane_bundle: Option<std::path::PathBuf>,
     #[serde(default)]
+    pub ane_auto: bool,
+    #[serde(default)]
     pub rdma_ports: Vec<String>,
+    #[serde(default)]
+    pub rdma_edges: Vec<[(usize, String); 2]>,
     #[serde(default)]
     pub mac_ips: Vec<std::net::Ipv4Addr>,
     #[serde(default)]
@@ -70,6 +74,31 @@ pub struct Plan {
     pub pins: Vec<String>,
 }
 impl Plan {
+    pub fn uses_rdma(&self) -> bool {
+        !self.rdma_ports.is_empty() || !self.rdma_edges.is_empty()
+    }
+
+    pub fn rdma_links(&self, rank: usize) -> Vec<(usize, &str)> {
+        if let Some(port) = self.rdma_ports.get(rank) {
+            return vec![(1 - rank, port)];
+        }
+        let mut links: Vec<_> = self
+            .rdma_edges
+            .iter()
+            .filter_map(|[(a, x), (b, y)]| {
+                if rank == *a {
+                    Some((*b, x.as_str()))
+                } else if rank == *b {
+                    Some((*a, y.as_str()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        links.sort_unstable();
+        links
+    }
+
     pub fn replicated_attention(&self) -> bool {
         self.tensor
             && self
@@ -120,15 +149,43 @@ impl Plan {
             "direct RDMA requires a two-rank resident Metal pipeline"
         );
         ensure!(
-            self.rdma_ports.is_empty()
+            !self.uses_rdma()
                 || (cfg!(all(target_os = "macos", target_arch = "aarch64"))
-                    && n == 2
-                    && self.rdma_ports.len() == 2
+                    && (2..=4).contains(&n)
+                    && self.mac_ips.len() == n - 1
                     && self.usb_paths.is_empty()
                     && self.split.is_empty()
                     && self.activation.as_deref().unwrap_or("fp32") == "fp32"),
             "invalid Thunderbolt topology or activation format"
         );
+        ensure!(
+            self.rdma_ports.is_empty()
+                || (n == 2 && self.rdma_ports.len() == 2 && self.rdma_edges.is_empty()),
+            "two-rank Thunderbolt port plan is invalid"
+        );
+        if !self.rdma_edges.is_empty() {
+            use std::collections::BTreeSet;
+            let expected: BTreeSet<_> = if self.replicated_attention() && !self.direct {
+                (1..n).map(|peer| (0, peer)).collect()
+            } else if !self.tensor && self.direct {
+                (0..n - 1)
+                    .map(|rank| (rank, rank + 1))
+                    .chain([(0, n - 1)])
+                    .collect()
+            } else {
+                anyhow::bail!("multi-rank Thunderbolt requires an FFN star or pipeline ring");
+            };
+            let mut pairs = BTreeSet::new();
+            let mut ports = BTreeSet::new();
+            ensure!(
+                n >= 3
+                    && self.rdma_edges.iter().all(|[(a, x), (b, y)]| {
+                        pairs.insert((*a, *b)) && ports.insert((*a, x)) && ports.insert((*b, y))
+                    })
+                    && pairs == expected,
+                "missing, duplicate or unused Thunderbolt edge"
+            );
+        }
         ensure!(
             (1..=4).contains(&n) && rank < n && self.hashes.len() == n && self.pins.len() == n,
             "invalid ranks"
@@ -418,6 +475,8 @@ pub(super) enum Activation {
 
 pub struct Stage {
     pub(super) ane: Option<Arc<Mutex<super::ane::Ane>>>,
+    pub(super) ane_layers: [bool; 256],
+    pub(super) ane_admission_error: Option<String>,
     pub host_pool: super::pages::Pool,
     pub resident_limit: usize,
     pub gpu_reduction: bool,
@@ -706,7 +765,7 @@ impl Stage {
             && plan.reduce_block.is_none()
             && 40 * a.dim * 4 <= budget.saturating_sub(used)
             && device.configure_reduction(a.dim)?;
-        let tensor_chain = plan.rdma_ports.is_empty()
+        let tensor_chain = !plan.uses_rdma()
             && tensor_candidate
             && gpu_reduction
             && resident_limit > 0
@@ -844,9 +903,24 @@ impl Stage {
                 )
                 .map(|engine| Arc::new(Mutex::new(engine)))
             })
-            .transpose()?;
+            .transpose();
+        let (ane, ane_admission_error) = match ane {
+            Ok(engine) => (engine, None),
+            Err(error) if plan.ane_auto => (None, Some(format!("{error:#}"))),
+            Err(error) => return Err(error),
+        };
+        let mut ane_layers = [false; 256];
+        if let Some(engine) = &ane {
+            for &layer in engine.lock().unwrap().layers() {
+                ane_layers[layer] = true;
+            }
+            // A fused Metal graph contains its own FFN and would bypass the ANE route.
+            resident_limit = 0;
+        }
         Ok(Self {
             ane,
+            ane_layers,
+            ane_admission_error,
             host_pool,
             resident_limit,
             gpu_reduction,
@@ -910,6 +984,8 @@ impl Stage {
     pub fn worker(&self) -> Self {
         Self {
             ane: self.ane.clone(),
+            ane_layers: self.ane_layers,
+            ane_admission_error: None,
             host_pool: self.host_pool.clone(),
             resident_limit: self.resident_limit,
             gpu_reduction: self.gpu_reduction,
@@ -1425,18 +1501,16 @@ impl Stage {
             "invalid FFN batch"
         );
         let x = inputs[0];
-        if let Some(engine) = &self.ane {
+        if let Some(engine) = self.ane.as_ref().filter(|_| self.ane_layers[l]) {
             let mut engine = engine.lock().unwrap();
-            if engine.contains(l) {
-                out.resize(rows * self.plan.spec.dim, 0.);
-                for (input, output) in inputs.iter().zip(out.chunks_exact_mut(self.plan.spec.dim)) {
-                    engine.ffn(l, input, output)?;
-                }
-                if rows == 1 {
-                    return Ok(None);
-                }
-                return Ok(Some(Pending::Ready(std::mem::take(out))));
+            out.resize(rows * self.plan.spec.dim, 0.);
+            for (input, output) in inputs.iter().zip(out.chunks_exact_mut(self.plan.spec.dim)) {
+                engine.ffn(l, input, output)?;
             }
+            if rows == 1 {
+                return Ok(None);
+            }
+            return Ok(Some(Pending::Ready(std::mem::take(out))));
         }
 
         let width = if self.plan.tensor {

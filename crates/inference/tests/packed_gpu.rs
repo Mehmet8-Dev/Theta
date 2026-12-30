@@ -14,7 +14,7 @@ fn compare(actual: &[f32], reference: &[f32]) {
 }
 
 #[test]
-#[ignore = "set THETA_BACKEND to a physical CUDA or Vulkan device"]
+#[ignore = "set THETA_BACKEND to a physical CUDA, Vulkan or Metal device"]
 fn packed_gpu_matches_cpu() -> Result<()> {
     let name = std::env::var("THETA_BACKEND")?;
     let (mut dev, _, _) = infer_device::Device::logged(&name)?.into_parts();

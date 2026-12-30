@@ -27,6 +27,11 @@ class MacRank:
     def command(self, *args):
         return ["ssh", "-T", *OPTIONS, self.host, shlex.join(args)]
 
+    def probe(self, *args):
+        from .apple import _run
+
+        return _run(*self.command("/usr/bin/env", "LC_ALL=C", *args))
+
     def prepare(self, stack):
         identity = subprocess.check_output(
             self.command("uname", "-sm"), text=True, timeout=15).strip()

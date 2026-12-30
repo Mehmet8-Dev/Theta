@@ -20,7 +20,7 @@ jobs:
         include:
           - os: windows-2022
             name: Theta-Windows-x64
-          - os: macos-latest
+          - os: macos-26
             name: Theta-macOS-arm64
             arch: arm64
           - os: macos-26-intel
@@ -33,6 +33,10 @@ jobs:
       - run: rustup toolchain install 1.88.0 --profile minimal
       - run: cargo +1.88.0 build --locked -p worker-daemon -p infer-cli
       - run: cargo +1.88.0 test --locked -p infer-resource-manager -p infer-identity -p infer-cpu
+      - if: matrix.arch == 'arm64'
+        run: |
+          export RUSTUP_TOOLCHAIN=1.88.0
+          infrastructure/desktop/build-apple-stage.sh
       - if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -45,8 +49,14 @@ jobs:
           mkdir pack
           cp target/debug/{infer-cli,worker-daemon} infrastructure/desktop/{Theta.command,README.md} LICENSE pack/
           if [[ "$(uname -m)" == "arm64" ]]; then
-            mkdir pack/model
+            mkdir -p pack/model pack/theta_model pack/benchmarks/collectives
             cp target/release/examples/{stage,theta-ane} pack/model/
+            cp theta theta_ops.py pack/
+            cp theta_model/*.py pack/theta_model/
+            cp benchmarks/collectives/run.py pack/benchmarks/collectives/
+            cp docs/plans/P1-APPLE-TODO.md pack/model/TODO.md
+            pack/theta model apple | python3 -c \
+              'import json,sys; row=json.load(sys.stdin); sys.exit(0 if row["apple_silicon"] and row.get("native") else 1)'
           fi
           tar -czf ${{ matrix.name }}.tar.gz -C pack .
       - uses: actions/upload-artifact@v4

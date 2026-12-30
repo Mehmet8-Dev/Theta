@@ -15,6 +15,8 @@ def configure(commands):
     )
     apple = sub.add_parser("apple", help="Report Apple Silicon and Thunderbolt capabilities")
     apple.add_argument("--peer", metavar="IPV4", help="Inspect the route to a peer")
+    apple.add_argument("--rdma-port", metavar="RDMA_EN", help="Explain readiness of this local Verbs port")
+    apple.add_argument("--helper", type=Path, help="Path to the packaged theta-ane inventory helper")
     ane = sub.add_parser("prepare-ane", help="Export a local Core ML FFN bundle")
     ane.add_argument("path", type=Path)
     ane.add_argument("output", type=Path)
@@ -43,10 +45,14 @@ def configure(commands):
                            help="Rebuild a failed RDMA request from its confirmed prefix over mTLS TCP")
             p.add_argument("--rdma-port", action="append", default=[], metavar="RDMA_EN",
                            help="Thunderbolt Verbs port in rank order, including the coordinator")
+            p.add_argument("--rdma-edge", action="append", default=[], metavar="RANK:PORT,RANK:PORT",
+                           help="Physical cable for a three- or four-Mac RDMA group")
             p.add_argument("--mac-ip", action="append", default=[], metavar="IPV4",
                            help="Bind and verify a control/TCP address for each Mac SSH worker")
             p.add_argument("--mac-stage", metavar="ABSOLUTE_PATH",
                            help="Installed Apple Silicon stage path on each Mac")
+            p.add_argument("--mac-topology", choices=("star", "ring"), default="star",
+                           help="Route pipeline activations through rank zero or through adjacent TCP ranks")
             p.add_argument("--android", action="append", default=[], metavar="SERIAL")
             p.add_argument(
                 "--tensor", action="store_true", help="Distribute transformer projections over two ranks"
@@ -78,6 +84,10 @@ def configure(commands):
             p.add_argument("--backends", default="cpu")
             p.add_argument("--ane-bundle", type=Path,
                            help="Use a locally exported Core ML FFN bundle with one Metal stage")
+            p.add_argument("--ane", choices=("auto", "required", "off"),
+                           help="Select Core ML using physically accepted evidence for this Mac")
+            p.add_argument("--ane-evidence", type=Path,
+                           help="Local physical ANE acceptance record for the exported bundle")
             p.add_argument("--memory", default="2048", help="MiB per stage, comma-separated")
             p.add_argument("--optimize",action="store_true",help="Rank feasible placements and re-evaluate between requests")
             p.add_argument("--pin-workers", type=lambda s: tuple(int(i) for i in s.split(",")),
@@ -144,7 +154,15 @@ def main(args, root, data, kit):
     if args.op == "apple":
         from .apple import capabilities
 
-        print(json.dumps(capabilities(args.peer), indent=2))
+        helper = args.helper
+        if helper is None:
+            packaged = root / "model" / "theta-ane"
+            examples = (root / "bin" if kit else
+                        Path(os.getenv("CARGO_TARGET_DIR", root / "target")) / "release") / "examples"
+            candidate = packaged if packaged.is_file() else examples / "theta-ane"
+            if candidate.is_file():
+                helper = candidate
+        print(json.dumps(capabilities(args.peer, rdma_port=args.rdma_port, helper=helper), indent=2))
         return
     model = Model(args.path)
     if args.op == "prepare-ane":
@@ -168,7 +186,8 @@ def main(args, root, data, kit):
         if kit
         else Path(os.getenv("CARGO_TARGET_DIR", root / "target")).resolve() / "release"
     )
-    binary = dist / "examples/stage"
+    packaged = root / "model" / "stage"
+    binary = packaged if packaged.is_file() else dist / "examples/stage"
     arm = (
         dist / "android/stage"
         if kit
@@ -181,7 +200,7 @@ def main(args, root, data, kit):
     if getattr(args,"prepare_pair",None):
         from .pair import prepare
         return prepare(root,arm,model,args)
-    if not kit:
+    if not kit and binary != packaged:
         sp.run(
             [
                 "cargo",

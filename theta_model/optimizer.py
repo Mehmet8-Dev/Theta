@@ -214,7 +214,8 @@ def tensor_candidates(model, spec, ps, kind, percent=None, blocks=None):
 
 
 def rank_plans(model, spec, profiles, *, modes=("single","pipeline","full","ffn"),
-               phase="decode", activation="fp32", fixed_hub=False, relay=False, shell_only=False, workers=None, percent=None, blocks=None):
+               phase="decode", activation="fp32", fixed_hub=False, relay=False, shell_only=False, workers=None, percent=None, blocks=None,
+               fixed_origin=False):
     check(1 <= len(profiles) <= 4, "Expected one to four worker profiles")
     if workers is not None:
         check(workers and len(set(workers)) == len(workers)
@@ -233,7 +234,7 @@ def rank_plans(model, spec, profiles, *, modes=("single","pipeline","full","ffn"
         if workers is not None and n!=len(workers):
             continue
         for ids in ([tuple(workers)] if workers is not None else itertools.combinations(range(len(profiles)),n)):
-            if fixed_hub and n>1 and ids[0]!=0 or shell_only and ids[0]!=0:
+            if ids[0] != 0 and (fixed_origin or shell_only or (fixed_hub and n > 1)):
                 rejected["coordinator"] += 1
                 continue
             ps = [profiles[i] for i in ids]
