@@ -345,7 +345,7 @@ pub trait Backend: Send {
     ) -> Result<DecoderOutput> {
         anyhow::bail!("unsupported resident decoder")
     }
-    /// Register a logical attention matrix at model load. Backends that can
+    /// Register a logical resident projection at model load. Backends that can
     /// dispatch several stripes may return a synthetic handle.
     fn attention_matrix(&mut self, slots: &[usize]) -> Result<Option<usize>> {
         Ok(match slots {

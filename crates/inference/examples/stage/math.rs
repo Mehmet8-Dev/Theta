@@ -403,15 +403,6 @@ fn packed_slot(weights: &BTreeMap<String, Matrix>, name: &str) -> Option<usize> 
     }
 }
 
-fn qkv_slots(weights: &BTreeMap<String, Matrix>, layer: usize) -> Option<Vec<usize>> {
-    let slot = |suffix| packed_slot(weights, &format!("blk.{layer}.attn_{suffix}"));
-    if let Some(id) = slot("qkv") {
-        Some(vec![id])
-    } else {
-        Some(vec![slot("q")?, slot("k")?, slot("v")?])
-    }
-}
-
 struct LayerWeights {
     attn_norm: String,
     ffn_norm: String,
@@ -427,6 +418,13 @@ struct LayerWeights {
     resident_attention: Option<(Vec<usize>, usize)>,
 }
 
+fn resident_matrix(device: &mut dyn Backend, matrix: Option<&Matrix>) -> Result<Option<usize>> {
+    match matrix.map(|matrix| &matrix.w) {
+        Some(Weights::Resident(stripes)) => device.attention_matrix(stripes),
+        _ => Ok(None),
+    }
+}
+
 impl LayerWeights {
     fn new(
         layer: usize,
@@ -435,17 +433,7 @@ impl LayerWeights {
     ) -> Result<Self> {
         let key = |operator| format!("blk.{layer}.{operator}");
         let attn_output = key("attn_output");
-        let mut register = |name: &str| {
-            if let Some(Matrix {
-                w: Weights::Resident(stripes),
-                ..
-            }) = weights.get(name)
-            {
-                device.attention_matrix(stripes)
-            } else {
-                Ok(None)
-            }
-        };
+        let mut register = |name: &str| resident_matrix(device, weights.get(name));
         let resident_attention = if let Some(output) = register(&attn_output)? {
             if let Some(qkv) = register(&key("attn_qkv"))? {
                 Some((vec![qkv], output))
@@ -476,6 +464,42 @@ impl LayerWeights {
             swiglu: key("ffn_swiglu"),
             resident_attention,
         })
+    }
+
+    fn decoder_layer<'a>(
+        &self,
+        weights: &'a BTreeMap<String, Matrix>,
+        device: &mut dyn Backend,
+        dim: usize,
+    ) -> Result<Option<infer_backend::DecoderLayer<'a>>> {
+        let Some((qkv, output)) = &self.resident_attention else {
+            return Ok(None);
+        };
+        let norm = |name: &str| match weights.get(name).map(|matrix| &matrix.w) {
+            Some(Weights::Dense(values)) if values.len() == dim => Some(values.as_slice()),
+            _ => None,
+        };
+        let (Some(attn_norm), Some(ffn_norm)) = (norm(&self.attn_norm), norm(&self.ffn_norm))
+        else {
+            return Ok(None);
+        };
+        let mut slot = |name: &str| resident_matrix(device, weights.get(name));
+        let (gate, up) = if let Some(gate) = slot(&self.swiglu)? {
+            (gate, None)
+        } else {
+            let (Some(gate), Some(up)) = (slot(&self.gate)?, slot(&self.up)?) else {
+                return Ok(None);
+            };
+            (gate, Some(up))
+        };
+        Ok(slot(&self.down)?.map(|down| infer_backend::DecoderLayer {
+            qkv: qkv.clone(),
+            output: *output,
+            gate,
+            up,
+            down,
+            norms: [attn_norm, ffn_norm],
+        }))
     }
 }
 
@@ -709,17 +733,18 @@ impl Stage {
                 }
             }
         }
+        let layer_weights: Arc<[LayerWeights]> = (0..a.layers)
+            .map(|layer| LayerWeights::new(layer, &weights, &mut *device))
+            .collect::<Result<Vec<_>>>()?
+            .into();
         let batch_limits = Arc::new(
             (0..a.layers)
                 .map(|l| {
                     let slot = |name: &str| packed_slot(&weights, name);
-                    let attention = match (
-                        qkv_slots(&weights, l),
-                        slot(&format!("blk.{l}.attn_output")),
-                    ) {
-                        (Some(q), Some(out)) => device.attention_limit(
-                            &q,
-                            out,
+                    let attention = match &layer_weights[l].resident_attention {
+                        Some((q, out)) => device.attention_limit(
+                            q,
+                            *out,
                             plan.local_kv(rank) * (a.dim / a.heads),
                             a.dim / a.heads,
                         ),
@@ -759,33 +784,8 @@ impl Stage {
                 <= budget.saturating_sub(used)
             {
                 let layers = range
-                    .map(|l| {
-                        let matrix = |suffix: &str| weights.get(&format!("blk.{l}.{suffix}"));
-                        let slot = |suffix| match &matrix(suffix)?.w {
-                            Weights::Resident(ids) if ids.len() == 1 => Some(ids[0]),
-                            _ => None,
-                        };
-                        let norm = |suffix| match &matrix(suffix)?.w {
-                            Weights::Dense(values) if values.len() == a.dim => {
-                                Some(values.as_slice())
-                            }
-                            _ => None,
-                        };
-                        let (gate, up) = if let Some(gate) = slot("ffn_swiglu") {
-                            (gate, None)
-                        } else {
-                            (slot("ffn_gate")?, Some(slot("ffn_up")?))
-                        };
-                        Some(infer_backend::DecoderLayer {
-                            qkv: qkv_slots(&weights, l)?,
-                            output: slot("attn_output")?,
-                            gate,
-                            up,
-                            down: slot("ffn_down")?,
-                            norms: [norm("attn_norm")?, norm("ffn_norm")?],
-                        })
-                    })
-                    .collect::<Option<Vec<_>>>();
+                    .map(|l| layer_weights[l].decoder_layer(&weights, &mut *device, a.dim))
+                    .collect::<Result<Option<Vec<_>>>>()?;
                 if let Some(layers) = layers {
                     let head = match (weights.get("output"), weights.get("output_norm")) {
                         (
@@ -800,13 +800,15 @@ impl Stage {
                                 ..
                             }),
                         ) if plan.weights.len() == 1
-                            && ids.len() == 1
+                            && *n <= 65535
                             && *n == a.vocab
                             && *k == a.dim
                             && norm.len() == a.dim
                             && extra + a.dim * 4 <= budget - used =>
                         {
-                            Some((ids[0], norm.as_slice()))
+                            device
+                                .attention_matrix(ids)?
+                                .map(|id| (id, norm.as_slice()))
                         }
                         _ => None,
                     };
@@ -838,10 +840,6 @@ impl Stage {
             resident_limit = 0;
         }
         let graphs = Arc::new(std::array::from_fn(|i| Graph::compile(&plan, rank, i + 1)));
-        let layer_weights: Arc<[LayerWeights]> = (0..a.layers)
-            .map(|layer| LayerWeights::new(layer, &weights, &mut *device))
-            .collect::<Result<Vec<_>>>()?
-            .into();
         if cuda && !attention_layers.is_empty() {
             ensure!(
                 attention_layers

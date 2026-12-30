@@ -12,17 +12,15 @@ mod tensor;
 struct Layer {
     qkv: Vec<usize>,
     output: usize,
-    gate: BindGroup,
-    gate_kind: u32,
+    gate: Vec<super::stripes::Projection>,
     separate_gate: bool,
-    hidden: usize,
-    down: usize,
+    down: Vec<super::stripes::Projection>,
     norms: [Vec<BindGroup>; 2],
 }
 
 struct Head {
     norm: Vec<BindGroup>,
-    slot: usize,
+    logits: Vec<super::stripes::Projection>,
     vocab: usize,
     shape: [u32; 4],
 }
@@ -87,24 +85,26 @@ impl Vulkan {
         let dim = width / heads;
         let mut limit = 4;
         for layer in layers {
-            let Some(&(k, n, kind, gated, _)) = self.weights.get(layer.gate) else {
+            let Some((k, n, kind, gated)) = self.matrix_shape(layer.gate) else {
                 return Ok(0);
             };
             let gate_limit = if let Some(up) = layer.up {
                 if gated
                     || kind != 0
-                    || !matches!(self.weights.get(up), Some(&(a, b, 0, false, _)) if a == k && b == n)
+                    || !matches!(self.matrix_shape(up), Some((a, b, 0, false)) if a == k && b == n)
                 {
                     return Ok(0);
                 }
                 (65536 / k.max(n)).min(4)
+            } else if gated {
+                (65536 / k.max(n)).min(4)
             } else {
-                self.batch_limit(layer.gate, layer.down)
+                return Ok(0);
             };
             if k != width
                 || n > 65535
-                || !matches!(self.weights.get(layer.down), Some((a,b,_,false,_)) if *a==n && *b==width)
-                || !matches!(self.weights.get(layer.output), Some((a,b,_,false,_)) if *a==width && *b==width)
+                || !matches!(self.matrix_shape(layer.down), Some((a,b,_,false)) if a==n && b==width)
+                || !matches!(self.matrix_shape(layer.output), Some((a,b,_,false)) if a==width && b==width)
                 || layer
                     .norms
                     .iter()
@@ -191,7 +191,7 @@ impl Vulkan {
                 .collect::<Vec<_>>()
         };
         let head = head.and_then(|(slot, values)| {
-            let &(k, n, kind, false, _) = self.weights.get(slot)? else {
+            let (k, n, kind, false) = self.matrix_shape(slot)? else {
                 return None;
             };
             (k == width
@@ -200,7 +200,28 @@ impl Vulkan {
                 && values.iter().all(|v| v.is_finite()))
             .then(|| Head {
                 norm: norm(values),
-                slot,
+                logits: {
+                    let mut offset = 0;
+                    self.matrix_slots(&slot)
+                        .iter()
+                        .map(|&slot| {
+                            let rows = self.weights[slot].1;
+                            let binding = self.bind_stripe(
+                                &self.packed,
+                                slot,
+                                None,
+                                [&self.x, &self.y],
+                                [n as u32, offset << 1, k as u32, kind],
+                            );
+                            offset += rows as u32;
+                            super::stripes::Projection {
+                                binding,
+                                rows,
+                                kind,
+                            }
+                        })
+                        .collect()
+                },
                 vocab: n,
                 shape: [n as u32, 0, k as u32, kind],
             })
@@ -208,33 +229,30 @@ impl Vulkan {
         let layers = layers
             .iter()
             .map(|layer| {
-                let (k, n, kind, _, _) = self.weights[layer.gate];
-                // A per-layer shape is immutable even when all layers share one submission.
-                let shape = init(
-                    bytemuck::cast_slice(&[n as u32, 1, k as u32, kind]),
-                    Usage::UNIFORM,
-                );
-                let mut buffers = Vec::from([
-                    (0, &self.x),
-                    (1, &self.resident[layer.gate]),
-                    (2, &self.y),
-                    (3, &shape),
-                ]);
+                let (k, n, kind, _) = self.matrix_shape(layer.gate).unwrap();
                 let gate = if let Some(up) = layer.up {
-                    buffers.push((4, &self.resident[up]));
-                    bind(&self.dense_gate, &buffers)
+                    self.gate_stripes(layer.gate, up, n)
                 } else {
-                    bind(&self.packed, &buffers)
+                    let binding = self.bind_stripe(
+                        &self.packed,
+                        layer.gate,
+                        None,
+                        [&self.x, &self.y],
+                        [n as u32, 1, k as u32, kind],
+                    );
+                    vec![super::stripes::Projection {
+                        binding,
+                        rows: n,
+                        kind,
+                    }]
                 };
                 let norms = layer.norms.map(norm);
                 Layer {
                     qkv: layer.qkv.clone(),
                     output: layer.output,
                     gate,
-                    gate_kind: kind,
                     separate_gate: layer.up.is_some(),
-                    hidden: n,
-                    down: layer.down,
+                    down: self.reverse_stripes(layer.down, width),
                     norms,
                 }
             })
@@ -332,20 +350,18 @@ impl Vulkan {
             count,
         );
         run("rms", &c.rms, &l.norms[1][index], count, 1);
-        let (gate, gate_rows) = if l.separate_gate {
-            (&self.dense_gate, count)
-        } else {
-            self.projection_rows(l.gate_kind, count)
-        };
-        run("gate_up", gate, &l.gate, l.hidden, gate_rows);
-        let (down, down_rows) = self.projection_rows(self.weights[l.down].2, count);
-        run(
-            "down",
-            down,
-            self.downstream[l.down].as_ref().unwrap(),
-            width,
-            down_rows,
-        );
+        for stripe in &l.gate {
+            let (gate, rows) = if l.separate_gate {
+                (&self.dense_gate, count)
+            } else {
+                self.projection_rows(stripe.kind, count)
+            };
+            run("gate_up", gate, &stripe.binding, stripe.rows, rows);
+        }
+        for stripe in &l.down {
+            let (down, rows) = self.projection_rows(stripe.kind, count);
+            run("down", down, &stripe.binding, stripe.rows, rows);
+        }
         Ok(readers)
     }
 
@@ -431,15 +447,17 @@ impl Vulkan {
                 count,
                 1,
             );
-            timed_dispatch(
-                self,
-                "logits",
-                &mut encoder,
-                &self.packed,
-                &self.weights[head.slot].4,
-                head.vocab,
-                count,
-            );
+            for stripe in &head.logits {
+                timed_dispatch(
+                    self,
+                    "logits",
+                    &mut encoder,
+                    &self.packed,
+                    &stripe.binding,
+                    stripe.rows,
+                    count,
+                );
+            }
             timed_dispatch(
                 self,
                 "argmax",

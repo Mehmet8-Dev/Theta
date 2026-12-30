@@ -10,6 +10,7 @@ mod pool;
 mod profile;
 mod reduction;
 mod ring;
+mod stripes;
 use anyhow::{Context, Result};
 use infer_backend::Pending;
 use infer_backend::{Backend, DispatchStats, Projection};
@@ -54,6 +55,7 @@ struct Vulkan {
     group: wgpu::BindGroup,
     output_shapes: Vec<Option<wgpu::Buffer>>,
     downstream: Vec<Option<wgpu::BindGroup>>,
+    striped: Vec<stripes::Matrix>,
     weights: Vec<(usize, usize, u32, bool, wgpu::BindGroup)>,
 }
 
@@ -278,6 +280,7 @@ fn open_compute(index: usize, backend: wgpu::Backends, kind: &str) -> Result<Box
         group,
         output_shapes: Vec::new(),
         downstream: Vec::new(),
+        striped: Vec::new(),
         weights: Vec::new(),
         book: Default::default(),
         driver: format!(
@@ -483,8 +486,11 @@ impl Backend for Vulkan {
         }
         self.store(b, k, n, kind, gated)
     }
+    fn attention_matrix(&mut self, slots: &[usize]) -> Result<Option<usize>> {
+        Ok(self.register_stripes(slots))
+    }
     fn attention_limit(&self, qkv: &[usize], out: usize, width: usize, dim: usize) -> usize {
-        let Some(&(local, output, _, false, _)) = self.weights.get(out) else {
+        let Some((local, output, _, false)) = self.matrix_shape(out) else {
             return 1;
         };
         if !matches!(dim, 64 | 128)
@@ -497,7 +503,7 @@ impl Backend for Vulkan {
         }
         let stride = local + 2 * width;
         let valid = |slot: usize, rows: usize| {
-            matches!(self.weights.get(slot), Some(&(k, n, _, false, _))
+            matches!(self.matrix_shape(slot), Some((k, n, _, false))
                 if k == output && n == rows)
         };
         let supported = match qkv {

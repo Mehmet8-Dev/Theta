@@ -6,7 +6,7 @@ Bu liste P1-APPLE planının kod durumunu ve açık kabul koşullarını izler. 
 | --- | --- | --- |
 | AP1 | Metal aileleri, çalışma kümesi önerisi, Core ML aygıtları, köprü üyeleri, IPv4 rota türü ve iki uçta Verbs port durumu | [ ] Ethernet, Thunderbolt IP ve Thunderbolt RDMA raporlarını aynı iki Mac’te kaydet |
 | AP2 | `metal:0` ile dense ve paketli projeksiyonlar. Sabit FFN dilimi için açık seçimli Metal 4 ML komut kuyruğu, giriş/çıkış tensörleri ve tamamlanma denetimi | [ ] Fiziksel Metal’de F32, F16, Q8_0, Q5_0, Q4_K ve Q6_K referans karşılaştırmalarını ve Metal 4 FFN izini doğrula |
-| AP3 | Tek GPU dilimine sığan F32, F16’dan F32’ye çevrilen ve paketli matrislerde kalıcı decoder, KV sayfaları ve uygun vocabulary head’de GPU greedy seçimi | [ ] Çok dilimli dense katmanları kalıcı yola al. Tek Mac’te EOS, iptal, eşzamanlı istekler ve bellek sınırını doğrula |
+| AP3 | Kalıcı decoder, KV sayfaları ve uygun vocabulary head’de GPU greedy seçimi. Çok dilimli F32 ve F16’dan F32’ye dönüştürülen QKV, attention çıkışı ve FFN ağırlıkları cihazda kalır | [ ] Fiziksel Metal’de çok dilimli çıktıyı CPU ile karşılaştır. Tek Mac’te EOS, iptal, eşzamanlı istekler ve bellek sınırını doğrula |
 | AP4 | SSH ve C2 rank yaşam döngüsü, oturuma bağlı dosya aktarımı, rank başına bütçe ve ağırlık doğrulaması, bağlanmış IPv4 ve mTLS. C2 ayrıca açık seçimli Verbs taşımasını başlatır | [ ] İki fiziksel Mac’te C2 üzerinden Metal pipeline ve FFN/SUM çalıştır. Ethernet, Thunderbolt IP ve Verbs kayıtlarını ayrı tut |
 | AP5 | `MatrixLink` içinde TCP kontrolü, FP32 yan taşıyıcı, kredi ve token onayı, taklit Verbs ile sıralı yıldız SUM ve kısa alım testleri | [ ] Aynı sınırları fiziksel Verbs sağlayıcısında doğrula |
 | AP6 | macOS Verbs, iki rank, UC SEND/RECV, cihaz sınırı ve iki yönlü açılış kontrolü | [ ] Gerçek port ve QP tamamlanmalarını, mesaj sınırını ve kısa alımı fiziksel kabloda doğrula |
@@ -16,6 +16,10 @@ Bu liste P1-APPLE planının kod durumunu ve açık kabul koşullarını izler. 
 | AP10 | GGUF’dan sabit FFN paketi, Compute Plan kontrolü, yerel kabul kaydına bağlı ANE seçimi | [ ] Fiziksel ANE izini, doğruluk toleransını ve kazanımı aynı paket için doğrula |
 | AP11 | Ayrı seri Core ML kuyruğu, sabit girdi ve çıktı tamponları, aktarım baytları | [ ] Bağımsız Metal ve ANE işlerinin örtüşmesini fiziksel izde doğrula. Tam katman ve sıra başına MLState’i FFN kabulünden sonra değerlendir |
 | AP12 | arm64 paketleme işi, aygıt raporu ve geri dönüş seçenekleri | [ ] macOS arm64 arşivini yerel olarak kurup çalıştır. Tek Mac, çift Mac TCP, ara tamponlu ve ortak tamponlu RDMA ile ANE açık/kapalı kabul kayıtlarını ayır |
+
+## AP3 doğrulaması
+
+Radeon/Vulkan üzerinde farklı dilim sınırları kullanan gate ve up ağırlıkları dahil çok dilimli decoder, bitişik ağırlıklı decoder ile aynı toleransta aktivasyon ve aynı greedy tokenları üretti. F32 ve F16 GGUF çalıştırmalarında CPU tokenlarıyla eşleşme, kalıcı decoder kullanımı ve istek sonunda KV sayfalarının serbest kalması doğrulandı. macOS ARM64 çapraz kontrolü geçti.
 
 ## C2 üzerinden rank başlatma
 

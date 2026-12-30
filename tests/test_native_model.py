@@ -14,12 +14,12 @@ from theta_model.plan import schedule, stage_files, tensor_layout, tensor_parts
 from theta_model.runtime import Group
 
 
-def fixture(path, dim=32, ffn=768, context=32, kind=0):
+def fixture(path, dim=32, ffn=768, context=32, kind=0, *, heads=4, layers=4):
     fields = {
         "general.architecture": "llama",
         "llama.embedding_length": dim,
-        "llama.attention.head_count": 4,
-        "llama.block_count": 4,
+        "llama.attention.head_count": heads,
+        "llama.block_count": layers,
         "llama.context_length": context,
         "llama.feed_forward_length": ffn,
         "llama.attention.layer_norm_rms_epsilon": 1e-5,
@@ -39,7 +39,7 @@ def fixture(path, dim=32, ffn=768, context=32, kind=0):
         return struct.pack("<If", 6, v) if type(v) is float else struct.pack("<II", 4, v)
 
     shapes = {"token_embd": (dim, 5), "output_norm": (dim,)}
-    for i in range(4):
+    for i in range(layers):
         for name in [
             "attn_q",
             "attn_k",
@@ -128,6 +128,35 @@ class Native(unittest.TestCase):
                         self.assertGreater(stats["gpu_resident_layers"], 0)
                         self.assertGreater(stats["gpu_resident_tokens"], 0)
                         self.assertEqual(stats["kv_gpu_pages"]["live"], 0)
+
+    @unittest.skipUnless(
+        os.getenv("THETA_STAGE_BIN") and os.getenv("THETA_TEST_DENSE_GPU"),
+        "requires stage and a Metal or Vulkan adapter",
+    )
+    def test_large_dense_gguf_stays_resident_across_stripes(self):
+        repo = Path(__file__).resolve().parents[1]
+        binary = Path(os.environ["THETA_STAGE_BIN"]).resolve()
+        options = dict(ranks=1, android=[], hub="127.0.0.1", context=32,
+                       profile=None, memory="96", hybrid=False, window=4, apk=False)
+        # FP32 resident matrices exceed the Vulkan 4 MiB stripe size,
+        # including when weights arrive as F16 and expand during upload.
+        for kind in (0, 1):
+            with self.subTest(kind=kind):
+                fixture(self.path, dim=1088, ffn=1103, kind=kind, heads=17, layers=1)
+                model = Model(self.path)
+                batch = [("aa", 2)]
+                with Group(repo, binary, None, model, argparse.Namespace(**options, backends="cpu")) as g:
+                    cpu = g.generate("aaa", 3, batch)
+                args = argparse.Namespace(**options, backends=os.environ["THETA_TEST_DENSE_GPU"])
+                with Group(repo, binary, None, model, args) as g:
+                    self.assertGreater(g.ready[0]["pipeline_rows"], 0)
+                    result = g.generate("aaa", 3, batch)
+                    self.assertEqual(result["tokens"], cpu["tokens"])
+                    self.assertEqual(result["batch"], cpu["batch"])
+                    stats = result["profile"][0]
+                    self.assertGreater(stats["gpu_resident_layers"], 0)
+                    self.assertGreater(stats["gpu_resident_tokens"], 0)
+                    self.assertEqual(stats["kv_gpu_pages"]["live"], 0)
 
     @unittest.skipUnless(
         os.getenv("THETA_STAGE_BIN") and os.getenv("THETA_TEST_VULKAN"),

@@ -3,7 +3,7 @@
 use super::Vulkan;
 use anyhow::{Context, Result, ensure};
 use infer_backend::{Attention, DeviceCache};
-use wgpu::{BufferUsages as Usage, util::DeviceExt};
+use wgpu::BufferUsages as Usage;
 
 pub(super) const PARAM_BYTES: u64 = 32 + 2048 * 4;
 pub(super) struct Pipelines {
@@ -41,7 +41,8 @@ struct State {
     header: [u32; 24],
     single_rotate: wgpu::BindGroup,
     single_attend: wgpu::BindGroup,
-    projections: Vec<(wgpu::BindGroup, u32)>,
+    projections: Vec<(&'static str, super::stripes::Projection)>,
+    output: Vec<super::stripes::Projection>,
     rotate: wgpu::BindGroup,
     attend: wgpu::BindGroup,
     kv: Arc<super::pages::Table>,
@@ -82,26 +83,39 @@ impl Vulkan {
         };
         let mut offset = 0;
         let mut projections = vec![];
-        for &slot in op.slots {
-            let (k, n, kind, _, _) = self.weights[slot];
-            // Each dispatch writes its own columns into the same [batch, Q|K|V]
-            // scratch matrix. shape.x is the row stride, not this slot's size.
-            let stride = op.heads * op.dim + 2 * width;
-            let args = [stride as u32, offset << 1, k as u32, kind];
-            let shape = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Theta QKV shape"),
-                contents: bytemuck::cast_slice(&args),
-                usage: Usage::UNIFORM,
-            });
-            projections.push((
-                group(
+        for (i, id) in op.slots.iter().enumerate() {
+            let label = if op.slots.len() == 1 {
+                "qkv"
+            } else {
+                ["q", "k", "v"][i]
+            };
+            for &slot in self.matrix_slots(id) {
+                let (k, rows, kind, _, _) = self.weights[slot];
+                let stride = op.heads * op.dim + 2 * width;
+                let binding = self.bind_stripe(
                     &self.packed,
-                    [&self.x, &self.resident[slot], &self.y, &shape],
-                ),
-                n as u32,
-            ));
-            offset += n as u32;
+                    slot,
+                    None,
+                    [&self.x, &self.y],
+                    [stride as u32, offset << 1, k as u32, kind],
+                );
+                projections.push((
+                    label,
+                    super::stripes::Projection {
+                        binding,
+                        rows,
+                        kind,
+                    },
+                ));
+                offset += rows as u32;
+            }
         }
+        let output = self.reverse_stripes(
+            op.output,
+            self.matrix_shape(op.output)
+                .context("invalid output slot")?
+                .1,
+        );
         let direct = [&self.x, &self.y, kv.buffer(), &params];
         let single_rotate = group(&self.attention.rotate, direct);
         let single_attend = group(&self.attention.attend, direct);
@@ -135,6 +149,7 @@ impl Vulkan {
             },
             params,
             projections,
+            output,
             rotate,
             attend,
         })
@@ -192,11 +207,13 @@ impl Vulkan {
                 return Ok(false);
             }
             for (&slot, rows) in op.slots.iter().zip(sizes) {
-                let (k, m, _, gated, _) = self.weights.get(slot).context("invalid QKV slot")?;
-                ensure!(*k == len && *m == rows && !gated, "invalid QKV shape");
+                let (k, m, _, gated) = self.matrix_shape(slot).context("invalid QKV slot")?;
+                ensure!(k == len && m == rows && !gated, "invalid QKV shape");
             }
-            let (k, m, _, gated, _) = self.weights.get(op.output).context("invalid output slot")?;
-            ensure!(*k == n && *m == len && !gated, "invalid output shape");
+            let (k, m, _, gated) = self
+                .matrix_shape(op.output)
+                .context("invalid output slot")?;
+            ensure!(k == n && m == len && !gated, "invalid output shape");
             *cache = Some(Box::new(self.attention_state(op, geometry)?));
         }
         let state = cache
@@ -209,7 +226,9 @@ impl Vulkan {
                 && state.geometry == geometry
                 && state.slots == op.slots
                 && state.written >= op.pos
-                && self.weights[op.output].1 == len,
+                && self
+                    .matrix_shape(op.output)
+                    .is_some_and(|(_, n, _, _)| n == len),
             "stale attention state"
         );
         // Reuse the initialized GPU metadata and patch only the position and
@@ -326,9 +345,6 @@ impl Vulkan {
                 return Ok(None);
             }
         }
-        let out = self.downstream[op.output]
-            .as_ref()
-            .context("missing output binding")?;
         let state = caches[0].as_ref().unwrap().downcast_ref::<State>().unwrap();
 
         let mut readers = Vec::with_capacity(rows);
@@ -383,17 +399,13 @@ impl Vulkan {
             pass.dispatch_workgroups(count, batch as u32, 1);
             self.mark(&mut pass, None);
         };
-        for (i, (group, count)) in state.projections.iter().enumerate() {
-            let (projection, batch) = self.projection_rows(self.weights[op.slots[i]].2, rows);
+        for (label, stripe) in &state.projections {
+            let (projection, batch) = self.projection_rows(stripe.kind, rows);
             dispatch(
-                if op.slots.len() == 1 {
-                    "qkv"
-                } else {
-                    ["q", "k", "v"][i]
-                },
+                label,
                 projection,
-                group,
-                *count,
+                &stripe.binding,
+                stripe.rows as u32,
                 batch,
             );
         }
@@ -419,11 +431,14 @@ impl Vulkan {
             op.heads as u32,
             rows,
         );
-        let (output, batch) = self.projection_rows(self.weights[op.output].2, rows);
         if let Some(target) = direct {
+            let (_, batch) = self.projection_rows(state.output[0].kind, rows);
             dispatch("output", target.pipe, &target.group, len as u32, batch);
         } else {
-            dispatch("output", output, out, len as u32, batch);
+            for stripe in &state.output {
+                let (output, batch) = self.projection_rows(stripe.kind, rows);
+                dispatch("output", output, &stripe.binding, stripe.rows as u32, batch);
+            }
         }
         drop(pass);
         for (cache, item) in caches.iter_mut().zip(ops) {
@@ -881,6 +896,100 @@ mod tests {
             let gate = 0.5 * hidden;
             let expected = residual + gate / (1. + (-gate).exp()) * (2. * hidden);
             assert!((actual - expected).abs() < 2e-5 * (1. + expected.abs()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Metal or a Vulkan adapter"]
+    fn unequal_dense_stripes_match_a_contiguous_decoder() -> Result<()> {
+        use infer_backend::{DecoderLayer, DecoderResult, DecoderRow};
+        let mut dev = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            crate::open_metal(0)?
+        } else {
+            crate::open(0)?
+        };
+        dev.set_kv_context(16);
+        let norm = [1.; 128];
+        let mut reference = Vec::new();
+        for stripes in [false, true] {
+            let mut matrix = |k, n, cuts: &[usize], seed| -> Result<usize> {
+                let data: Vec<f32> = (0..k * n)
+                    .map(|i| (((i * 31 + i / k * 7 + seed) % 113) as f32 - 56.) / 2048.)
+                    .collect();
+                let mut slots = Vec::new();
+                let mut start = 0;
+                for end in cuts.iter().copied().filter(|_| stripes).chain([n]) {
+                    slots.push(dev.pin_rows(&data[start * k..end * k], k)?);
+                    start = end;
+                }
+                dev.attention_matrix(&slots)?
+                    .context("dense stripes were not admitted")
+            };
+            let layer = DecoderLayer {
+                qkv: vec![
+                    matrix(128, 128, &[35], 7)?,
+                    matrix(128, 64, &[17], 23)?,
+                    matrix(128, 64, &[38], 43)?,
+                ],
+                output: matrix(128, 128, &[55], 37)?,
+                gate: matrix(128, 173, &[63, 111], 29)?,
+                up: Some(matrix(128, 173, &[41, 90, 139], 41)?),
+                down: matrix(173, 128, &[49], 31)?,
+                norms: [&norm; 2],
+            };
+            let head = matrix(128, 193, &[31, 122], 53)?;
+            assert_eq!(
+                dev.configure_decoder(&[layer], 2, 1, 10000., 1e-5, Some((head, &norm)))?,
+                4
+            );
+            let mut caches = [None, None];
+            for pos in 0..3 {
+                let rows = caches
+                    .iter_mut()
+                    .enumerate()
+                    .map(|(i, cache)| DecoderRow {
+                        input: (0..128)
+                            .map(|j| ((j + i * 7 + pos * 13) as f32 - 55.) / 64.)
+                            .collect(),
+                        pos,
+                        capacity: 4,
+                        caches: vec![cache],
+                    })
+                    .collect();
+                let result = pollster::block_on(dev.submit_decoder(rows, pos == 2)?)?;
+                match result {
+                    DecoderResult::Activations(rows) if !stripes && pos < 2 => {
+                        reference.push(rows.into_iter().flatten().collect::<Vec<_>>());
+                    }
+                    DecoderResult::Activations(rows) if pos < 2 => {
+                        assert_eq!(
+                            rows.iter().map(Vec::len).sum::<usize>(),
+                            reference[pos].len()
+                        );
+                        for (i, (actual, expected)) in
+                            rows.into_iter().flatten().zip(&reference[pos]).enumerate()
+                        {
+                            assert!(
+                                (actual - expected).abs() < 2e-5 * (1. + expected.abs()),
+                                "stripe case {stripes} position {pos} element {i} got {actual} expected {expected}"
+                            );
+                        }
+                    }
+                    DecoderResult::Tokens(tokens) if !stripes && pos == 2 => {
+                        reference.push(tokens.into_iter().map(|t| t as f32).collect());
+                    }
+                    DecoderResult::Tokens(tokens) if pos == 2 => {
+                        assert_eq!(
+                            tokens,
+                            reference[pos].iter().map(|&t| t as u32).collect::<Vec<_>>()
+                        );
+                    }
+                    _ => anyhow::bail!("unexpected dense decoder result"),
+                }
+            }
+            drop(caches);
+            assert_eq!(dev.page_stats().live, 0);
         }
         Ok(())
     }
