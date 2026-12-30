@@ -38,6 +38,9 @@ struct State {
     geometry: [usize; 6],
     written: usize,
     params: wgpu::Buffer,
+    header: [u32; 24],
+    single_rotate: wgpu::BindGroup,
+    single_attend: wgpu::BindGroup,
     projections: Vec<(wgpu::BindGroup, u32)>,
     rotate: wgpu::BindGroup,
     attend: wgpu::BindGroup,
@@ -59,7 +62,7 @@ impl Vulkan {
         let params = d.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Theta attention dimensions"),
             size: PARAM_BYTES,
-            usage: Usage::COPY_SRC | Usage::COPY_DST,
+            usage: Usage::COPY_SRC | Usage::COPY_DST | Usage::STORAGE,
             mapped_at_creation: false,
         });
         let group = |pipeline: &wgpu::ComputePipeline, buffers: [&wgpu::Buffer; 4]| {
@@ -99,6 +102,9 @@ impl Vulkan {
             ));
             offset += n as u32;
         }
+        let direct = [&self.x, &self.y, kv.buffer(), &params];
+        let single_rotate = group(&self.attention.rotate, direct);
+        let single_attend = group(&self.attention.attend, direct);
         let bindings = [&self.x, &self.y, kv.buffer(), &self.batch_params];
         let rotate = group(&self.attention.rotate, bindings);
         let attend = group(&self.attention.attend, bindings);
@@ -113,6 +119,20 @@ impl Vulkan {
             slots: op.slots.to_vec(),
             geometry,
             written: 0,
+            single_rotate,
+            single_attend,
+            header: {
+                let mut header = [0; 24];
+                header[..6].copy_from_slice(&[
+                    op.heads as u32,
+                    op.kv as u32,
+                    op.dim as u32,
+                    0,
+                    op.base.to_bits(),
+                    op.capacity as u32,
+                ]);
+                header
+            },
             params,
             projections,
             rotate,
@@ -199,25 +219,31 @@ impl Vulkan {
                 && self.weights[op.output].1 == len,
             "stale attention state"
         );
+        // Reuse the initialized GPU metadata and patch only the position and
+        // newly mapped page. Near the start, coalesce both into one write.
+        const INLINE_PAGES: usize = 16;
         if let Some(physical) = state.kv.map(op.pos)? {
-            self.queue.write_buffer(
-                &state.params,
-                32 + op.pos as u64 * 4,
-                bytemuck::bytes_of(&physical),
-            );
+            if op.pos < INLINE_PAGES {
+                state.header[8 + op.pos] = physical;
+            } else {
+                self.upload(
+                    &state.params,
+                    32 + op.pos as u64 * 4,
+                    bytemuck::bytes_of(&physical),
+                );
+            }
         }
-        let params = [
-            op.heads as u32,
-            op.kv as u32,
-            op.dim as u32,
-            op.pos as u32,
-            op.base.to_bits(),
-            op.capacity as u32,
-            0,
-            0,
-        ];
-        self.queue
-            .write_buffer(&state.params, 0, bytemuck::cast_slice(&params));
+        let position = op.pos as u32;
+        state.header[3] = position;
+        if op.pos < INLINE_PAGES {
+            self.upload(
+                &state.params,
+                0,
+                bytemuck::cast_slice(&state.header[..9 + op.pos]),
+            );
+        } else {
+            self.upload(&state.params, 12, bytemuck::bytes_of(&position));
+        }
         Ok(true)
     }
     pub(super) fn run_rows(
@@ -227,12 +253,24 @@ impl Vulkan {
         defer: bool,
     ) -> Result<Option<Pending>> {
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        let Some(readers) = self.encode_rows(ops, caches, &mut encoder, true)? else {
+        let direct = if defer && self.stats.get().is_none() {
+            self.direct_projection(
+                ops.first().context("empty attention")?.output,
+                ops.len(),
+                true,
+            )?
+        } else {
+            None
+        };
+        let Some(readers) = self.encode_rows(ops, caches, &mut encoder, true, direct.as_ref())?
+        else {
             return Ok(None);
         };
         let rows = ops.len();
         let len = ops[0].input.len();
-        let result = if defer && self.stats.get().is_none() {
+        let result = if let Some(target) = direct {
+            target.submit(self, encoder, readers)?
+        } else if defer && self.stats.get().is_none() {
             self.completion()?
                 .submit(self, encoder, &self.x, (rows * len * 4) as u64, readers)?
         } else {
@@ -256,6 +294,7 @@ impl Vulkan {
         caches: &mut [&mut Option<DeviceCache>],
         encoder: &mut wgpu::CommandEncoder,
         upload: bool,
+        direct: Option<&super::reduction::Projection<'_>>,
     ) -> Result<Option<Vec<Arc<super::pages::Table>>>> {
         let rows = ops.len();
         ensure!(
@@ -308,60 +347,92 @@ impl Vulkan {
             );
             readers.push(current.kv.clone());
             if upload {
-                self.queue.write_buffer(
+                self.upload(
                     &self.x,
                     (row * len * 4) as u64,
                     bytemuck::cast_slice(item.input),
                 );
             }
-            encoder.copy_buffer_to_buffer(
-                &current.params,
-                0,
-                &self.batch_params,
-                row as u64 * PARAM_BYTES,
-                32 + (item.pos as u64 + 1) * 4,
-            );
+            if rows > 1 {
+                if let Some(mut stats) = self.stats.get() {
+                    stats.copy_bytes += 32 + (item.pos as u64 + 1) * 4;
+                    self.stats.set(Some(stats));
+                }
+                self.copy(
+                    encoder,
+                    &current.params,
+                    &self.batch_params,
+                    row as u64 * PARAM_BYTES,
+                    32 + (item.pos as u64 + 1) * 4,
+                );
+            }
         }
-        let mut dispatch = |pipe: &wgpu::ComputePipeline,
+        // Compute dispatches have separate resource usage scopes. The
+        // encoder inserts storage dependencies within this single pass.
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("decoder attention"),
+            timestamp_writes: self.stats.get().and(self.timestamps.as_ref()).map(
+                |(query_set, _)| wgpu::ComputePassTimestampWrites {
+                    query_set,
+                    beginning_of_pass_write_index: Some(0),
+                    end_of_pass_write_index: Some(1),
+                },
+            ),
+        });
+        let mut dispatch = |label,
+                            pipe: &wgpu::ComputePipeline,
                             group: &wgpu::BindGroup,
                             count: u32,
-                            start: bool,
-                            end: bool| {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: None,
-                timestamp_writes: self
-                    .stats
-                    .get()
-                    .and(self.timestamps.as_ref())
-                    .filter(|_| start || end)
-                    .map(|(query_set, _)| wgpu::ComputePassTimestampWrites {
-                        query_set,
-                        beginning_of_pass_write_index: start.then_some(0),
-                        end_of_pass_write_index: end.then_some(1),
-                    }),
-            });
+                            batch: usize| {
             pass.set_pipeline(pipe);
             pass.set_bind_group(0, group, &[]);
-            pass.dispatch_workgroups(count, rows as u32, 1);
+            self.mark(&mut pass, Some((label, count as usize)));
+            pass.dispatch_workgroups(count, batch as u32, 1);
+            self.mark(&mut pass, None);
         };
         for (i, (group, count)) in state.projections.iter().enumerate() {
-            dispatch(&self.packed, group, *count, i == 0, false);
+            let (projection, batch) = self.projection_rows(self.weights[op.slots[i]].2, rows);
+            dispatch(
+                if op.slots.len() == 1 {
+                    "qkv"
+                } else {
+                    ["q", "k", "v"][i]
+                },
+                projection,
+                group,
+                *count,
+                batch,
+            );
         }
         dispatch(
+            "rope",
             &self.attention.rotate,
-            &state.rotate,
+            if rows == 1 {
+                &state.single_rotate
+            } else {
+                &state.rotate
+            },
             (n + width).div_ceil(128) as u32,
-            false,
-            false,
+            rows,
         );
         dispatch(
+            "attention",
             &self.attention.attend,
-            &state.attend,
+            if rows == 1 {
+                &state.single_attend
+            } else {
+                &state.attend
+            },
             op.heads as u32,
-            false,
-            false,
+            rows,
         );
-        dispatch(&self.packed, out, len as u32, false, true);
+        let (output, batch) = self.projection_rows(self.weights[op.output].2, rows);
+        if let Some(target) = direct {
+            dispatch("output", target.pipe, &target.group, len as u32, batch);
+        } else {
+            dispatch("output", output, out, len as u32, batch);
+        }
+        drop(pass);
         for (cache, item) in caches.iter_mut().zip(ops) {
             cache
                 .as_mut()
@@ -387,6 +458,72 @@ mod tests {
             }
         }
         data
+    }
+
+    #[test]
+    #[ignore = "requires a physical Vulkan adapter"]
+    fn k_words_match_scalar_weights_for_odd_row_counts() -> Result<()> {
+        let mut dev = crate::open(0)?;
+        let x: Vec<f32> = (0..256).map(|i| ((13 * i) % 17 - 8) as f32).collect();
+        for (kind, stride) in [(12, 144), (14, 210)] {
+            let mut data = vec![0u8; 3 * stride];
+            let mut expected = Vec::new();
+            for (r, block) in data.chunks_exact_mut(stride).enumerate() {
+                for (j, v) in block.iter_mut().enumerate() {
+                    *v = (j * 73 + r * 101) as u8;
+                }
+                if kind == 12 {
+                    block[..4].copy_from_slice(&[0, 60, 0, 60]);
+                } else {
+                    block[208..].copy_from_slice(&[0, 60]);
+                }
+                let mut total = 0.;
+                for (i, &input) in x.iter().enumerate() {
+                    let weight = if kind == 12 {
+                        let j = i / 32;
+                        let a = if j < 4 {
+                            block[4 + j] & 63
+                        } else {
+                            (block[8 + j] & 15) | ((block[j] >> 6) << 4)
+                        };
+                        let m = if j < 4 {
+                            block[8 + j] & 63
+                        } else {
+                            (block[8 + j] >> 4) | ((block[4 + j] >> 6) << 4)
+                        };
+                        let q = (block[16 + i / 64 * 32 + i % 32] >> (4 * (j % 2))) & 15;
+                        i32::from(a) * i32::from(q) - i32::from(m)
+                    } else {
+                        let j = i % 128 / 32;
+                        let lo = (block[i / 128 * 64 + i % 64] >> (j / 2 * 4)) & 15;
+                        let hi = (block[128 + i / 128 * 32 + i % 32] >> (j * 2)) & 3;
+                        (i32::from(lo | (hi << 4)) - 32) * i32::from(block[192 + i / 16] as i8)
+                    };
+                    total += input * weight as f32;
+                }
+                expected.push(total);
+            }
+            let slot = dev.pin_quant(&data, 256, kind, false)?;
+            assert_eq!(dev.matvec(slot, &x)?, expected);
+            let min = expected
+                .iter()
+                .enumerate()
+                .min_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0;
+            let max = expected
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0;
+            let pair: Vec<_> = x.iter().copied().chain(x.iter().map(|v| -v)).collect();
+            assert_eq!(
+                dev.greedy_pair(slot, &pair)?,
+                Some([max as u32, min as u32])
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -452,7 +589,8 @@ mod tests {
             let TensorResult::Complete(y) = pollster::block_on(last)? else {
                 panic!("expected merged residual")
             };
-            for (v, a) in residual.iter().zip(y) {
+            let view = y.read();
+            for (v, a) in residual.iter().zip(view.as_ref().as_ref().iter().copied()) {
                 let z = v / rms;
                 let local = z * z / (1. + (-z).exp());
                 let remote = if tag == 7 {
@@ -483,6 +621,8 @@ mod tests {
             panic!("missing GPU contribution")
         };
         let (parts, rows) = pollster::block_on(batch)?;
+        assert!(matches!(parts, infer_backend::ProjectionValues::Mapped(_)));
+        let parts = parts.into_host();
         // Overwrite projection scratch before reducing in reverse wire order.
         let _ = dev.gated_down(gate, down, &vec![1.; dim])?;
         let mut outputs = Vec::new();
@@ -498,11 +638,15 @@ mod tests {
                 }
             }
             outputs.push((
-                dev.submit_reduction(local, slot, &residual, None)?,
+                dev.submit_reduction(local, slot, infer_backend::Residual::Host(&residual), None)?,
                 expected,
             ));
         }
+        let extra = (0..4)
+            .map(|_| dev.reduction_input())
+            .collect::<Result<Vec<_>>>()?;
         assert!(dev.reduction_input().is_err());
+        drop(extra);
         for (pending, expected) in outputs.into_iter().rev() {
             let DecoderResult::Mapped(result) = pollster::block_on(pending)? else {
                 panic!("missing mapped result")
@@ -521,8 +665,13 @@ mod tests {
         assert!(dev.configure_reduction(dim)?);
         let slot = dev.reduction_input()?;
         assert!(
-            dev.submit_reduction(rows.pop().unwrap(), slot, &x[..dim], None)
-                .is_err()
+            dev.submit_reduction(
+                rows.pop().unwrap(),
+                slot,
+                infer_backend::Residual::Host(&x[..dim]),
+                None
+            )
+            .is_err()
         );
         Ok(())
     }
@@ -861,12 +1010,45 @@ mod tests {
             .context("expected Vulkan attention")
         };
         let (mut a, mut b) = (None, None);
-        let first = submit(dev.as_mut(), &mut a, 1.)?;
+        let sample = infer_backend::profile::Sample::start();
+        let first =
+            infer_backend::profile::scope(Some(&sample), || submit(dev.as_mut(), &mut a, 1.))?;
         let second = submit(dev.as_mut(), &mut b, 3.)?;
-        assert!(matches!(second, Pending::Async(_)));
+        let direct = matches!(second, Pending::Mapped(_));
+        assert!(direct || matches!(second, Pending::Async(_)));
         assert!(submit(dev.as_mut(), &mut None, 7.).is_err());
         assert_eq!(pollster::block_on(second.complete())?[0], 3.);
         assert_eq!(pollster::block_on(first.complete())?[0], 1.);
+        let stats = sample.snapshot();
+        assert_eq!(stats.submits, 1);
+        assert_eq!(stats.write_bytes, 548);
+        if direct {
+            assert_eq!(
+                (
+                    stats.copy_bytes,
+                    stats.readback_bytes,
+                    stats.host_copy_bytes,
+                    stats.mapped_out
+                ),
+                (0, 0, 0, 512)
+            );
+        } else {
+            assert_eq!(
+                (
+                    stats.copy_bytes,
+                    stats.readback_bytes,
+                    stats.host_copy_bytes
+                ),
+                (512, 512, 512)
+            );
+        }
+        assert!(!stats.invalid_timestamps);
+        assert!(stats.completed_ns >= stats.submit_ns);
+        if !stats.operators.iter().all(|o| o.0 == "host_copy") {
+            for op in ["q", "k", "v", "attention", "output"] {
+                assert!(stats.operators.iter().any(|o| o.0 == op), "missing {op}");
+            }
+        }
         drop(a);
         drop(b);
         let cancelled = submit(dev.as_mut(), &mut None, 9.)?;
@@ -888,7 +1070,7 @@ mod tests {
         let x = [2.; 128];
         let expected = dev.gated_down(gate, out, &x)?;
         let projection = dev.submit_gated_down(gate, out, &x)?;
-        assert!(matches!(projection, Pending::Async(_)));
+        assert_eq!(matches!(projection, Pending::Mapped(_)), direct);
         assert_eq!(pollster::block_on(projection.complete())?, expected);
         for rows in 2..=4 {
             let input: Vec<_> = (0..rows * 128).map(|i| i as f32 / 127. - 1.).collect();

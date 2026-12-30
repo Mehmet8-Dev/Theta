@@ -1,15 +1,15 @@
-//! Keep both residual and local rounded FFN row pinned while Quinn owns
+//! Keep both residual and local rounded FFN row pinned while TCP owns
 //! the outgoing bytes. Only the final merged activation is read by the host.
-use super::{Slot, Usage, Vulkan, dispatch};
+use super::{Slot, Usage, Vulkan};
 use anyhow::{Context, Result, ensure};
-use infer_backend::{Bytes, DecoderRow, TensorInput, TensorOutput, TensorResult, TensorStep};
+use infer_backend::{DecoderRow, TensorInput, TensorOutput, TensorResult, TensorStep};
 use wgpu::{BindGroup, Buffer, ComputePipeline, util::DeviceExt};
 
-pub(super) struct Chain {
+pub(crate) struct Chain {
     formats: [Buffer; 4],
     merge: ComputePipeline,
     pack: ComputePipeline,
-    codec: BindGroup,
+    pub(crate) tx: crate::ring::Ring,
 }
 struct State {
     residual: Slot,
@@ -80,12 +80,12 @@ impl Vulkan {
                 usage: Usage::UNIFORM,
             })
         });
-        let codec = group(self, &pack, 0, &[&self.x, &self.y, &formats[0]]);
+        let tx = crate::ring::Ring::new(d, (c.width as u64 + 1) * 4, true);
         self.decoder.as_mut().unwrap().tensor = Some(Chain {
             formats,
             merge,
             pack,
-            codec,
+            tx,
         });
         Ok(true)
     }
@@ -104,6 +104,27 @@ impl Vulkan {
         let mut encoder = self.device.create_command_encoder(&Default::default());
         let mut held = None;
         let mut state = match step.input {
+            TensorInput::Mapped(slot) => {
+                let slot: Box<dyn std::any::Any + Send> = slot;
+                let mut residual = *slot
+                    .downcast::<Slot>()
+                    .map_err(|_| anyhow::anyhow!("foreign embedding"))?;
+                ensure!(
+                    step.layer == 0 && c.ring.owns(&residual) && residual.bytes == bytes,
+                    "invalid mapped embedding"
+                );
+                infer_backend::profile::count(|p| {
+                    p.mapped_in += bytes;
+                    p.external = residual.external();
+                });
+                residual.unmap();
+                State {
+                    residual,
+                    local: c.ring.reserve(bytes)?,
+                    next: 0,
+                    pos: step.pos,
+                }
+            }
             TensorInput::Start(x) => {
                 ensure!(
                     step.layer == 0 && x.len() == width && x.iter().all(|v| v.is_finite()),
@@ -111,8 +132,7 @@ impl Vulkan {
                 );
                 let residual = c.ring.reserve(bytes)?;
                 let local = c.ring.reserve(bytes)?;
-                self.queue
-                    .write_buffer(&residual.buffer, 0, bytemuck::cast_slice(&x));
+                self.upload(&residual.buffer, 0, bytemuck::cast_slice(&x));
                 State {
                     residual,
                     local,
@@ -134,10 +154,14 @@ impl Vulkan {
                         && s.pos == step.pos
                         && c.ring.owns(&s.residual)
                         && c.ring.owns(&s.local)
-                        && r.ring.owns(&rx)
+                        && r.owns(&rx)
                         && rx.bytes == bytes,
                     "stale tensor step"
                 );
+                infer_backend::profile::count(|v| {
+                    v.mapped_in += rx.bytes;
+                    v.external = rx.external()
+                });
                 rx.unmap();
                 let bind = group(
                     self,
@@ -156,28 +180,30 @@ impl Vulkan {
                         &rx.buffer,
                     ],
                 );
-                dispatch(&mut encoder, &chain.merge, &bind, width.div_ceil(128), 1);
+                super::timed_dispatch(
+                    self,
+                    "reduce",
+                    &mut encoder,
+                    &chain.merge,
+                    &bind,
+                    width.div_ceil(128),
+                    1,
+                );
                 held = Some(rx);
                 s
             }
         };
         if step.layer == c.layers.len() {
-            let output = state.residual.buffer.clone();
-            let ready = self.completion()?.read_into(
-                self,
-                encoder,
-                &output,
-                bytes,
-                vec![],
-                move |values| {
-                    drop((state, held));
-                    values.to_vec()
-                },
-            )?;
+            let ready =
+                self.completion()?
+                    .map_owned(self, encoder, state.residual, (state.local, held))?;
             return Ok(Box::pin(async move {
-                let x = ready.await?;
-                ensure!(x.iter().all(|v| v.is_finite()), "nonfinite tensor result");
-                Ok(TensorResult::Complete(x))
+                let (slot, _) = ready.await?;
+                ensure!(
+                    slot.read().as_ref().as_ref().iter().all(|v| v.is_finite()),
+                    "nonfinite tensor result"
+                );
+                Ok(TensorResult::Complete(slot))
             }));
         }
         let row = DecoderRow {
@@ -193,32 +219,39 @@ impl Vulkan {
             &c.layers[step.layer],
             state.residual.index,
         )?;
-        dispatch(&mut encoder, &chain.pack, &chain.codec, 1, 1);
-        encoder.copy_buffer_to_buffer(&self.x, 0, &state.local.buffer, 0, bytes);
-        state.next += 1;
-        let ready = self.completion()?.read_lease(
+        let slot = chain.tx.reserve(bytes + 4)?;
+        let codec = group(
             self,
-            encoder,
-            &self.y,
-            bytes + 4,
-            readers,
-            move |values| {
-                drop(held);
-                let tag = u32::from_le_bytes(values[..4].try_into()?);
-                let len = match tag {
-                    2 => width * 4,
-                    5 | 6 => width * 2,
-                    7 => width + 4,
-                    _ => anyhow::bail!("invalid GPU activation"),
-                };
-                let data = Bytes::copy_from_slice(&values[4..4 + len]);
-                Ok(TensorResult::Contribution {
-                    state: Box::new(state),
-                    tag: tag as u8,
-                    data,
-                })
-            },
-        )?;
-        Ok(Box::pin(async move { Ok(ready.await?.0) }))
+            &chain.pack,
+            0,
+            &[
+                &self.x,
+                &slot.buffer,
+                &chain.formats[0],
+                &state.local.buffer,
+            ],
+        );
+        super::timed_dispatch(self, "pack", &mut encoder, &chain.pack, &codec, 1, 1);
+        state.next += 1;
+        // The worker owns every referenced slot until GPU completion, including on cancellation.
+        let ready = self
+            .completion()?
+            .map_owned(self, encoder, slot, (readers, held, state))?;
+        Ok(Box::pin(async move {
+            let (slot, (_, _, state)) = ready.await?;
+            let wire = slot.into_bytes();
+            let tag = u32::from_le_bytes(wire[..4].try_into()?);
+            let len = match tag {
+                2 => width * 4,
+                5 | 6 => width * 2,
+                7 => width + 4,
+                _ => anyhow::bail!("invalid GPU activation"),
+            };
+            Ok(TensorResult::Contribution {
+                state: Box::new(state),
+                tag: tag as u8,
+                data: wire.slice(4..4 + len),
+            })
+        }))
     }
 }

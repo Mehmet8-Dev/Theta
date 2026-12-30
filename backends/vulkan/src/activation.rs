@@ -13,6 +13,7 @@ struct Layer {
     qkv: Vec<usize>,
     output: usize,
     gate: BindGroup,
+    gate_kind: u32,
     hidden: usize,
     down: usize,
     norms: [Vec<BindGroup>; 2],
@@ -26,7 +27,7 @@ struct Head {
 }
 
 pub(super) struct Decoder {
-    tensor: Option<tensor::Chain>,
+    pub(super) tensor: Option<tensor::Chain>,
     head: Option<Head>,
     layers: Vec<Layer>,
     pub(super) ring: Ring,
@@ -40,7 +41,9 @@ pub(super) struct Decoder {
     limit: usize,
 }
 
-fn dispatch(
+fn timed_dispatch(
+    gpu: &Vulkan,
+    label: &'static str,
     encoder: &mut wgpu::CommandEncoder,
     pipeline: &ComputePipeline,
     group: &BindGroup,
@@ -50,7 +53,9 @@ fn dispatch(
     let mut pass = encoder.begin_compute_pass(&Default::default());
     pass.set_pipeline(pipeline);
     pass.set_bind_group(0, group, &[]);
+    gpu.mark(&mut pass, Some((label, x)));
     pass.dispatch_workgroups(x as u32, y as u32, 1);
+    gpu.mark(&mut pass, None);
 }
 
 impl Vulkan {
@@ -200,6 +205,7 @@ impl Vulkan {
                     qkv: layer.qkv.clone(),
                     output: layer.output,
                     gate,
+                    gate_kind: kind,
                     hidden: n,
                     down: layer.down,
                     norms,
@@ -255,7 +261,15 @@ impl Vulkan {
         let c = self.decoder.as_ref().context("missing decoder")?;
         let count = rows.len();
         let width = c.width;
-        dispatch(encoder, &c.rms, &l.norms[0][index], count, 1);
+        timed_dispatch(
+            self,
+            "layer_norm",
+            encoder,
+            &c.rms,
+            &l.norms[0][index],
+            count,
+            1,
+        );
         let mut ops = Vec::with_capacity(count);
         let mut caches = Vec::with_capacity(count);
         for row in rows {
@@ -273,23 +287,33 @@ impl Vulkan {
             caches.push(&mut *row.caches[i]);
         }
         let readers = self
-            .encode_rows(&ops, &mut caches, encoder, false)?
+            .encode_rows(&ops, &mut caches, encoder, false, None)?
             .context("unsupported resident attention")?;
-        dispatch(
-            encoder,
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        let mut run = |label, pipeline: &ComputePipeline, group: &BindGroup, x: usize, y: usize| {
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, group, &[]);
+            self.mark(&mut pass, Some((label, x)));
+            pass.dispatch_workgroups(x as u32, y as u32, 1);
+            self.mark(&mut pass, None);
+        };
+        run(
+            "residual",
             &c.residual,
             &c.add[index],
             width.div_ceil(128),
             count,
         );
-        dispatch(encoder, &c.rms, &l.norms[1][index], count, 1);
-        dispatch(encoder, &self.packed, &l.gate, l.hidden, count);
-        dispatch(
-            encoder,
-            &self.packed,
+        run("rms", &c.rms, &l.norms[1][index], count, 1);
+        let (gate, gate_rows) = self.projection_rows(l.gate_kind, count);
+        run("gate_up", gate, &l.gate, l.hidden, gate_rows);
+        let (down, down_rows) = self.projection_rows(self.weights[l.down].2, count);
+        run(
+            "down",
+            down,
             self.downstream[l.down].as_ref().unwrap(),
             width,
-            count,
+            down_rows,
         );
         Ok(readers)
     }
@@ -332,19 +356,27 @@ impl Vulkan {
                     row.input.len() == width && row.input.iter().all(|v| v.is_finite()),
                     "invalid resident input"
                 );
-                self.queue.write_buffer(
+                self.upload(
                     &slot.buffer,
                     (i * width * 4) as u64,
                     bytemuck::cast_slice(&row.input),
                 );
             }
         }
+        if shared {
+            infer_backend::profile::count(|v| {
+                v.mapped_in += bytes;
+                v.external = slot.external()
+            });
+        }
         slot.unmap();
         let mut encoder = self.device.create_command_encoder(&Default::default());
         let mut readers = Vec::with_capacity(count * c.layers.len());
         for (i, l) in c.layers.iter().enumerate() {
             readers.extend(self.encode_layer(&mut encoder, &mut rows, i, l, index)?);
-            dispatch(
+            timed_dispatch(
+                self,
+                "ffn_residual",
                 &mut encoder,
                 &c.residual,
                 &c.add[index],
@@ -358,17 +390,34 @@ impl Vulkan {
             .as_ref()
             .filter(|h| predict && count * h.vocab <= 65536)
         {
-            self.queue
-                .write_buffer(&self.shape, 0, bytemuck::cast_slice(&head.shape));
-            dispatch(&mut encoder, &c.rms, &head.norm[index], count, 1);
-            dispatch(
+            self.upload(&self.shape, 0, bytemuck::cast_slice(&head.shape));
+            timed_dispatch(
+                self,
+                "head_norm",
+                &mut encoder,
+                &c.rms,
+                &head.norm[index],
+                count,
+                1,
+            );
+            timed_dispatch(
+                self,
+                "logits",
                 &mut encoder,
                 &self.packed,
                 &self.weights[head.slot].4,
                 head.vocab,
                 count,
             );
-            dispatch(&mut encoder, &self.greedy, &self.read_logits, 1, count);
+            timed_dispatch(
+                self,
+                "argmax",
+                &mut encoder,
+                &self.greedy,
+                &self.read_logits,
+                1,
+                count,
+            );
             let vocab = head.vocab;
             let ready = self.completion()?.read_into(
                 self,
@@ -410,9 +459,13 @@ impl Vulkan {
             readers,
             move |data| {
                 drop(slot);
-                for (dst, src) in outputs.iter_mut().zip(data.chunks_exact(width)) {
-                    dst.copy_from_slice(src);
-                }
+                let bytes = std::mem::size_of_val(data);
+                infer_backend::profile::count(|v| v.host_copy_bytes += bytes as u64);
+                infer_backend::profile::timed("host_copy", bytes, || {
+                    for (dst, src) in outputs.iter_mut().zip(data.chunks_exact(width)) {
+                        dst.copy_from_slice(src);
+                    }
+                });
                 DecoderResult::Activations(outputs)
             },
         )?;

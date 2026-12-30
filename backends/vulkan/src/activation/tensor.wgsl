@@ -87,15 +87,14 @@ fn pack(@builtin(local_invocation_index) lane:u32) {
         wire[0]=tag;
         if tag==7u { wire[1]=bitcast<u32>(scale); }
     }
-    // Reads above used a different lane partition from the packed writes.
-    storageBarrier();
+    // Binding 3 is the local rounded mirror during pack, the residual during merge.
     for(var j=lane*4u;j<cfg.width;j+=512u) {
         if tag==7u {
             var word=0u;
             for(var k=0u;k<4u;k++) {
                 let v=q8(part[j+k],scale);
                 word |= (u32(v)&255u)<<(k*8u);
-                part[j+k]=f32(v)*scale;
+                residual[j+k]=f32(v)*scale;
             }
             wire[2u+j/4u]=word;
         } else if tag==5u || tag==6u {
@@ -108,11 +107,11 @@ fn pack(@builtin(local_invocation_index) lane:u32) {
                     decoded=vec2<f32>(bitcast<f32>(word<<16u),bitcast<f32>(word & 0xffff0000u));
                 }
                 wire[1u+a/2u]=word;
-                part[a]=decoded.x;
-                part[a+1u]=decoded.y;
+                residual[a]=decoded.x;
+                residual[a+1u]=decoded.y;
             }
         } else {
-            for(var k=0u;k<4u;k++) { wire[1u+j+k]=bitcast<u32>(part[j+k]); }
+            for(var k=0u;k<4u;k++) { residual[j+k]=part[j+k]; wire[1u+j+k]=bitcast<u32>(part[j+k]); }
         }
     }
 }
