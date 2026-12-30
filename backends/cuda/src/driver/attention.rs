@@ -7,20 +7,20 @@ use infer_backend::{Attention, AttentionCacheConfig, DeviceCache, PageStats};
 use std::{sync::Mutex, time::Instant};
 
 pub(super) struct Kernels {
-    rotate: CudaFunction,
-    score: CudaFunction,
-    softmax: CudaFunction,
-    mix: CudaFunction,
+    rotate: Function,
+    score: Function,
+    softmax: Function,
+    mix: Function,
 }
 
 impl Kernels {
     pub(super) fn new(ctx: &Arc<CudaContext>) -> Result<Self> {
-        let module = ctx.load_module(Ptx::from_src(include_str!("../attention.ptx")))?;
+        let module = Module::load(ctx, include_str!("../attention.ptx"))?;
         Ok(Self {
-            rotate: module.load_function("rotate_store")?,
-            score: module.load_function("score_rows")?,
-            softmax: module.load_function("normalize_scores")?,
-            mix: module.load_function("mix_values")?,
+            rotate: module.function(c"rotate_store")?,
+            score: module.function(c"score_rows")?,
+            softmax: module.function(c"normalize_scores")?,
+            mix: module.function(c"mix_values")?,
         })
     }
 }
@@ -170,8 +170,8 @@ impl Arena {
 
 struct Projection<'a> {
     stream: &'a CudaStream,
-    dense: &'a CudaFunction,
-    packed: &'a CudaFunction,
+    dense: &'a Function,
+    packed: &'a Function,
     weights: &'a [(usize, usize, u32, bool, CudaSlice<f32>)],
     stripes: &'a [Box<[usize]>],
 }
@@ -258,12 +258,11 @@ impl Cuda {
             }
             macro_rules! launch {
                 ($kernel:expr, $grid:expr, $block:expr, $($param:expr),+ $(,)?) => {{
-                    let mut launch = stream.launch_builder($kernel);
-                    $(launch.arg($param);)+
+                    let mut arguments = [$(parameter($param)),+];
                     // SAFETY: validated model dimensions bound every pointer and
                     // the queue owns its scratch until the completion event.
                     unsafe {
-                        launch.launch(LaunchConfig { grid_dim: $grid, block_dim: $block, shared_mem_bytes: 0 })?;
+                        ($kernel).launch(stream, LaunchConfig { grid_dim: $grid, block_dim: $block, shared_mem_bytes: 0 }, &mut arguments)?;
                     }
                     profile::count(|s| s.submits += 1);
                 }};

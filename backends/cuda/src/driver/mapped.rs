@@ -176,30 +176,34 @@ impl Drop for Flight<'_> {
 impl Cuda {
     pub(super) fn mapped_launch(
         stream: &CudaStream,
-        kernel: &CudaFunction,
+        kernel: &Function,
         x: sys::CUdeviceptr,
         w: sys::CUdeviceptr,
         y: sys::CUdeviceptr,
         [count, n, k, op]: [u32; 4],
     ) -> anyhow::Result<()> {
-        let mut launch = stream.launch_builder(kernel);
-        launch
-            .arg(&x)
-            .arg(&w)
-            .arg(&y)
-            .arg(&count)
-            .arg(&n)
-            .arg(&k)
-            .arg(&op);
+        let mut args = [
+            parameter(&x),
+            parameter(&w),
+            parameter(&y),
+            parameter(&count),
+            parameter(&n),
+            parameter(&k),
+            parameter(&op),
+        ];
         let start = profile::active().map(|_| std::time::Instant::now());
         // SAFETY: the private callers use the same validated extents as the
         // resident kernel. PTX takes three 64-bit addresses and four u32s.
         unsafe {
-            launch.launch(LaunchConfig::for_num_elems(if op >= 6 {
-                count * 32
-            } else {
-                infer_backend::threads(count, op)
-            }))?;
+            kernel.launch(
+                stream,
+                LaunchConfig::for_num_elems(if op >= 6 {
+                    count * 32
+                } else {
+                    infer_backend::threads(count, op)
+                }),
+                &mut args,
+            )?;
         }
         if let Some(t) = start {
             profile::count(|s| {
@@ -210,21 +214,23 @@ impl Cuda {
         Ok(())
     }
 
-    pub(super) fn mapped(
+    pub(super) fn mapped_into(
         &mut self,
         x: &[f32],
         first: usize,
         second: Option<usize>,
-    ) -> anyhow::Result<Option<Vec<f32>>> {
+        destination: &mut [f32],
+    ) -> anyhow::Result<bool> {
         let s = &self.stream;
         let (_, n, kind, gated, w) = &self.weights[first];
         let size = second.map_or(*n, |i| self.weights[i].1);
         let Some(slots) = &mut self.staging else {
-            return Ok(None);
+            return Ok(false);
         };
         if size > WIDTH || x.len() > WIDTH {
-            return Ok(None);
+            return Ok(false);
         }
+        anyhow::ensure!(destination.len() == size, "wrong CUDA mapped output size");
         slots.input.write(x);
         let (weights, _read) = w.device_ptr(s);
         let flight = Flight(Some(s));
@@ -291,7 +297,7 @@ impl Cuda {
         let end = mark(s)?;
         let wait = profile::active().map(|_| std::time::Instant::now());
         flight.finish(&self.done)?;
-        let values = slots.output.read(size);
+        slots.output.read_into(destination);
         if let Some(t) = wait {
             profile::count(|v| {
                 v.mapped_in += std::mem::size_of_val(x) as u64;
@@ -306,7 +312,7 @@ impl Cuda {
                 elapsed(start.as_ref(), end.as_ref(), "projection", size)?;
             }
         }
-        Ok(Some(values))
+        Ok(true)
     }
 
     pub(super) fn best_row(&mut self, slot: usize, x: &[f32]) -> anyhow::Result<(usize, f32)> {
@@ -354,16 +360,19 @@ impl Cuda {
                 [count, if *kind == 0 { count } else { 0 }, *k as u32, *kind],
             )?;
             let projected = mark(s)?;
-            let mut select = s.launch_builder(&self.select);
-            select.arg(&logits).arg(&winner).arg(&count);
+            let mut args = [parameter(&logits), parameter(&winner), parameter(&count)];
             // SAFETY: one fixed-size block consumes exactly count initialized
             // floats and writes two floats to the resident result slot.
             unsafe {
-                select.launch(LaunchConfig {
-                    grid_dim: (1, 1, 1),
-                    block_dim: (256, 1, 1),
-                    shared_mem_bytes: 0,
-                })?;
+                self.select.launch(
+                    s,
+                    LaunchConfig {
+                        grid_dim: (1, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    },
+                    &mut args,
+                )?;
             }
             profile::count(|v| v.submits += 1);
             let selected = mark(s)?;

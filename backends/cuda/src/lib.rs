@@ -7,13 +7,12 @@ use infer_backend::Backend;
 mod driver {
     use super::*;
     mod attention;
+    mod kernel;
     mod mapped;
+    use cudarc::driver::{CudaContext, CudaStream, LaunchConfig};
     use cudarc::driver::{CudaEvent, sys};
-    use cudarc::{
-        driver::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg},
-        nvrtc::Ptx,
-    };
     use infer_backend::profile;
+    use kernel::{Function, Module, parameter};
     use std::sync::Arc;
     fn mark(stream: &CudaStream) -> anyhow::Result<Option<CudaEvent>> {
         if profile::active().is_some() {
@@ -41,9 +40,9 @@ mod driver {
         driver: String,
         name: String,
         stream: Arc<CudaStream>,
-        kernel: CudaFunction,
-        packed: CudaFunction,
-        select: CudaFunction,
+        kernel: Function,
+        packed: Function,
+        select: Function,
         attention: attention::Kernels,
         kv: Option<attention::Arena>,
         attention_stripes: Vec<Box<[usize]>>,
@@ -67,22 +66,22 @@ mod driver {
             })?;
         }
         let ctx = CudaContext::new(index)?;
-        let module = ctx.load_module(Ptx::from_src(include_str!("project.ptx")))?;
+        let module = Module::load(&ctx, include_str!("project.ptx"))?;
         let mut version = 0;
         // SAFETY: the initialized driver writes one integer into a live local.
         unsafe {
             sys::cuDriverGetVersion(&mut version).result()?;
         }
-        let select_module = ctx.load_module(Ptx::from_src(include_str!("select.ptx")))?;
+        let select_module = Module::load(&ctx, include_str!("select.ptx"))?;
         let stream = ctx.new_stream()?;
         Ok(Cuda {
             staging: mapped::Staging::new(&ctx, version >= 12000).ok(),
             driver: version.to_string(),
             name: format!("cuda:{index} {}", ctx.name()?),
             stream: stream.clone(),
-            kernel: module.load_function("project")?,
-            packed: module.load_function("packed_rows")?,
-            select: select_module.load_function("select_row")?,
+            kernel: module.function(c"project")?,
+            packed: module.function(c"packed_rows")?,
+            select: select_module.function(c"select_row")?,
             attention: attention::Kernels::new(&ctx)?,
             kv: None,
             attention_stripes: Vec::new(),
@@ -184,6 +183,22 @@ mod driver {
             Ok(self.weights.len() - 1)
         }
         fn gated_down(&mut self, gate: usize, down: usize, x: &[f32]) -> anyhow::Result<Vec<f32>> {
+            let width = self
+                .weights
+                .get(down)
+                .ok_or_else(|| anyhow::anyhow!("bad down"))?
+                .1;
+            let mut output = vec![0.; width];
+            self.gated_down_into(gate, down, x, &mut output)?;
+            Ok(output)
+        }
+        fn gated_down_into(
+            &mut self,
+            gate: usize,
+            down: usize,
+            x: &[f32],
+            output: &mut [f32],
+        ) -> anyhow::Result<()> {
             let (k, n, _, gated, _) = self
                 .weights
                 .get(gate)
@@ -198,12 +213,13 @@ mod driver {
                     && k == out
                     && n == width
                     && *k == x.len()
+                    && output.len() == *out
                     && x.iter().all(|v| v.is_finite()),
                 "invalid CUDA FFN"
             );
             self.stream.context().bind_to_thread()?;
-            if let Some(values) = self.mapped(x, gate, Some(down))? {
-                return Ok(values);
+            if self.mapped_into(x, gate, Some(down), output)? {
+                return Ok(());
             }
             let (k, n, kind, _, w) = &self.weights[gate];
             let (_, out, ty, _, b) = &self.weights[down];
@@ -239,7 +255,7 @@ mod driver {
             )?;
             let end = mark(&self.stream)?;
             let wait = profile::active().map(|_| std::time::Instant::now());
-            let result = self.stream.memcpy_dtov(&self.a.slice(..*out))?;
+            self.read_result(&self.a.slice(..*out), output)?;
             if let Some(wait) = wait {
                 let ns = wait.elapsed().as_nanos() as u64;
                 let read = mark(&self.stream)?;
@@ -253,20 +269,35 @@ mod driver {
                     s.poll_ns += ns;
                 });
             }
-            Ok(result)
+            Ok(())
         }
         fn matvec(&mut self, slot: usize, x: &[f32]) -> anyhow::Result<Vec<f32>> {
-            let (k, _, _, _, _) = self
+            let width = self
+                .weights
+                .get(slot)
+                .ok_or_else(|| anyhow::anyhow!("bad CUDA handle"))?
+                .1;
+            let mut output = vec![0.; width];
+            self.matvec_into(slot, x, &mut output)?;
+            Ok(output)
+        }
+        fn matvec_into(
+            &mut self,
+            slot: usize,
+            x: &[f32],
+            output: &mut [f32],
+        ) -> anyhow::Result<()> {
+            let (k, n, _, _, _) = self
                 .weights
                 .get(slot)
                 .ok_or_else(|| anyhow::anyhow!("bad CUDA handle"))?;
             anyhow::ensure!(
-                x.len() == *k && x.iter().all(|v| v.is_finite()),
+                x.len() == *k && output.len() == *n && x.iter().all(|v| v.is_finite()),
                 "invalid input"
             );
             self.stream.context().bind_to_thread()?;
-            if let Some(values) = self.mapped(x, slot, None)? {
-                return Ok(values);
+            if self.mapped_into(x, slot, None, output)? {
+                return Ok(());
             }
             let (k, n, kind, gated, w) = &self.weights[slot];
             let upload = mark(&self.stream)?;
@@ -300,7 +331,7 @@ mod driver {
             )?;
             let end = mark(&self.stream)?;
             let wait = profile::active().map(|_| std::time::Instant::now());
-            let result = self.stream.memcpy_dtov(&self.b.slice(..*n))?;
+            self.read_result(&self.b.slice(..*n), output)?;
             if let Some(wait) = wait {
                 let ns = wait.elapsed().as_nanos() as u64;
                 let read = mark(&self.stream)?;
@@ -313,7 +344,7 @@ mod driver {
                     s.poll_ns += ns;
                 });
             }
-            Ok(result)
+            Ok(())
         }
         fn greedy_score(&mut self, slot: usize, x: &[f32]) -> anyhow::Result<Option<(usize, f32)>> {
             self.best_row(slot, x).map(Some)
@@ -340,6 +371,22 @@ mod driver {
         }
     }
     impl Cuda {
+        fn read_result(
+            &self,
+            source: &impl cudarc::driver::DevicePtr<f32>,
+            output: &mut [f32],
+        ) -> anyhow::Result<()> {
+            let copied = (|| -> anyhow::Result<()> {
+                self.stream.memcpy_dtoh(source, output)?;
+                self.done.record(&self.stream)?;
+                self.done.synchronize()?;
+                Ok(())
+            })();
+            if copied.is_err() {
+                let _ = self.stream.synchronize();
+            }
+            copied
+        }
         fn dispatch(
             &mut self,
             x: &[f32],
@@ -365,38 +412,17 @@ mod driver {
         }
         fn launch(
             stream: &Arc<CudaStream>,
-            kernel: &CudaFunction,
+            kernel: &Function,
             x: &cudarc::driver::CudaSlice<f32>,
             w: &cudarc::driver::CudaSlice<f32>,
             y: &mut cudarc::driver::CudaSlice<f32>,
             [count, n, k, op]: [u32; 4],
         ) -> anyhow::Result<()> {
-            let mut launch = stream.launch_builder(kernel);
-            launch
-                .arg(x)
-                .arg(w)
-                .arg(y)
-                .arg(&count)
-                .arg(&n)
-                .arg(&k)
-                .arg(&op);
-            let submit = profile::active().map(|s| (s, std::time::Instant::now()));
-            // SAFETY: the PTX signature matches these seven arguments. Projection, Kernel or the validated
-            // resident stripe bounds every access. Packed rows have one writer per warp.
-            unsafe {
-                launch.launch(LaunchConfig::for_num_elems(if op >= 6 {
-                    count * 32
-                } else {
-                    infer_backend::threads(count, op)
-                }))?;
-            }
-            if let Some((sample, t)) = submit {
-                sample.update(|v| {
-                    v.submits += 1;
-                    v.submit_ns += t.elapsed().as_nanos() as u64;
-                });
-            }
-            Ok(())
+            use cudarc::driver::{DevicePtr, DevicePtrMut};
+            let (x, _x) = x.device_ptr(stream);
+            let (w, _w) = w.device_ptr(stream);
+            let (y, _y) = y.device_ptr_mut(stream);
+            Self::mapped_launch(stream, kernel, x, w, y, [count, n, k, op])
         }
     }
 }

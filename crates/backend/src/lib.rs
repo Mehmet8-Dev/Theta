@@ -377,6 +377,27 @@ pub trait Backend: Send {
         let h = self.matvec(gate, x)?;
         self.matvec(down, &h)
     }
+    fn gated_down_into(
+        &mut self,
+        gate: usize,
+        down: usize,
+        x: &[f32],
+        output: &mut [f32],
+    ) -> Result<()> {
+        let values = self.gated_down(gate, down, x)?;
+        anyhow::ensure!(values.len() == output.len(), "invalid FFN output shape");
+        output.copy_from_slice(&values);
+        Ok(())
+    }
+    fn matvec_into(&mut self, slot: usize, x: &[f32], output: &mut [f32]) -> Result<()> {
+        let values = self.matvec(slot, x)?;
+        anyhow::ensure!(
+            values.len() == output.len(),
+            "invalid projection output shape"
+        );
+        output.copy_from_slice(&values);
+        Ok(())
+    }
     fn matvec(&mut self, _slot: usize, _x: &[f32]) -> Result<Vec<f32>> {
         anyhow::bail!("unknown weight handle")
     }
