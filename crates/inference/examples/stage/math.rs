@@ -291,6 +291,51 @@ fn qkv_slots(weights: &BTreeMap<String, Matrix>, layer: usize) -> Option<Vec<usi
     }
 }
 
+struct LayerWeights {
+    attn_norm: String,
+    ffn_norm: String,
+    q: String,
+    k: String,
+    v: String,
+    qkv: String,
+    attn_output: String,
+    gate: String,
+    up: String,
+    down: String,
+    swiglu: String,
+    resident_attention: Option<(Vec<usize>, usize)>,
+}
+
+impl LayerWeights {
+    fn new(layer: usize, weights: &BTreeMap<String, Matrix>) -> Self {
+        let key = |operator| format!("blk.{layer}.{operator}");
+        let attn_output = key("attn_output");
+        let resident_attention = qkv_slots(weights, layer).zip(packed_slot(weights, &attn_output));
+        Self {
+            attn_norm: key("attn_norm"),
+            ffn_norm: key("ffn_norm"),
+            q: key("attn_q"),
+            k: key("attn_k"),
+            v: key("attn_v"),
+            qkv: key("attn_qkv"),
+            attn_output,
+            gate: key("ffn_gate"),
+            up: key("ffn_up"),
+            down: key("ffn_down"),
+            swiglu: key("ffn_swiglu"),
+            resident_attention,
+        }
+    }
+}
+
+#[derive(Default)]
+struct AttentionScratch {
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    qkv: Vec<f32>,
+}
+
 pub(super) enum Activation {
     Wait(futures_util::future::BoxFuture<'static, ()>),
     Ready(Option<Box<dyn infer_backend::DecoderInput>>),
@@ -308,6 +353,9 @@ pub struct Stage {
     pub(super) schedule: super::dag::ScheduleScratch,
     pub(super) norm_rows: [Vec<f32>; 16],
     pub(super) host_rows: Vec<Vec<f32>>,
+    layer_weights: Arc<[LayerWeights]>,
+    rope_frequency: Arc<[f32]>,
+    qkv_work: AttentionScratch,
     attention_scores: Vec<f32>,
     attention_output: Vec<f32>,
     swiglu: Vec<f32>,
@@ -546,6 +594,14 @@ impl Stage {
             resident_limit = 0;
         }
         let graphs = Arc::new(std::array::from_fn(|i| Graph::compile(&plan, rank, i + 1)));
+        let layer_weights = (0..a.layers)
+            .map(|layer| LayerWeights::new(layer, &weights))
+            .collect();
+        let head_dim = a.dim / a.heads;
+        let rope_frequency = (0..head_dim)
+            .step_by(2)
+            .map(|j| a.base.powf(-(j as f32) / head_dim as f32))
+            .collect();
         Ok(Self {
             host_pool,
             resident_limit,
@@ -580,6 +636,9 @@ impl Stage {
             schedule: Default::default(),
             norm_rows: Default::default(),
             host_rows: Vec::new(),
+            layer_weights,
+            rope_frequency,
+            qkv_work: Default::default(),
             attention_scores: Vec::new(),
             attention_output: Vec::new(),
             swiglu: Vec::new(),
@@ -606,6 +665,9 @@ impl Stage {
             schedule: Default::default(),
             norm_rows: Default::default(),
             host_rows: Vec::new(),
+            layer_weights: self.layer_weights.clone(),
+            rope_frequency: self.rope_frequency.clone(),
+            qkv_work: Default::default(),
             attention_scores: Vec::with_capacity(self.plan.spec.context),
             attention_output: Vec::with_capacity(self.plan.spec.dim),
             swiglu: Vec::with_capacity(if self.gpu { 0 } else { self.plan.spec.ffn }),
@@ -710,10 +772,10 @@ impl Stage {
     }
     pub fn normalize_into(&self, phase: Phase, x: &[f32], out: &mut Vec<f32>) -> Result<()> {
         let name = match phase {
-            Phase::Attention(l) => format!("blk.{l}.attn_norm"),
-            Phase::Ffn(l) => format!("blk.{l}.ffn_norm"),
+            Phase::Attention(l) => &self.layer_weights[l].attn_norm,
+            Phase::Ffn(l) => &self.layer_weights[l].ffn_norm,
         };
-        self.norm_into(&name, x, out)
+        self.norm_into(name, x, out)
     }
 
     pub fn normalize(&self, phase: Phase, x: &[f32]) -> Result<Vec<f32>> {
@@ -749,6 +811,18 @@ impl Stage {
         m.at(token)
     }
     fn project(&mut self, name: &str, x: &[f32], size: usize) -> Result<Vec<f32>> {
+        let mut out = Vec::new();
+        self.project_into(name, x, size, &mut out)?;
+        Ok(out)
+    }
+
+    fn project_into(
+        &mut self,
+        name: &str,
+        x: &[f32],
+        size: usize,
+        out: &mut Vec<f32>,
+    ) -> Result<()> {
         let m = self
             .weights
             .get(name)
@@ -766,33 +840,35 @@ impl Stage {
             "ffn_swiglu" => "host_gate_up",
             _ => "host_logits",
         };
-        let y: Vec<f32> = infer_backend::profile::timed(label, size, || -> Result<Vec<f32>> {
-            Ok(match &m.w {
-                Weights::Dense(w) => w.chunks_exact(m.k).map(|r| infer_cpu::dot(x, r)).collect(),
-                Weights::Packed(t, w) => packed::matvec(*t, w, x)?,
+        out.clear();
+        out.reserve(size);
+        infer_backend::profile::timed(label, size, || -> Result<()> {
+            match &m.w {
+                Weights::Dense(w) => out.extend(w.chunks_exact(m.k).map(|r| infer_cpu::dot(x, r))),
+                Weights::Packed(t, w) => {
+                    let rows = packed::Rows::new(*t, w, m.k)?;
+                    for score in rows.dots(x)? {
+                        out.push(score?);
+                    }
+                }
                 Weights::Resident(slots) => {
                     let start = Instant::now();
-                    let (&first, rest) = slots.split_first().context("empty GPU projection")?;
-                    let mut y = self.device.lock().unwrap().matvec(first, x)?;
-                    y.reserve(m.n.saturating_sub(y.len()));
-                    for &slot in rest {
-                        y.extend(self.device.lock().unwrap().matvec(slot, x)?);
+                    let mut device = self.device.lock().unwrap();
+                    for &slot in slots {
+                        out.extend(device.matvec(slot, x)?);
                     }
                     self.gpu_ns += start.elapsed().as_nanos();
-                    self.trace.gpu(
-                        "gpu_matvec_host",
-                        start,
-                        self.device.lock().unwrap().take_dispatch(),
-                    );
-                    y
+                    self.trace
+                        .gpu("gpu_matvec_host", start, device.take_dispatch());
                 }
-            })
+            }
+            Ok(())
         })?;
         ensure!(
-            y.len() == size && y.iter().all(|v| v.is_finite()),
+            out.len() == size && out.iter().all(|v| v.is_finite()),
             "nonfinite projection"
         );
-        Ok(y)
+        Ok(())
     }
     fn norm(&self, name: &str, x: &[f32]) -> Result<Vec<f32>> {
         let mut out = Vec::new();
@@ -936,10 +1012,11 @@ impl Stage {
         } else {
             self.plan.spec.ffn
         };
-        let fused = format!("blk.{l}.ffn_swiglu");
-        if self.weights.contains_key(&fused) {
-            let up = self.matrix(&fused)?;
-            let down = self.matrix(&format!("blk.{l}.ffn_down"))?;
+        let layers = self.layer_weights.clone();
+        let names = &layers[l];
+        if self.weights.contains_key(&names.swiglu) {
+            let up = self.matrix(&names.swiglu)?;
+            let down = self.matrix(&names.down)?;
             ensure!(
                 up.k == self.plan.spec.dim
                     && up.n == width
@@ -983,20 +1060,14 @@ impl Stage {
                     return Ok(Pending::Ready(y));
                 }
             }
-            let gate = self.project(&fused, x, width)?;
+            let gate = self.project(&names.swiglu, x, width)?;
             return self
-                .project(&format!("blk.{l}.ffn_down"), &gate, x.len())
+                .project(&names.down, &gate, x.len())
                 .map(Pending::Ready);
         }
         if !self.gpu {
-            let gate = self
-                .weights
-                .get(&format!("blk.{l}.ffn_gate"))
-                .context("missing FFN gate")?;
-            let up = self
-                .weights
-                .get(&format!("blk.{l}.ffn_up"))
-                .context("missing FFN up")?;
+            let gate = self.weights.get(&names.gate).context("missing FFN gate")?;
+            let up = self.weights.get(&names.up).context("missing FFN up")?;
             ensure!(
                 gate.k == x.len() && up.k == x.len() && gate.n == width && up.n == width,
                 "invalid FFN shape"
@@ -1038,17 +1109,16 @@ impl Stage {
                 }
                 Ok(())
             });
-            let result =
-                mixed.and_then(|()| self.project(&format!("blk.{l}.ffn_down"), &work, x.len()));
+            let result = mixed.and_then(|()| self.project(&names.down, &work, x.len()));
             self.swiglu = work;
             return result.map(Pending::Ready);
         }
-        let mut gate = self.project(&format!("blk.{l}.ffn_gate"), x, width)?;
-        let up = self.project(&format!("blk.{l}.ffn_up"), x, width)?;
+        let mut gate = self.project(&names.gate, x, width)?;
+        let up = self.project(&names.up, x, width)?;
         for (g, v) in gate.iter_mut().zip(up) {
             *g = (*g / (1. + (-*g).exp())) * v;
         }
-        self.project(&format!("blk.{l}.ffn_down"), &gate, x.len())
+        self.project(&names.down, &gate, x.len())
             .map(Pending::Ready)
     }
     pub fn attention(
@@ -1079,9 +1149,10 @@ impl Stage {
     ) -> Result<Pending> {
         let spec = &self.plan.spec;
         let kv = self.plan.local_kv(self.rank);
-        let slots = qkv_slots(&self.weights, l).context("missing batch QKV")?;
-        let output = packed_slot(&self.weights, &format!("blk.{l}.attn_output"))
-            .context("missing batch output")?;
+        let (slots, output) = self.layer_weights[l]
+            .resident_attention
+            .as_ref()
+            .context("missing batch attention bindings")?;
         let mut ops = Vec::with_capacity(rows.len());
         let mut devices = Vec::with_capacity(rows.len());
         for (input, cache) in &mut rows {
@@ -1092,8 +1163,8 @@ impl Stage {
                 "stale KV position"
             );
             ops.push(infer_backend::Attention {
-                slots: &slots,
-                output,
+                slots,
+                output: *output,
                 input,
                 heads: kv * (spec.heads / spec.kv),
                 kv,
@@ -1135,16 +1206,14 @@ impl Stage {
             "stale cache"
         );
 
-        let fused = format!("blk.{l}.attn_qkv");
+        let layers = self.layer_weights.clone();
+        let names = &layers[l];
         if pos == 0 || cache.device.is_some() {
-            if let (Some(slots), Some(output)) = (
-                qkv_slots(&self.weights, l),
-                packed_slot(&self.weights, &format!("blk.{l}.attn_output")),
-            ) {
+            if let Some((slots, output)) = &names.resident_attention {
                 let start = Instant::now();
                 let op = infer_backend::Attention {
-                    slots: &slots,
-                    output,
+                    slots,
+                    output: *output,
                     input: x,
                     heads: h,
                     kv,
@@ -1181,62 +1250,72 @@ impl Stage {
             cache.device.is_none() && cache.pages.len() == pos,
             "missing host KV history"
         );
-        let (mut q, mut k, v) = if self.weights.contains_key(&fused) {
-            let mut q = self.project(&fused, x, n + 2 * width)?;
-            let v = q.split_off(n + width);
-            let k = q.split_off(n);
-            (q, k, v)
-        } else {
-            (
-                self.project(&format!("blk.{l}.attn_q"), x, n)?,
-                self.project(&format!("blk.{l}.attn_k"), x, width)?,
-                self.project(&format!("blk.{l}.attn_v"), x, width)?,
-            )
-        };
-        let attention_time = infer_backend::profile::active().map(|s| (s, Instant::now()));
-        for j in (0..d).step_by(2) {
-            let (s, c) = (pos as f32 * base.powf(-(j as f32) / d as f32)).sin_cos();
-            for row in q.chunks_exact_mut(d).chain(k.chunks_exact_mut(d)) {
-                (row[j], row[j + 1]) = (row[j] * c - row[j + 1] * s, row[j] * s + row[j + 1] * c);
-            }
-        }
-        cache.pages.push(self.host_pool.write(&k, &v)?);
-        cache.cursor += 1;
-        let merged = &mut self.attention_output;
-        merged.resize(n, 0.);
-        merged.fill(0.);
-        let scores = &mut self.attention_scores;
-        scores.resize(pos + 1, 0.);
-        for (i, head) in q.chunks_exact(d).enumerate() {
-            let start = i / (h / kv) * d;
-            for (t, z) in scores.iter_mut().enumerate() {
-                *z = infer_cpu::dot(head, &cache.pages[t].key()[start..start + d])
-                    / (d as f32).sqrt();
-            }
-            let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            for z in scores.iter_mut() {
-                *z = (*z - max).exp();
-            }
-            let total = scores.iter().sum::<f32>();
-            for (t, z) in scores.iter().enumerate() {
-                for (dst, val) in merged[i * d..(i + 1) * d]
-                    .iter_mut()
-                    .zip(&cache.pages[t].value()[start..start + d])
-                {
-                    *dst += (*z / total) * val;
+        let mut scratch = std::mem::take(&mut self.qkv_work);
+        let result = (|| -> Result<Pending> {
+            let (q, k, v) = if self.weights.contains_key(&names.qkv) {
+                self.project_into(&names.qkv, x, n + 2 * width, &mut scratch.qkv)?;
+                let (q, rest) = scratch.qkv.split_at_mut(n);
+                let (k, v) = rest.split_at_mut(width);
+                (q, k, v)
+            } else {
+                self.project_into(&names.q, x, n, &mut scratch.q)?;
+                self.project_into(&names.k, x, width, &mut scratch.k)?;
+                self.project_into(&names.v, x, width, &mut scratch.v)?;
+                (
+                    scratch.q.as_mut_slice(),
+                    scratch.k.as_mut_slice(),
+                    scratch.v.as_mut_slice(),
+                )
+            };
+            let attention_time = infer_backend::profile::active().map(|s| (s, Instant::now()));
+            for (pair, frequency) in self.rope_frequency.iter().enumerate() {
+                let j = pair * 2;
+                let (s, c) = (pos as f32 * frequency).sin_cos();
+                for row in q.chunks_exact_mut(d).chain(k.chunks_exact_mut(d)) {
+                    (row[j], row[j + 1]) =
+                        (row[j] * c - row[j + 1] * s, row[j] * s + row[j + 1] * c);
                 }
             }
-        }
-        if let Some((s, t)) = attention_time {
-            s.update(|v| {
-                v.operators
-                    .push(("host_attention", n, t.elapsed().as_nanos() as u64))
-            });
-        }
-        let merged = std::mem::take(&mut self.attention_output);
-        let result = self.project(&format!("blk.{l}.attn_output"), &merged, x.len());
-        self.attention_output = merged;
-        result.map(Pending::Ready)
+            cache.pages.push(self.host_pool.write(k, v)?);
+            cache.cursor += 1;
+            let merged = &mut self.attention_output;
+            merged.resize(n, 0.);
+            merged.fill(0.);
+            let scores = &mut self.attention_scores;
+            scores.resize(pos + 1, 0.);
+            let scale = (d as f32).sqrt();
+            for (i, head) in q.chunks_exact(d).enumerate() {
+                let start = i / (h / kv) * d;
+                for (t, z) in scores.iter_mut().enumerate() {
+                    *z = infer_cpu::dot(head, &cache.pages[t].key()[start..start + d]) / scale;
+                }
+                let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                for z in scores.iter_mut() {
+                    *z = (*z - max).exp();
+                }
+                let total = scores.iter().sum::<f32>();
+                for (t, z) in scores.iter().enumerate() {
+                    for (dst, val) in merged[i * d..(i + 1) * d]
+                        .iter_mut()
+                        .zip(&cache.pages[t].value()[start..start + d])
+                    {
+                        *dst += (*z / total) * val;
+                    }
+                }
+            }
+            if let Some((s, t)) = attention_time {
+                s.update(|v| {
+                    v.operators
+                        .push(("host_attention", n, t.elapsed().as_nanos() as u64))
+                });
+            }
+            let merged = std::mem::take(&mut self.attention_output);
+            let result = self.project(&names.attn_output, &merged, x.len());
+            self.attention_output = merged;
+            result.map(Pending::Ready)
+        })();
+        self.qkv_work = scratch;
+        result
     }
 }
 pub(super) fn add_residual(
