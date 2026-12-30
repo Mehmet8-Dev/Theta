@@ -7,7 +7,7 @@ from copy import copy
 from threading import Lock
 
 from .gguf import check
-from .runtime import Group
+from .placement import session
 from .server import Scheduler, serve
 
 
@@ -58,7 +58,7 @@ def partition(args):
         child.backends = ",".join(names[i] for i in ranks)
         child.memory = ",".join(limits[i] for i in ranks)
         if profiles is not None:
-            child.group_profile = [profiles[i] for i in ranks]
+            child.group_indices = ranks
         result.append(child)
     return result
 
@@ -81,9 +81,15 @@ class Router:
     def enqueue(self, text, count):
         with self.lock:
             n = len(self.lanes)
-            for index in sorted(
-                range(n), key=lambda i: (self.lanes[i].load(), (i - self.cursor) % n)
-            ):
+            def priority(i):
+                lane = self.lanes[i]
+                group = lane.group
+                placement = getattr(group, "placement", None)
+                ns = placement["selected"]["predicted_ns"] if placement else 1
+                hot = bool(getattr(getattr(group, "thermal", None), "limited", []))
+                cost = (lane.load()+1) * ns * (2 if hot else 1)
+                return cost, (i-self.cursor)%n
+            for index in sorted(range(n),key=priority):
                 try:
                     future = self.lanes[index].enqueue(text, count)
                 except RuntimeError:
@@ -120,7 +126,7 @@ def open_groups(root, binary, arm, model, args):
     )
     with ExitStack() as stack:
         groups = [
-            stack.enter_context(Group(root, binary, arm, model, config)) for config in configs
+            stack.enter_context(session(root, binary, arm, model, config)) for config in configs
         ]
         router = Router(groups, continuous)
         stack.callback(router.close)
