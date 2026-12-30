@@ -10,7 +10,7 @@ flowchart TD
     C2 --> E[(etcd)]
     PC[PC Rust worker] <-->|gRPC mTLS| C2
     Mob <-->|gRPC mTLS| C2
-    PC <-->|QUIC mTLS| Mob
+    PC <-->|TCP mTLS| Mob
     Mob --> DB[(Yerel SQLite)]
 ```
 

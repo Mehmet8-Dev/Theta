@@ -36,7 +36,7 @@ THETA_BACKEND=vulkan:0 cargo test -p infer-inference --release --test packed_gpu
 
 Aynı blok tipinde ve boyut sınırları içinde Q/K/V tek projeksiyonda hesaplanır. FFN gate ve up çarpımları ile SwiGLU tek çekirdekte birleşir. Uyumlu down projeksiyonu ara sonucu cihaz belleğinden okur. Normalizasyon, RoPE ve dikkat için ana bellek kullanımı sürer.
 
-Üç veya dört süreçte ara aktivasyonlar komşu aşamalar arasında doğrulanmış QUIC bağlantısıyla gider. Sonuç, hibrit Reduce ve token onayı merkezden geçer. İstemci yalıtımı bulunan ağlarda `--relay` ile merkez üzerinden aktarımı seç. Tüm aşamalar aynı sürümden olmalı. `--apk` güncel gömülü ARM64 motoru gerektirir. Bu seçenek olmadan ADB geçici dizini kullanılır.
+Üç veya dört süreçte ara aktivasyonlar komşu aşamalar arasında doğrulanmış TCP bağlantısıyla gider. Sonuç, hibrit Reduce ve token onayı merkezden geçer. İstemci yalıtımı bulunan ağlarda `--relay` ile merkez üzerinden aktarımı seç. Tüm aşamalar aynı sürümden olmalı. `--apk` güncel gömülü ARM64 motoru gerektirir. Bu seçenek olmadan ADB geçici dizini kullanılır.
 
 `--also` bekleyen metinleri sıraya ekler. `--continuous` iki etkin sıra ve sınırlı bekleme kuyruğu kullanır. Yeni işler uygun boşlukta dört mikro adımdan birinde gruba katılabilir. Bir grupta en çok 32 istek vardır. Girdi ve üretim sınırlarının toplamı ortak bağlam bütçesini aşamaz. KV her istek için ayrıdır. HTTP yanıtları grup sonuçları doğrulandıktan sonra gönderilir. `aggregate_tps` tüm isteklerin toplam üretimini geçen süreye böler.
 
@@ -75,7 +75,7 @@ PC CPU+GPU referansını aynı GGUF, context, prompt ve üretim uzunluğu ile k�
 Theta CPU backend’i F32 çarpımını Rust ile hesaplar.
 
 - [Tensor](../../crates/tensor/src/lib.rs) 1–4 eksenli, sıfır boyut içermeyen, satır öncelikli F32 veriyi sahiplenir. Stride eleman sayısıyla ifade edilir. Çarpım yalnızca iki boyutlu tensör kabul eder.
-- [Havuz](../../crates/tensor/src/pool.rs) etkin ve önbellekteki tamponların toplamını sınırlar. Aynı boyutlu tamponlar yeniden tahsiste sıfırlanır. İptalde etkin kullanım başlangıç değerine döner. Boş tamponlar için `Pool::trim` kullanılabilir. Limit süreç RSS'ini, sürücü belleğini ve QUIC bütçesini kapsamaz.
+- [Havuz](../../crates/tensor/src/pool.rs) etkin ve önbellekteki tamponların toplamını sınırlar. Aynı boyutlu tamponlar yeniden tahsiste sıfırlanır. İptalde etkin kullanım başlangıç değerine döner. Boş tamponlar için `Pool::trim` kullanılabilir. Limit süreç RSS'ini, sürücü belleğini ve TCP bütçesini kapsamaz.
 - [CPU adaptörü](../../backends/cpu/src/lib.rs) X[M,K] ve W[K,N] alır. Dağıtık matris çarpımı [B2–B3](matmul.md) bölümünde açıklanır.
 - `matmul_cancellable` hazırlıkta, en fazla 32 satırlık yerel çağrıların arasında ve dönüşte iptali kontrol eder. Devam eden bir C çağrısı bitmeden kaynakları bırakmaz. Worker bu senkron hesabı Tokio spawn_blocking ile ayrı bir iş parçacığında çalıştırır.
 

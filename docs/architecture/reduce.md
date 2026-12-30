@@ -8,7 +8,7 @@ Reduce'da merkez her elemanı bağımsız F64 çarpımıyla karşılaştırır. 
 
 ## Çalıştırma
 
-Panelde işlem türünü, PC worker'ı, erişilebilir QUIC adresini ve 1–4 eşi seç. Plan hazır olunca başlat. CLI örneği aynı PC'de bir merkez ve iki eş kullanır. Kimlikleri `infer-cli nodes` ile öğren.
+Panelde işlem türünü, PC worker'ı, erişilebilir TCP adresini ve 1–4 eşi seç. Plan hazır olunca başlat. CLI örneği aynı PC'de bir merkez ve iki eş kullanır. Kimlikleri `infer-cli nodes` ile öğren.
 
 ```sh
 infer-cli allreduce "$HUB" 127.0.0.1:19444 "$PEER1" "$PEER2"

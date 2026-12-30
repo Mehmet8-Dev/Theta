@@ -41,13 +41,13 @@ C2, ağırlıklı plan oluşturulurken dosyayı okur. Profil kaynağı, maliyetl
 
 ## Maliyet ve sınırlar
 
-Her rank için tahmini süre `network_ns + compute_ns_per_k × genişlik`. B4'te taşınan X ve Y boyutları K diliminden bağımsız olduğu için ağ maliyeti işlem türüne göre sabittir. `slice_bytes`, X dilimi, W dilimi ve paketlenmiş W transpozu için ayrılan üst sınırdır. F32 örneğinde her K birimi (4 + 2 × 7) × 4 = 72 B gerektirir. C2 ayrıca canlı kullanılabilir bellekten 64 KiB tensor havuzunu ve QUIC tamponlarını kontrol eder.
+Her rank için tahmini süre `network_ns + compute_ns_per_k × genişlik`. B4'te taşınan X ve Y boyutları K diliminden bağımsız olduğu için ağ maliyeti işlem türüne göre sabittir. `slice_bytes`, X dilimi, W dilimi ve paketlenmiş W transpozu için ayrılan üst sınırdır. F32 örneğinde her K birimi (4 + 2 × 7) × 4 = 72 B gerektirir. C2 ayrıca canlı kullanılabilir bellekten 64 KiB tensor havuzunu ve TCP tamponlarını kontrol eder.
 
 Zamanlayıcı her rank'a en az bir tam blok verir. Blok genişliği K'yi kalansız bölmelidir. İkili arama, tüm blokların belleğe sığdığı en kısa ortak bitiş süresini bulur. Eşdeğer çözümlerde genişlikler olabildiğince dengelenir. Artan bloklar rank sırasıyla atanır. Aynı blok boyutuyla eşit paylaşım belleğe sığmıyorsa `equal_ns` değeri null olur.
 
 ## Linux kabulü
 
-`tests/integration/c2-restart.sh --weighted` beş Linux süreciyle altı gerçek GGML ve QUIC koşusu çalıştırır. İlk iki rank yukarıdaki maliyetleri, ek rank'lar K başına 60 ns ve eşle aynı ağ maliyetlerini kullanır. Blok genişliği iki rank için 2, diğer gruplar için 1'dir.
+`tests/integration/c2-restart.sh --weighted` beş Linux süreciyle altı gerçek GGML ve TCP koşusu çalıştırır. İlk iki rank yukarıdaki maliyetleri, ek rank'lar K başına 60 ns ve eşle aynı ağ maliyetlerini kullanır. Blok genişliği iki rank için 2, diğer gruplar için 1'dir.
 
 | Rank | Eşit K | Ağırlıklı K | F64'e göre en büyük mutlak hata |
 |---:|---|---|---:|

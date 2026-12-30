@@ -14,10 +14,10 @@ Test geçici PostgreSQL, etcd, C2 ve iki ayrı Linux worker kullanır. Her worke
 
 ## Mevcut kümede çalıştırma
 
-İki güncel worker'ın Ready ve `theta.matmul.v1` yetenekli olduğunu doğrula. Merkez worker'ın `WORKER_QUIC_ADDR` adresini kullan. İki kimlik farklı olmalı. Diğer bağlı cihazlar işlemin dışında kalır.
+İki güncel worker'ın Ready ve `theta.matmul.v1` yetenekli olduğunu doğrula. Merkez worker'ın `WORKER_TCP_ADDR` adresini kullan. İki kimlik farklı olmalı. Diğer bağlı cihazlar işlemin dışında kalır.
 
 1. Panelde **Koşu yönetimi → Dağıtık matris çarpımı** seç.
-2. PC worker, QUIC adresi ve ikinci worker'ı seç. **Plan hazırla** ile katılımcıları sabitle.
+2. PC worker, TCP adresi ve ikinci worker'ı seç. **Plan hazırla** ile katılımcıları sabitle.
 3. Prepared durumunda **Başlat** düğmesine bas. 60 saniyelik süre hazırlıkta başlar.
 4. Sonuçta çıktı boyutunu, mutlak hatayı ve rank başına tamponları kontrol et. Geçmişte işlem F32 MatMul olarak görünür.
 
