@@ -17,7 +17,7 @@ Birden çok ağ varsa ilk PC’nin LAN adresini açıkça ver. Örneğin `./thet
 - `./theta nodes` ile kayıtlı cihazların durumunu gör.
 - İsteğe bağlı panel http://127.0.0.1:18081 adresinde. Operatör anahtarı var/operator dosyasında.
 - Ctrl+C ile yerel worker ve C2 kapanır. `./theta deps-stop` yerel PostgreSQL ve etcd'yi verileri silmeden durdurur.
-- Sunucuya doğru yalnızca güvenilen LAN üzerinde TCP 18443 (eşleştirme), TCP 18444 (üyelik) ve UDP 19444 (merkez worker) erişimi gerekir. Panel, veritabanı ve etcd yerel kalır.
+- Sunucuya doğru yalnızca güvenilen LAN üzerinde TCP 18443 (eşleştirme), TCP 18444 (üyelik) ve TCP 19444 (merkez worker) erişimi gerekir. Panel, veritabanı ve etcd yerel kalır.
 - var/ altındaki anahtarları ve parolaları kimseye gönderme. Paket güncellemesinde var/ dizinini koru. Her cihaz için ayrı bir davet üret. Aynı anda bir cihaz ekle.
 
 ## İkinci Linux PC
@@ -130,7 +130,7 @@ Aşağıdaki örnekte IP adresini PC’nin LAN adresiyle, SERI_A değerini `adb 
 ./theta up 192.168.1.20 --model /yol/model.gguf --backend cuda:0 --android SERI_A --android-backend vulkan
 ```
 
-En fazla üç telefon için `--android` seçeneğini tekrarla. Bu deney APK'dan bağımsızdır. ADB, her telefonun geçici dizinine ARM64 hesaplama programını, planı, o telefona ait ağırlık parçalarını ve deney kimliğini taşır. Süreç başlatma ve istek girdileri USB üzerinden gider. Süreçler arası tensorlar ve token onayları mTLS korumalı QUIC ile LAN üzerinden taşınır. PC’deki dinamik UDP portunun telefonlardan erişilebilir olması gerekir. USB'yi çalışma boyunca bağlı tut. Normal kapanışta dosyalar silinir. Kablo koparsa terminalde bildirilen geçici dizini kontrol et.
+En fazla üç telefon için `--android` seçeneğini tekrarla. Bu deney APK'dan bağımsızdır. ADB, her telefonun geçici dizinine ARM64 hesaplama programını, planı, o telefona ait ağırlık parçalarını ve deney kimliğini taşır. Süreç başlatma ve istek girdileri USB üzerinden gider. Süreçler arası tensorlar ve token onayları mTLS korumalı TCP ile LAN üzerinden taşınır. PC’deki dinamik TCP portunun telefonlardan erişilebilir olması gerekir. USB'yi çalışma boyunca bağlı tut. Normal kapanışta dosyalar silinir. Kablo koparsa terminalde bildirilen geçici dizini kontrol et.
 
 APK ile katılan worker’lar matris, Reduce ve All-Reduce görevlerini alır. Panelden kayıtlı telefonların tamamı otomatik olarak model grubuna girmez. Android GPU’nun fiziksel kabulü bekliyor.
 
@@ -161,12 +161,13 @@ Linux PC ve tek Android için USB internet paylaşımı zaten açıksa güncel s
   --tensor-sync ffn --activation auto --backends vulkan,vulkan
 ```
 
-`--usb-tether` telefon ayarlarını değiştirmez. Android'de rndis, usb veya ncm ve PC'de rndis_host, cdc_ncm veya cdc_ether aranır. Tek bir eşleşme ve her iki yönde doğrudan rota gerekir. QUIC seçilen IP adreslerine bağlanır. Doğrulama başarısızsa işlem durur. ADB kurulum ve süreç yönetimi için kullanılmaya devam eder.
+`--usb-tether` telefon ayarlarını değiştirmez. Android'de rndis, usb veya ncm ve PC'de rndis_host, cdc_ncm veya cdc_ether aranır. Her telefon için benzersiz bir eşleşme ve her iki yönde doğrudan rota gerekir. [Çoklu telefon, aktarıcı ve kurtarma](tcp-usb.md) seçenekleri de kullanılabilir. TCP seçilen IP adreslerine bağlanır. Doğrulama başarısızsa işlem durur. ADB kurulum ve süreç yönetimi için kullanılmaya devam eder.
 
 ### Toplama ve aktarım seçenekleri
 
 - `--tensor-sync auto` varsayılandır. Yüzde belirtilmemişse ve iki bellek bütçesi yeterliyse her iki rank tüm attention hesabını yapar ve tüm KV geçmişini tutar. Yalnız FFN katkıları paylaşılır. Aksi halde attention da bölünür.
 - `--tensor-sync ffn` yerel attention gerektirir. TinyLlama için konum başına 22 toplama yapılır. `--tensor-percent` bu kipte yalnız FFN payını belirler. `--tensor-sync full` klasik 44 toplamayı korur. Farklı GPU'larda yerel attention sonuçları yuvarlama nedeniyle ayrışabilir. Seçilen planı `profile[].replicated_attention` gösterir.
+- `--tensor --tensor-sync head --activation fp32 --window 1` tüm decoder katmanlarını ve KV önbelleğini ilk cihazda tutar. İki GPU son aktivasyondan kendi sözlük satırlarının en yüksek skorunu paralel hesaplar. `head_cut` ilk cihaza ayrılan satır sayısıdır. Varsayılan pay cihaz profilleri ve bellek bütçesinden gelir. `--tensor-percent 90` ilk cihaza satırların yaklaşık %90’ını verir. Her parça en az iki satır gerektirir. Bu kip iki güncel bağımsız worker kullanır, tek satırla çalışır ve spekülatif üretimi desteklemez.
 - `--tensor-sync layers` katmanları iki ardışık gruba ayırır. Tek dizinin gecikmesini azaltmak için tahmini toplam işlem süresini en aza indiren, her iki cihaza da sığan bir kesim seçer. Çıktıda `layers` sınırları gösterir. Örneğin `[0, 21, 22]` ilk 21 katmanı PC'ye ve son katmanı telefona verir. Katman içi toplama yoktur.
 - `--tensor-sync adaptive` yerel attention ve FFN paylaşımını katman gruplarıyla karşılaştırır. İki seçenek de `--tensor` gerektirir ve elle belirtilen pay, sözlük bölme veya parçalı toplama seçenekleriyle birlikte kullanılamaz. Katman grubu seçildiğinde worker'lar pipeline kipine geçer. Plan oturum açılırken seçilir.
 - `--activation fp32` varsayılandır. Tensor ve pipeline için `auto` blok başına %0,5 göreli L2 hata sınırıyla INT8, FP16, BF16 veya FP32 seçer. `int8`, `fp16` ve `bf16` tek bir sıkıştırma biçimini dener. Temsil edilemeyen blok FP32 kalır. Sıkıştırma ek kopya ve hesaplama gerektirir, token seçimini değiştirebilir. `profile[].activation_tx.bytes` gönderilen yükü, `fp32_bytes` aynı verinin FP32 boyutunu verir. Ağ başlıkları hariçtir.
@@ -198,7 +199,7 @@ Rank profilinde `peak_lanes` aynı anda yürütülmek üzere kuyruğa alınan ve
 
 ### Bağımsız Vulkan pipeline pencereleri
 
-`--pipeline-depth` aynı turdaki bağımsız pencere sayısını 1–4 arasında sınırlar. Uyumlu Vulkan pipeline grubunda varsayılan 4'tür. `--pipeline-depth 1` tek pencereye döner. `--window 2 --pipeline-depth 3` ile altı, `--window 4 --pipeline-depth 4` ile en fazla 16 bağımsız dizi aynı tura girebilir. Ortak bağlam bütçesi geçerlidir. Az sayıda dizi varsa pencere başına satır sayısı azalır. Derinliği düşürmek daha fazla satırı tek GPU gönderiminde toplayabilir.
+`--pipeline-depth` aynı turdaki bağımsız pencere sayısını 1–4 arasında sınırlar. Uyumlu Vulkan pipeline grubunda varsayılan 4'tür. Sabit birden fazla istekle çalışan Vulkan `layers` ve katman gruplarına geçen `adaptive` kiplerinde varsayılan derinlik iki dizi başına bir pencere olacak şekilde en fazla dört seçilir. Dört dizide `--window 4 --pipeline-depth 2` iki çift oluşturur. `aggregate_tps` tüm dizilerin toplam üretimidir. Tek dizinin üretim hızını karşılaştırırken tek istekle `decode_tps` kullan. `--pipeline-depth 1` tek pencereye döner. `--window 2 --pipeline-depth 3` ile altı, `--window 4 --pipeline-depth 4` ile en fazla 16 bağımsız dizi aynı tura girebilir. Ortak bağlam bütçesi geçerlidir. Az sayıda dizi varsa pencere başına satır sayısı azalır. Derinliği düşürmek daha fazla satırı tek GPU gönderiminde toplayabilir.
 
 İki rank veya doğrudan bağlı üç ya da dört rank gerekir. Tüm ranklar istenen genişliği `pipeline_rows` ile bildirmelidir. Eski worker, tensor, hibrit, taslak doğrulama, tek satırlık pencere veya termal kısıt durumunda tek pencere kullanılır. Aynı dizinin ardışık prefill konumları birden çok pencereye dağıtılmaz. Açıkça seçilen `--prefill-chunk` korunur.
 
@@ -242,16 +243,16 @@ Vulkan sürücüsü `MAPPABLE_PRIMARY_BUFFERS` desteklediğinde, kalıcı aktiva
 
 İlk rank giriş vektörlerini doğrudan eşlenen belleğe açar. Sonraki ranklar `receive_into()` ile aynı tamponu doldurur. Tüm parçalar ve akış sonu doğrulanınca CPU eşlemesi kapatılır. GPU işi tamamlandıktan sonra gönderici, çıktıyı ayrı bir CPU vektörüne kopyalamadan okur. Son gönderim ve yeniden iletim referansı bırakılana kadar yuva yeniden verilmez. Havuz, dört yuvanın tümü için bellek bütçesi gerektirir. Eşleme desteği yoksa aktarım için mevcut kopyalı yol kullanılır.
 
-`profile[].gpu_shared_slots` sırasıyla dört yuvanın kaç defa ayrıldığını gösterir. `gpu_shared_rx` ve `gpu_shared_tx`, doğrudan eşlenmiş tamponlardan geçen aktivasyon satırlarını sayar. İlk rankın son token seçimi için CPU'ya aldığı satırlar bu sayaçlara girmez. QUIC ve işletim sistemi ağ tamponları ayrı kalır. Bu özellik RDMA sağlamaz.
+`profile[].gpu_shared_slots` sırasıyla dört yuvanın kaç defa ayrıldığını gösterir. `gpu_shared_rx` ve `gpu_shared_tx`, doğrudan eşlenmiş tamponlardan geçen aktivasyon satırlarını sayar. İlk rankın son token seçimi için CPU'ya aldığı satırlar bu sayaçlara girmez. TCP ve işletim sistemi ağ tamponları ayrı kalır. Bu özellik RDMA sağlamaz.
 
-### Android donanım tamponları ve Quinn
+### Android donanım tamponları ve TCP
 
 Android'de dört yuva için önce `AHardwareBuffer` BLOB içe aktarımı denenir. Sürücü Vulkan 1.1, Android harici bellek uzantısı, CPU erişimli GPU veri tamponu ve tutarlı, CPU'ya eşlenebilir bir bellek türü sağlamalıdır. İşletim sisteminde `AHardwareBuffer_isSupported` bulunmalı ve istenen kullanım birleşimini kabul etmelidir. Dört içe aktarımdan biri başarısız olursa havuz standart Vulkan tamponlarına döner. Donanım tamponu stage işlemi içinde kalır. GPU yazımlarını CPU'ya görünür kılan bariyer ve GPU tamamlanma bildirimi okumadan önce uygulanır. [Vulkan bellek kuralları](https://docs.vulkan.org/spec/latest/chapters/memory.html#memory-external-android-hardware-buffer)
 
-Little-endian cihazlarda eşlenen pipeline çıktısının sahibi `Bytes` nesnesine aktarılır. Satırlar ve bloklar aynı belleğe referans verir. Quinn'in son referansı bırakması yuvayı serbest bırakır. Dört yuva doluysa stage boş yuva için en fazla 30 saniye bekler. İleti başlıkları, parça boyutları ve alıcı doğrulaması değişmez. Bu yol şifreleme ve ağ yığını içindeki kopyaları kapsamaz.
+Little-endian cihazlarda eşlenen pipeline çıktısının sahibi `Bytes` nesnesine aktarılır. Satırlar ve bloklar aynı belleğe referans verir. TLS yazımı tamamlanıp son referans bırakıldığında yuva serbest kalır. Dört yuva doluysa stage boş yuva için en fazla 30 saniye bekler. İleti başlıkları, parça boyutları ve alıcı doğrulaması değişmez. Bu yol şifreleme ve ağ yığını içindeki kopyaları kapsamaz.
 
 - `profile[].gpu_ahb_windows` Android donanım tamponu kullanan pencere sayısıdır. Standart Vulkan yolunda sıfırdır.
-- `profile[].quinn_owned_tx` sahipliği Quinn'e aktarılan aktivasyon satırlarını sayar. Tek cihazda ranklar arası gönderim yoksa sıfırdır.
+- `profile[].tcp_owned_tx` sahipliği taşıma katmanına aktarılan aktivasyon satırlarını sayar. Tek cihazda ranklar arası gönderim yoksa sıfırdır.
 
 Gerçek cihaz testi için `THETA_STAGE_BIN`, `THETA_ARM_STAGE`, `THETA_AHB_SERIAL` ve `THETA_AHB_HUB` değişkenlerini yerel olarak tanımla. Son değer PC'nin LAN IPv4 adresidir. `PYTHONPATH=tests python3 -m unittest test_native_model.Native.test_android_hardware_buffer_pipeline` sabit yerleşimli küçük bir modelle çalışır. AHB yerine standart Vulkan kullanılırsa test bunu bildirir.
 
@@ -277,6 +278,14 @@ Bir rank kalıcı ısınma bildirirse denetleyici **sonraki istek** için tüm r
 Üst düzey `thermal` alanında `requested`, `effective`, kararı veren `limited_ranks`, sıradaki karar için `next_limited_ranks` ve karar süresi `decision_ns` bulunur. `decode_quarters` ana dizide ilk token sonrasındaki aralıkların ilk ve son çeyreğini karşılaştırır. Dört aralıktan kısa yanıtta değer boştur. Bu süreler eşzamanlı diğer işlerin beklemesini içerebilir.
 
 Rank başına `profile[].thermal` içindeki `first` ve `last` sensör örnekleridir. `gpu_mc` ve `battery_mc` milisantigrat derece, `gpu_hz` hertz cinsindendir. `missing` okunamayan alanları belirtir. `first_quarter_ns` ve `last_quarter_ns` yerel hesap ve GPU bekleme sayaçlarının konum başına ortalamasıdır. Aktarım ve token onayı bu karara dahil edilmez. Linux üzerinde tek bir AMD GPU sensör dizini bulunursa `amdgpu` okunur. Android uygulaması özel bir dosyadan sistem durumunu ve batarya verilerini, bağımsız Android stage ise yerel sistem servislerinden erişebildiği bilgileri alır.
+
+## Asenkron GPU profili ve donanım kalibrasyonu
+
+`./theta model run` komutunda `--profile-position N` ilk dizinin sıfırdan başlayan N konumunu içeren pencereyi izler. DAG, kalıcı decoder, tensor zinciri ve GPU toplaması etkin kalır. Sonuç her rankın `operator_profile` alanındadır. `--trace-position` seri kritik yol incelemesi içindir. İki izleme seçeneğinden birini kullan.
+
+- `--cost-table /tmp/theta-costs.sqlite` yerel tabloyu açar. İzleme açıksa başarılı isteğin ölçümleri aynı işlemde yazılır. İzleme kapalıyken tablo yalnızca yerleşim kararına veri sağlar. Elle verilen `--profile` ile birlikte kullanılmaz.
+- `--cost-phase decode --cost-context 128 --cost-rows 1` yerleşim için hedef iş yükünü seçer. Varsayılanlar decode, ayrılan bağlam ve tek satırdır. Prefill için `--cost-phase prefill` kullan. Kaydın fazı gerçek yürütmeden gelir.
+- Tablo yeni grup kurulurken okunur. Çalışan grubun ağırlık dağılımı istek ortasında değişmez. `layer_costs`, `cost_sources` ve `stale_costs` alanları kullanılan ölçümleri ve sürüm uyuşmazlıklarını gösterir. Ölçüm dosyalarını depo dışında tut.
 
 ## AHTP ölçümleri
 
@@ -313,3 +322,23 @@ Stage, paketli Q/K/V ve çıktı matrisleri tekil GPU yuvalarına sığdığınd
 Bu yolda `gpu_attention_host` bir attention zincirini gösterir. Tek parçalı paketli sözcük projeksiyonunda `gpu_greedy_host` yalnızca seçilen kimliği geri okur. Eşit skorda küçük token kimliği seçilir. Parçalı sözcük tablosunda seçim host üzerinde devam eder. Desteklenmeyen attention şekillerinde ilk konumdan itibaren eski yol kullanılır. Aktif KV geçmişi hata durumunda sessizce değiştirilemez. Kalıcı zincir dışında RMSNorm CPU üzerinde çalışır. Uyumlu tensor projeksiyonlarında GPU toplaması residual işlemini de içerir.
 
 Fiziksel Vulkan adaptöründe `cargo test --locked -p infer-vulkan --lib -- --ignored` komutu GQA, taslak geri alma ve eşit skorda seçim davranışını sınar.
+
+### B3 ve B4 ile otomatik yerleşim
+
+`model run` veya `model serve` komutuna `--optimize` ekleyin. Varsayılan davranış korunur. Tek cihaz, ardışık katmanlar, tam TP ve yerel attention ile bölünen FFN aynı profil üzerinden karşılaştırılır. `--tensor --tensor-sync full` ve `--tensor --tensor-sync ffn` ilgili modu zorunlu tutar. Elle sabitlenmiş kesimler, hibrit, ayrı sözlük ve bloklu toplama seçenekleriyle birlikte otomatik seçim kullanılamaz.
+
+`--profile` her fiziksel rank için bir JSON nesnesi içeren liste okur. Örnekte yönlü bağlantının 2048 baytlık decode aktarımı için süreler nanosaniyedir.
+
+```json
+[
+  {"ns": 400000, "route": "pc-1", "migration_ns": 90000000,
+   "links": {"1": {"route": ["pc-1", "usb-1"], "decode": {"2048": {"encode": 500, "copy": 0, "wire": 65000, "decode": 600}}}}},
+  {"ns": 550000, "route": "usb-1", "network_ns": 130000, "bytes_per_s": 300000000}
+]
+```
+
+`ns` katman süresidir. `budget` ve `reserve_bytes` bayt cinsindendir. `embedding_ns`, `logits_ns`, `selection_ns` ek maliyetlerdir. Bir cihazı çıkarmak için `unavailable` değerini true yapın. Rota değişiminde `route` kimliğini yenileyin. Eşleşmeyen bağlantı gözlemi yerine yarım RTT ve bant genişliği tahmini kullanılır. Profili atomik dosya değişimiyle yenileyin. Alternatif olarak B2 operatör gözlemlerini `--cost-table` ile kullanın.
+
+Başlangıçta `placement.candidates` maliyet ve bellek dökümünü verir. Her istekte `placement.action`, `generation`, `selected` ve `excluded` alanlarını inceleyin. `--placement-history DOSYA.sqlite` aynı iş yükünün karşılaştırılabilir decode gözlemlerini saklar. Tek plan varsa `regret_ns` ve `regret_pct` null kalır. Varsayılan geçiş maliyeti son grup hazırlama süresidir. Kazanç bu maliyeti geçmiyorsa geçerli yerleşim korunur.
+
+Kopya adaylarını listelemek için depo kökünde `python3 scripts/audit_copies.py` çalıştırılabilir. Liste statik çağrı noktalarını içerir. Gerçek veri hareketi için operatör profilindeki `copy_bytes`, `host_copy_bytes`, `readback_bytes`, `write_bytes` ve eşleme sayaçlarını ayrı değerlendirin.

@@ -1,8 +1,50 @@
 # P1 — Asynchronous Heterogeneous Runtime
 
+
+## C0–C14 · Kalıcı hesaplama ve bellek
+
+Öncelik tek istekte token başına hesaplama maliyetini azaltmaktır. CPU hesaplaması native süreçte, CUDA ve Vulkan çekirdekleri GPU’da yürütülür. C0 envanteri işletim sistemi ve sürücüye geçişleri, GPU ile CPU arasındaki aktarımları, tahsisleri ve bağımlılık beklemelerini ayrı izler. Geliştirme doğrulaması bilinen token dizileri, iptal, yeniden kullanım ve kaynak sahipliğini kapsar.
+
+| Aşama | Tasarım ve uygulama | Kabul |
+| --- | --- | --- |
+| C0 | CPU için attention çalışma belleği, RMSNorm, projeksiyon ve SwiGLU. CUDA için eşleme, geçici çıktı, launch ve bekleme. Vulkan için komut kodlama, KV tablo güncelleme, map ve tamamlanma. Ortak DAG için kuyruk, tahsis ve uyandırma. | [Operatör profili](../../crates/inference/examples/stage/capture.rs) host kopyasını, haritalanan baytları ve GPU beklemesini ayrı gösterir. |
+| C1 | [Stage](../../crates/inference/examples/stage/main.rs) model yüklemesinden sonra kalıcı CPU ve GPU gönderim işçilerini açar. Bağımsız logits aynı işçileri kullanır. | İkinci istek yeni hesaplama işçisi kurmadan yürür. |
+| C2 | [CPU çalışma belleği](../../crates/inference/examples/stage/math.rs) attention skorlarını, birleştirilmiş head çıktısını, RMSNorm ve SwiGLU yuvalarını yeniden kullanır. | Bağlam uzarken skor uzunluğu değişir ve eski değerler yeni hesaba karışmaz. |
+| C3 | [DAG](../../crates/inference/examples/stage/dag.rs) bağımlılık sayaçlarını ve hazır düğüm kuyruğunu, stage aktarım satırlarını tekrar kullanır. Uçuşta bağımlılık başına sabit yuva kullanılır. | Tahsis daraltması yürütme ve scratch yolunu kapsar. Dönen projeksiyonlar, istek ve yanıt sahipliği, bazı GPU kayıtları ve ölçüm çıktıları kendi belleklerini kullanır. |
+| C4 | [CUDA staging](../../backends/cuda/src/driver/mapped.rs) sabit adresli eşlenmiş giriş, yardımcı giriş ve çıkış belleğini aygıt açılışında ayırır. | Her çağrı aynı belleği kullanır. Eşleme alınamazsa kalıcı aygıt tamponlarıyla aktarım devam eder. Host staging kopyaları rapora yazılır. |
+| C5 | CUDA gate/up ve down ara sonucu aygıt belleğinde kalır. Vulkan uyumlu katmanlar, KV ve tensor aktivasyon zincirini sürdürür. | Ara FFN sonucu host belleğine alınmaz. CUDA attention’ın genel amaçlı host yolu korunur. |
+| C6 | CUDA 12 ve üstünde sabit adresli FFN zincirleri ilk uygun çağrıda yakalanır. Önbellek 512 kayıtla sınırlıdır. | Sonraki girdide aynı grafik yeni değerleri üretir. Profilli çağrı iki çekirdeği ayrı ölçer. Grafik desteği yoksa doğrudan launch kullanılır. |
+| C7 | [Vulkan attention](../../backends/vulkan/src/attention.rs) KV bağları ve sabit metadata’yı tekrar kullanır. İlk 16 konumdan sonra position ve yeni fiziksel sayfa girdisi güncellenir. | Kuyruk sırası ve rollback doğrulanır. wgpu gönderimi için komut kodlayıcı her submission’da yeniden oluşturulur. |
+| C8 | DAG hesaplama, kabul, reduction ve logits için önceden ayrılmış türlendirilmiş görev ve sonuç yuvalarını kullanır. | Kuyruk doluyken yeni yuva açılmaz. İptal edilmiş çalışan iş yuvası tamamlanana kadar ayrılmış kalır. |
+| C9 | Tek DAG sahibi bağımlılık sayaçlarını günceller. İşçi tamamlanmaları sabit yuvalardan atomik uyandırma ile yayınlanır. | Yalnız tüm önkoşulları biten düğüm yürür. Ağ sırası ve aynı sequence’in KV sırası korunur. |
+| C10 | CUDA stream genelinde beklemek yerine yeniden kullanılan iş bitiş olayını bekler. [Vulkan](../../backends/vulkan/src/pool.rs) tamamlanma hazırsa ikinci sürücü beklemesini atlar. | CPU koordinatörü hesaplama sonucu beklerken başka hazır bağımlılıkları ve soketleri işler. DMA ve GPU sahipliği gerçek tamamlanmaya kadar sürer. |
+| C11 | Sürekli iş gelen işçiler uygun masaüstü ortamında kısa süre yoklama yapar, ardından kuyruğa uyur. [Android affinity](../../crates/inference/examples/stage/affinity.rs) izinli çekirdek maskesini ve kapasiteyi kullanır. | Android’de aktif yoklama kapalıdır. Çekirdek kapasitesi veya izin bilinmiyorsa maskeye müdahale edilmez. |
+| C12 | CPU gate/up projeksiyonları satır bazında SwiGLU ara çıktısına birleştirilir. CUDA ve Vulkan FFN zinciri ayrı host gidiş gelişleri olmadan yürür. | Karışık dense ve quantized satırlar aynı çarpım sırasını korur. |
+| C13 | [Termal örnekleme](../../crates/inference/examples/stage/thermal.rs) kalıcı işçi ile yürür. Android OS termal durumu güncel ve normalse uygun işçiler hızlı çekirdekleri seçer. | Isı yükseldiğinde veya veri eskidiğinde sonraki işte ilk maske geri yüklenir. İstekler arası yerleşim politikası mevcut termal raporu kullanır. |
+| C14 | CPU aktivasyonu [TCP](../../crates/transport/src/matrix.rs) yazımına ödünç verilir ve aynı satır tekrar kullanılabilir. GPU lease’i yazım sonuna kadar yaşar. Reduction RX ve TX bağımsız ilerler. | Başarısız veya iptal edilmiş aktarım kısmi sonucu yayınlamaz. |
+
+GPU Graph, eşleme ve affinity donanıma ve sürücüye bağlıdır. Android cihaz üstü termal ve AHardwareBuffer kontrolleri fiziksel cihaz gerektirir. Tamamen tahsissiz decode ve tüm backend’lerde GPU üzerinde eksiksiz decoder residency, ayrı kabul koşullarıdır.
+
+## T0–T10 · TCP ve USB geçişi
+
+Tek isteğin kesinleşen token/s değeri önceliklidir. [Çalıştırma ve kabul koşulları](../tcp-usb.md) bu geçişteki destek sınırlarını açıklar. Geçiş öncesi çalışma ağacı `2edf7b9329cf1af5580737972dad89505322e35a` tabanlıydı ve kaydedilmemiş değişiklikler içeriyordu. Bu kimlik tek başına bir performans referansı sağlamaz.
+
+| İş | Uygulama | Kontrol |
+| --- | --- | --- |
+| T0 | [Kayıt karşılaştırması](../../theta_model/transport_metrics.py) | Aynı yük ve rota, eksik veri, örtüşen bekleme |
+| T1 | [USB yolları ve aktarıcı](../../theta_model/usb.py), [bağımsız telefon paketleri](../../theta_model/pair.py) | Birden çok adres, ters rota, yalnız aktarım yapan PC |
+| T2–T3 | [TCP ve mTLS](../../crates/transport/src/tcp.rs) | Her iki bağlantıda kimlik, sürüm, sıra ve uzunluk |
+| T4–T5 | [Matris ve eşlenmiş tamponlar](../../crates/transport/src/matrix.rs) | Dilimli yazım, yerinde alım, CPU, CUDA ve Vulkan |
+| T6 | [Toplama](../../crates/transport/src/collective.rs) | Çift yönlü iki rank, üç ve dört rankta FP32 yıldız, pencere onayı |
+| T7 | [Yerleşim](../../theta_model/placement.py) | Cihaz ve oran kısıtları, bellek ve taşıma maliyeti |
+| T8 | [Kurtarma](../../theta_model/recovery.py) | Yeni oturumda onaylı önekten tekrar hesaplama |
+| T9–T10 | [Taşıma testleri](../../crates/transport/src/tests.rs), [yerel süreç testleri](../../tests/test_tcp.py) | Önceki protokolü kaldır, geçersiz oturumu reddet, donanım sonuçlarını ayır |
+
 [Genel P1 planı](P1.md) · [P0-C çıkarım motoru](P0-C.md) · [Çalıştırma kılavuzu](../quick-start.md) · [Karar kayıtları](../adr/README.md)
 
 **Durum** — Vulkan için DAG üzerinde karışık kuantizasyonlu kalıcı aktivasyon zinciri, dört yuvalı paylaşım ve Android donanım tamponları koşullu olarak kullanılabiliyor. Bu belgede sıfır kopya için kullanılan P0–P2 adları geliştirme adımlarını belirtir. Yol haritasındaki renkler önceliği gösterir. İşlevsel doğrulama ile [performans kabulü](../quick-start.md#ahtp-ölçümleri) ayrı izlenir.
+
+**Güncel tasarım** — [K grubunda](#13-k--iki-android-cihazda-asenkron-tensor-paralelliği) iki telefonda asimetrik FFN, GPU toplama, asenkron aktarım ve doğrulanabilir sıfır kopya hedefleniyor. NPU henüz etkin değil.
 
 **Fiziksel doğrulama** — [USB-C üzerinden iki GPU](#usb-c-ile-iki-gpu) ile H5 adaptif aktarım, H6 kablolu rota ve J11 GPU toplaması birlikte çalıştı. TinyLlama için yerel attention, konum başına karşılıklı toplama sayısını 44'ten 22'ye düşürdü. Token seçimi ve onay trafiği ayrıca sürüyor.
 
@@ -15,81 +57,113 @@
 | Büyük model | Çalıştırılabilen model ve bağlam boyutu | Bellek bütçesi, kararlılık, kabul edilebilir gecikme |
 | Uzun oturum | Isınma sonrasındaki sürekli üretim hızı | Termal sınırlar, ölçülebiliyorsa joule/token |
 
-**Kapsam** — A–F gruplarındaki 24 çalışma, G grubunda 10 GPU, H grubunda 8 iletişim, I grubunda 7 prefill/decode ve J grubunda 16 bellek yönetimi çalışmasıyla genişletildi. G1 ve I1, A1 sonrasında, H6 ise A3 sonrasında başlayabilir. Deney sonuçları uygulama sırasını belirler.
+**Kapsam** — İlk 65 iş, K grubundaki yedi iş ve [EXO incelemesinden](#exo-incelemesi) gelen beş iş önceki 77 kaydı oluşturur. [M grubunun](#14-m--düşük-gecikmeli-iletişim-ve-senkronizasyon) 14 maddesinden beşi yeni, dokuzu mevcut işlerin kapsamındadır. Toplam 82 bağımsız kabul kaydı vardır.
+
+## İlerleme ve açık işler
+
+Bu sayım çalışma ağacındaki uygulama ve test kapsamına dayanır. Ana yolun çalıştığını kodla birlikte test veya cihaz kaydı da gösteriyorsa işi **İşlevsel** olarak sınıflandırdık. Temel bileşeni bulunan ancak kapsamı ya da doğrulaması eksik işleri **Kısmi**, doğrudan uygulama veya hedef deney için kanıt bulamadığımız işleri **Bekliyor** olarak işaretledik. Her kabul kaydı bir kez sayılır. M tablosunda başka bir kayda bağlanan satırlar o kaydın durumunu izler. Kısmi işlere yüzdelik kredi verilmez. Süre, efor ve performans kabulü bu oranlardan çıkarılamaz. Öncelik renkleri durumdan bağımsızdır.
+
+| Kapsam | İşlevsel | Kısmi | Bekliyor | Açık toplam | İşlevsel pay |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| İlk kapsam (65) | 24 | 26 | 15 | 41 | %36,9 |
+| K grubu (7) | 0 | 2 | 5 | 7 | %0,0 |
+| EXO sonrası eklenenler (5) | 0 | 0 | 5 | 5 | %0,0 |
+| M grubunun bağımsız işleri (5) | 0 | 0 | 5 | 5 | %0,0 |
+| Tüm plan (82) | 24 | 28 | 30 | 58 | %29,3 |
+
+| Alan | Kanıt ve en önemli açık |
+| --- | --- |
+| A–B | [İz analizi](../../tests/test_ahtp.py) ve [dilim planlama](../../theta_model/plan.py) var. [Yerleşim testleri](../../tests/test_placement.py) seçim kaybını, eş elemeyi ve geri dönüşü kapsar. İki telefonun fiziksel ölçümleri açık. |
+| C–E | [DAG](../../crates/inference/examples/stage/dag.rs), [taşıma](../../crates/transport/src/matrix.rs) ve [entegrasyon testleri](../../tests/test_native_model.py) hazır iş, pencere onayı, seçim ve batch yollarını kapsar. C4–C5 performans kabulü, kopma sonrası teslim ve KV parçalanması açık. |
+| F | F1 varsayılan kapalı. F1–F3 beklemede. F4 kapsamında yalnız M11’in taslak model ve toplu doğrulama işi aktif sıraya alındı. |
+| G–H | [Vulkan testleri](../../backends/vulkan/src/attention.rs) ve [USB rota denetimleri](../../tests/test_usb.py) mevcut. İki rank [SUM sözleşmesi](../../crates/transport/src/collective.rs) yerel olarak doğrulandı. Uzun bağlam, algoritma ve fiziksel ağ karşılaştırmaları açık. |
+| I–J | [Paketli projeksiyonlar](../../backends/vulkan/src/packed.wgsl), [sayfalı KV](../../backends/vulkan/src/pages.rs) ve [Android bütçe testleri](../../apps/mobile/test/MemoryLedgerTest.kt) mevcut. Aşama geçişi, ortak tahsis, kopya dökümü ve cihazda baskı deneyi açık. |
+| K | K1 blok paylaşımını B grubundan devralır. K2 erken RX ile başladı. GPU–NPU ortak bellek, NPU yürütmesi ve iki telefon kabulü henüz yok. |
+
+**Önceki sayımla karşılaştırma** — B3 ve B4 yerel doğruluk testleriyle işlevsel duruma geçti. M grubunda henüz kapanmış bağımsız iş yok.
+
+**Ölçüm ayrımı** — `head` sonucunu tam tensor performansı olarak kullanma. `layers` ile çoklu istek toplamını tek dizi decode hızıyla kıyaslama. Yeni komut gruplamasının etkisini ayırmak için aynı derlemenin tek cihaz yolunu kullan. Kayıtlar depo dışında tutulur.
 
 ## 1. Yol haritası
 
-🔴 İlk uygulama önceliği · 🟠 Ölçüm ve altyapı hazır olduğunda · 🟡 Temel yol kararlı olduğunda
+🔴 P0 · Kritik yol ve doğruluk — 🟠 P1 · Altyapı hazır olduğunda — 🟡 P2 · Donanıma bağlı veya ileri araştırma
+
+Aktif geliştirme sırasını [teslim tablosu](#15-teslim-sırası-ve-kabul-kaydı) belirler. Aynı öncelikteki işler bağımlılıklarına göre ilerler. Sıfır kopya zincirindeki P0–P2 adları ayrı bir aşamalandırmadır.
 
 Bağımlılıklar ilk doğrulama için gereken çıktıları gösterir. Harf sırası takvim sırası değildir. Örneğin E1 için D serisinin bitmesi gerekmez.
 
-| Aşama | Geliştirme | Öncelik | Girdi | Tamamlanma kanıtı |
-| --- | --- | --- | --- | --- |
-| P1-A1 | Operatör seviyesinde profiling | 🔴 | Mevcut motor | Tek tokenın CPU, GPU ve ağ olayları eşleştirilir. İzleme ek maliyeti ölçülür |
-| P1-A2 | Tek telefon ve tek tablet benchmarkları | 🔴 | A1 | Aynı model ve istemde tek cihazlar, pipeline ve iki tensor planı karşılaştırılır |
-| P1-A3 | Ağ ve senkronizasyon mikro benchmarkları | 🔴 | A1 | Hesaplamasız aktarım ve gecikme enjeksiyonu eş beklemesini ayırır |
-| P1-A4 | Kritik yol analizi | 🔴 | A2, A3 | Yavaş tokenı belirleyen bağımlılık, rank, katman ve açıklanamayan süre bulunur |
-| P1-B1 | Attention ve FFN bağımsız sharding | 🔴 | A2 | Farklı paylarda matris kapsamı, KV sahipliği ve çıktı eşleşmesi doğrulanır |
-| P1-B2 | Donanım performans kalibrasyonu | 🔴 | A1, A3 | Operatör, dilim genişliği, bağlam ve batch için maliyet tablosu çıkarılır |
-| P1-B3 | Otomatik partition optimizer | 🔴 | A4, B1, B2 | Seçilen planın tahmin hatası ve ölçülen en iyi plana göre kaybı raporlanır |
-| P1-B4 | Dinamik worker grup seçimi | 🔴 | B3 | Yavaş veya belleği yetersiz cihazın dışarıda bırakıldığı test edilir |
-| P1-C1 | DAG tabanlı execution engine | 🔴 | A4 | Rastgele tamamlanma sırasında bağımlılıklar ve referans çıktılar korunur |
-| P1-C2 | Asenkron compute ve network kuyrukları | 🔴 | C1 | A beklerken hazır B ilerler. Kuyruk büyümesi sınırlıdır |
-| P1-C3 | GPU buffer pooling ve double buffering | 🔴 | A1, C1 | Uçuşta 1/2/4 işte erken tampon kullanımı ve sızıntı bulunmaz |
-| P1-C4 | Communication-computation overlap | 🔴 | C2, C3 | Aynı iş yükünde örtüşen süre ve uçtan uca kazanç ayrı ölçülür |
-| P1-C5 | Incremental reduction | 🟠 | C4 | Parçalı ve tam toplama için hata, mesaj sayısı ve p95 karşılaştırılır |
-| P1-D1 | Distributed vocabulary projection | 🟠 | B1, C1 | Yerel adaylardan global greedy kimliği ve eşit skor kararı doğrulanır |
-| P1-D2 | Control Plane token selection | 🟠 | D1, A3 | PC ve grup koordinatörü aynı adaylarla aynı tokenı seçer. Ek tur maliyeti ölçülür |
-| P1-D3 | Asenkron token acknowledgment | 🟠 | C2, D2 | Geç, yinelenen veya kayıp ACK altında tekil ve sıralı teslim korunur |
-| P1-E1 | Continuous batching | 🔴 | C1, C2 | Kısa B biter, uzun A sürerken kapasitesi C'ye geçer |
-| P1-E2 | Paged KV cache | 🟠 | E1, C3 | Sayfa sahipliği, parçalanma ve iptal sonrası boş sayfa sayısı doğrulanır |
-| P1-E3 | Chunked prefill | 🟠 | E1 | Uzun istem sırasında kısa isteğin TTFT ve decode p95 değerleri ölçülür |
-| P1-E4 | Gerçek GPU batched execution | 🟠 | E1, C3 | GPU izinde aynı çağrıda birden çok dizi işlenir. Tekil sonuçlarla eşleşir |
-| P1-F1 | Termal adaptasyon | 🟠 | B2, B4 | Isınma boyunca plan geçiş maliyeti ve kalıcı hız izlenir |
-| P1-F2 | Çoklu hesaplama grupları | 🟠 | B4, E1 | Gruplar bağımsız ilerler. Bir grup arızası diğerinin KV durumunu etkilemez |
-| P1-F3 | Otomatik topoloji seçimi | 🟠 | A3, B4, F2 | Gecikme, kapasite ve toplam hız hedefleri için seçim gerekçeleri yeniden üretilebilir |
-| P1-F4 | Gelişmiş speculative decoding | 🟡 | C4, E1, E4 | Taslak kabulü, geri alma maliyeti ve doğrulanmış token/s birlikte raporlanır |
-| P1-G1 | CPU–GPU aktarım profili | 🔴 | A1 | Token ve operatör başına okuma, yazma, kopya baytı ve CPU beklemesi izde ayrılır |
-| P1-G2 | GPU'da kalıcı ara aktivasyonlar | 🔴 | G1, C3, J5 | Ardışık iki uyumlu operatör arasında host okuması kalmaz. Tepe bellek ve çıktı doğrulanır |
-| P1-G3 | GPU'da KV cache | 🔴 | G2 | KV geçmişi her adımda CPU'ya dönmez. Dizi iptalinde alan güvenle geri alınır |
-| P1-G4 | GPU RoPE kernel'i | 🔴 | G2 | Farklı konumlarda ve GQA dilimlerinde döndürülmüş Q/K referansla eşleşir |
-| P1-G5 | GPU attention ve softmax | 🔴 | G3, G4 | Causal mask, GQA ve uzun bağlam sonuçları doğrulanır. Ara skorlar hosta dönmez |
-| P1-G6 | GPU RMSNorm ve residual fusion | 🔴 | G2, G5 | Residual bir kez eklenir. Ayrı ve birleşik sürümlerde hata, süre ve ara yazımlar ölçülür |
-| P1-G7 | Asenkron GPU tamamlanma bildirimleri | 🔴 | G1, C2, C3 | GPU sonucu beklenirken hazır iş ve ağ olayları ilerler. İptal sonrası geç olaylar güvenle atılır |
-| P1-G8 | GPU üzerinde token argmax | 🟠 | G2 | Tam logits yerine kimlik ve gerekirse skor okunur. Eşitlik ve EOS davranışı korunur |
-| P1-G9 | Bloklu attention ve çevrimiçi softmax | 🟠 | G5, I2 | Tam skor matrisini saklamadan uzun bağlamda bellek, hata ve TTFT karşılaştırılır |
-| P1-G10 | GPU komut kaynaklarının yeniden kullanımı | 🔴 | G7 | Komut kayıt süresi, descriptor tahsisi, submit sayısı ve p95 karşılaştırılır |
-| P1-H1 | Bağımsız collective iletişim arayüzü | 🔴 | A3 | Aynı toplama sözleşmesi loopback ve QUIC ile doğrulanır. Mevcut iki rank yolu korunur |
-| P1-H2 | Direct, Ring ve Tree karşılaştırması | 🔴 | H1 | Aynı yükte gecikme, trafik ve yavaş eş etkisi çıkarılır. Fiziksel ve benzetim sonuçları ayrılır |
-| P1-H3 | Recursive doubling | 🟠 | H2 | İkinin kuvveti olan gruplarda doğru sonuç, diğerlerinde doğrulanmış alternatif yol gösterilir |
-| P1-H4 | ReduceScatter ve AllGather | 🟠 | H1 | Düzensiz dilimler ve son kısmi blokta birleşik sonuç All-Reduce referansıyla karşılaştırılır |
-| P1-H5 | Adaptif aktivasyon aktarımı | 🔴 | H1, G1 | FP32 referansına göre ağ baytı, dönüştürme süresi, sayısal hata ve token sapması raporlanır |
-| P1-H6 | USB üzerinden ağ benchmarkı | 🔴 | A3 | Gerçek veri rotası doğrulanarak USB ağ paylaşımı ve Wi-Fi karşılaştırılır |
-| P1-H7 | Ethernet worker benchmarkı | 🔴 | A3 | Adaptör, bağlantı hızı ve rota kayıtlarıyla kablolu gecikme ve üretim hızı ölçülür |
-| P1-H8 | Topolojiye göre collective seçimi | 🔴 | H2, B2 | Mesaj boyutu ve bağlantı profiline göre seçim, elle ölçülen en iyi yöntemle karşılaştırılır |
-| P1-I1 | Ayrı prefill ve decode profilleri | 🔴 | A1 | Kuyruk, ilk ileri geçişler, ilk seçim ve sonraki token aralıkları ayrı raporlanır |
-| P1-I2 | Bağlam uzunluğu benchmark matrisi | 🔴 | I1, A2 | Desteklenen her uzunlukta tüketilen giriş, çıktı sayısı, TTFT, token/s ve KV tepe belleği kaydedilir |
-| P1-I3 | Prefill için GEMM optimizasyonu | 🔴 | I2, G2 | Aynı istemde sıralı matris-vektör çağrıları ve çok satırlı kernel karşılaştırılır |
-| P1-I4 | Decode için GEMV optimizasyonu | 🔴 | I2, B2 | Gerçek kuantize dilimlerde satır süresi, etkin bant genişliği ve token aralığı ölçülür |
-| P1-I5 | Aşamaya göre plan seçimi | 🟠 | I3, I4, B3 | Tek plan ve çift plan, geçiş maliyeti dahil farklı giriş ve çıktı uzunluklarında karşılaştırılır |
-| P1-I6 | KV cache taşıma | 🟠 | I5, G3, E2 | Kesilen aktarımda eski sahip korunur. Başarılı geçişte konum ve sonraki token referansla eşleşir |
-| P1-I7 | Prefill ve decode için ayrı gruplar | 🟡 | I6, F2 | Taşıma, kuyruk ve ortak ağ yükü dahil toplam hız ve istek gecikmesi tek grupla kıyaslanır |
-| P1-J1 | Sabit 512 MiB sınırının kaldırılması | 🔴 | J2, J3, J14 | Yeterli kapasitede 512 MiB üstü oturum açılır. Aşırı talep tahsisten önce gerekçeli reddedilir |
-| P1-J2 | Dinamik Android bellek bütçesi | 🔴 | G1 | Otomatik ve manuel kiplerde etkin sınır, güvenlik payı ve kısıtlayan kaynak görünür |
-| P1-J3 | Model ve aktarım bütçelerinin ayrılması | 🔴 | J2 | Model, KV, çalışma alanı ve ağ rezervasyonları tek toplam tavanı aşamaz |
-| P1-J4 | Ortak bellek tahsis yöneticisi | 🔴 | J3 | Hizalama, alt tahsis, sahiplik ve eşzamanlı rezervasyon testleri geçer |
-| P1-J5 | TensorHandle mimarisi | 🔴 | J4 | Operatörler tampon tutamacı devreder. Eski nesil, taşan aralık ve erken erişim reddedilir |
-| P1-J6 | Kalıcı eşlenmiş tamponlar | 🔴 | J5, C3 | Destekli yolda her adımda yeniden eşleme gerekmez. Alternatif yol aynı sonucu üretir |
-| P1-J7 | CPU–GPU paylaşımlı bellek | 🔴 | J6, J13 | Paylaşımlı ve kopyalı yolların doğruluğu, kopya baytı ve p95 gecikmesi karşılaştırılır |
-| P1-J8 | AHardwareBuffer entegrasyonu | 🔴 | J7 | Destekli cihazda Vulkan içe aktarımı, tutarlılık ve kapanış doğrulanır. Diğerlerinde geri dönüş sınanır |
-| P1-J9 | Ağ serileştirme kopyalarının kaldırılması | 🔴 | A3, G1 | Uyumlu little-endian yolda ara paketleme kalkar. Mevcut tel biçimi ve doğrulamalar korunur |
-| P1-J10 | Kalıcı ağ TX/RX tampon havuzu | 🔴 | J4, J9, C3 | Sabit boyut ve eşzamanlılıkta ısınma sonrası mesaj başına yeni uygulama tamponu ayrılmaz |
-| P1-J11 | GPU üzerinde doğrudan reduction | 🔴 | J7, J10, G6, H1 | GPU toplaması CPU referansıyla eşleşir. Eksik veya yinelenen katkı residual'ı bozmaz |
-| P1-J12 | Native Vulkan performans prototipi | 🟠 | G1, J5 | wgpu ve ash ile aynı matvec ve tampon deneyinin süre, kopya ve bellek farkı raporlanır |
-| P1-J13 | Asenkron bellek senkronizasyonu | 🔴 | G7, J5 | GPU, CPU ve ağ tamamlanmadan yuva yeniden kullanılmaz. İptal ve geç bildirimler sınanır |
-| P1-J14 | Bellek baskısı ve OOM yönetimi | 🔴 | J3 | Baskı altında yeni iş kabulü sınırlanır. Tahsis hatasında kısmi rezervasyonlar geri alınır |
-| P1-J15 | Bellek parçalanması profili | 🟠 | J4, E2 | Değişken istek yükünde ayrılmış, kullanılan, boş ve en büyük bitişik alan zaman serisi çıkarılır |
-| P1-J16 | RDMA uyumlu taşıma araştırması | 🟡 | H1, J10, J13 | Uyumlu donanımda kayıt ve aktarım maliyeti ölçülür. Destek yoksa yetenek raporu ve QUIC geri dönüş testi sunulur |
+| Aşama | Geliştirme | Öncelik | Durum | Girdi | Tamamlanma kanıtı |
+| --- | --- | --- | --- | --- | --- |
+| P1-A1 | Operatör seviyesinde profiling | 🔴 | Kısmi | Mevcut motor | Tek tokenın CPU, GPU ve ağ olayları eşleştirilir. İzleme ek maliyeti ölçülür |
+| P1-A2 | İki Android telefonun tek cihaz referansları | 🔴 | Kısmi | A1 | Aynı model ve istemde tek cihazlar, pipeline ve iki tensor planı karşılaştırılır |
+| P1-A3 | Ağ ve senkronizasyon mikro benchmarkları | 🔴 | Kısmi | A1 | Hesaplamasız aktarım ve gecikme enjeksiyonu eş beklemesini ayırır |
+| P1-A4 | Kritik yol analizi | 🔴 | Kısmi | A2, A3 | Yavaş tokenı belirleyen bağımlılık, rank, katman ve açıklanamayan süre bulunur |
+| P1-B1 | Attention ve FFN bağımsız sharding | 🔴 | İşlevsel | A2 | Farklı paylarda matris kapsamı, KV sahipliği ve çıktı eşleşmesi doğrulanır |
+| P1-B2 | Donanım performans kalibrasyonu | 🔴 | İşlevsel | A1, A3 | Operatör, dilim genişliği, bağlam ve batch için maliyet tablosu çıkarılır |
+| P1-B3 | Otomatik partition optimizer (M14) | 🔴 | İşlevsel | A4, B1, B2 | Seçilen planın tahmin hatası ve ölçülen en iyi plana göre kaybı raporlanır |
+| P1-B4 | Dinamik worker grup seçimi | 🔴 | İşlevsel | B3 | Yavaş veya belleği yetersiz cihazın dışarıda bırakıldığı test edilir |
+| P1-B5 | Model mimarisine özgü dilimleme | 🟡 | Bekliyor | B1, B3 | Llama referansı korunur. İkinci mimaride dilim kapsamı ve sayısal eşleşme doğrulanır. Desteksiz model yüklemeden önce reddedilir |
+| P1-B6 | MoE uzman paralelliği deneyi | 🟡 | Bekliyor | B5, H1 | Yönlendirilen tokenlar özgün sıraya döner. Uzman yük farkı, ağ baytları ve birleşik çıktı tek cihazla karşılaştırılır |
+| P1-C1 | DAG tabanlı execution engine | 🔴 | İşlevsel | A4 | Rastgele tamamlanma sırasında bağımlılıklar ve referans çıktılar korunur |
+| P1-C2 | Asenkron compute ve network kuyrukları | 🔴 | İşlevsel | C1 | A beklerken hazır B ilerler. Kuyruk büyümesi sınırlıdır |
+| P1-C3 | GPU buffer pooling ve double buffering | 🔴 | İşlevsel | A1, C1 | Uçuşta 1/2/4 işte erken tampon kullanımı ve sızıntı bulunmaz |
+| P1-C4 | Communication-computation overlap | 🔴 | Kısmi | C2, C3 | Aynı iş yükünde örtüşen süre ve uçtan uca kazanç ayrı ölçülür |
+| P1-C5 | Incremental reduction | 🟠 | Kısmi | C4 | Parçalı ve tam toplama için hata, mesaj sayısı ve p95 karşılaştırılır |
+| P1-D1 | Distributed vocabulary projection | 🟠 | İşlevsel | B1, C1 | Yerel adaylardan global greedy kimliği ve eşit skor kararı doğrulanır |
+| P1-D2 | Control Plane token selection | 🟠 | Kısmi | D1, A3 | PC ve grup koordinatörü aynı adaylarla aynı tokenı seçer. Ek tur maliyeti ölçülür |
+| P1-D3 | Asenkron token onayı (M6) | 🔴 | Kısmi | C2, D2, M7 | Sonraki çerçeveye eklenen ACK ve bağımsız son onay, kayıp ve geç yanıtta sıralı tekil teslimi korur |
+| P1-E1 | Continuous batching | 🔴 | İşlevsel | C1, C2 | Kısa B biter, uzun A sürerken kapasitesi C'ye geçer |
+| P1-E2 | Paged KV cache | 🟠 | Kısmi | E1, C3 | Sayfa sahipliği, parçalanma ve iptal sonrası boş sayfa sayısı doğrulanır |
+| P1-E3 | Chunked prefill | 🟠 | Kısmi | E1 | Uzun istem sırasında kısa isteğin TTFT ve decode p95 değerleri ölçülür |
+| P1-E4 | Gerçek GPU batched execution | 🟠 | İşlevsel | E1, C3 | GPU izinde aynı çağrıda birden çok dizi işlenir. Tekil sonuçlarla eşleşir |
+| P1-E5 | İstekler arasında ortak KV önbelleği | 🟠 | Bekliyor | E2, E6, I1 | Aynı ve kısmen eşleşen istemlerde yeniden hesaplanan token, TTFT ve çıktı doğrulanır. Farklı yetki alanlarında isabet sıfırdır |
+| P1-E6 | KV sayfalarında yazarken kopyalama | 🟠 | Bekliyor | E2, J5, J13 | İki dizi ortak sayfaları değiştirmeden ayrışır. İptal, tahliye ve geç GPU olayından sonra son referans güvenle bırakılır |
+| P1-F1 | Termal adaptasyon | 🟠 | Kısmi | B2, B4 | Isınma boyunca plan geçiş maliyeti ve kalıcı hız izlenir |
+| P1-F2 | Çoklu hesaplama grupları | 🟠 | Kısmi | B4, E1 | Gruplar bağımsız ilerler. Bir grup arızası diğerinin KV durumunu etkilemez |
+| P1-F3 | Otomatik topoloji seçimi | 🟠 | Bekliyor | A3, B4, F2 | Gecikme, kapasite ve toplam hız hedefleri için seçim gerekçeleri yeniden üretilebilir |
+| P1-F4 | Taslak model ve toplu doğrulama (M11) | 🔴 | Bekliyor | E1, E4, M7 | Aynı dizide nedensel doğrulama, KV geri alma, kabul edilen token başına tur ve uçtan uca hız doğrulanır |
+| P1-G1 | CPU–GPU aktarım profili | 🔴 | İşlevsel | A1 | Token ve operatör başına okuma, yazma, kopya baytı ve CPU beklemesi izde ayrılır |
+| P1-G2 | GPU'da kalıcı ara aktivasyonlar | 🔴 | İşlevsel | G1, C3, J5 | Ardışık iki uyumlu operatör arasında host okuması kalmaz. Tepe bellek ve çıktı doğrulanır |
+| P1-G3 | GPU'da KV cache | 🔴 | İşlevsel | G2 | KV geçmişi her adımda CPU'ya dönmez. Dizi iptalinde alan güvenle geri alınır |
+| P1-G4 | GPU RoPE kernel'i | 🔴 | İşlevsel | G2 | Farklı konumlarda ve GQA dilimlerinde döndürülmüş Q/K referansla eşleşir |
+| P1-G5 | GPU attention ve softmax | 🔴 | Kısmi | G3, G4 | Causal mask, GQA ve uzun bağlam sonuçları doğrulanır. Ara skorlar hosta dönmez |
+| P1-G6 | GPU RMSNorm ve residual fusion | 🔴 | Kısmi | G2, G5 | Residual bir kez eklenir. Ayrı ve birleşik sürümlerde hata, süre ve ara yazımlar ölçülür |
+| P1-G7 | Asenkron GPU tamamlanma bildirimleri | 🔴 | İşlevsel | G1, C2, C3 | GPU sonucu beklenirken hazır iş ve ağ olayları ilerler. İptal sonrası geç olaylar güvenle atılır |
+| P1-G8 | GPU üzerinde token argmax | 🟠 | İşlevsel | G2 | Tam logits yerine kimlik ve gerekirse skor okunur. Eşitlik ve EOS davranışı korunur |
+| P1-G9 | Bloklu attention ve çevrimiçi softmax | 🟠 | Bekliyor | G5, I2 | Tam skor matrisini saklamadan uzun bağlamda bellek, hata ve TTFT karşılaştırılır |
+| P1-G10 | GPU komut kaynaklarının yeniden kullanımı | 🔴 | Kısmi | G7 | Komut kayıt süresi, descriptor tahsisi, submit sayısı ve p95 karşılaştırılır |
+| P1-H1 | Bağımsız collective iletişim arayüzü | 🔴 | İşlevsel | A3 | Aynı toplama sözleşmesi loopback ve TCP ile doğrulanır. Mevcut iki rank yolu korunur |
+| P1-H2 | Direct, Ring ve Tree karşılaştırması | 🔴 | Bekliyor | H1 | Aynı yükte gecikme, trafik ve yavaş eş etkisi çıkarılır. Fiziksel ve benzetim sonuçları ayrılır |
+| P1-H3 | Recursive doubling | 🟠 | Bekliyor | H2 | İkinin kuvveti olan gruplarda doğru sonuç, diğerlerinde doğrulanmış alternatif yol gösterilir |
+| P1-H4 | ReduceScatter ve AllGather | 🟠 | Bekliyor | H1 | Düzensiz dilimler ve son kısmi blokta birleşik sonuç All-Reduce referansıyla karşılaştırılır |
+| P1-H5 | Adaptif aktivasyon aktarımı (M10) | 🔴 | Kısmi | H1, G1 | FP32 referansına göre ağ baytı, dönüştürme süresi, sayısal hata ve token sapması raporlanır |
+| P1-H6 | USB üzerinden ağ benchmarkı (M9) | 🔴 | Kısmi | A3 | Gerçek veri rotası doğrulanarak USB ağ paylaşımı ve Wi-Fi karşılaştırılır |
+| P1-H7 | Ethernet worker benchmarkı | 🔴 | Bekliyor | A3 | Adaptör, bağlantı hızı ve rota kayıtlarıyla kablolu gecikme ve üretim hızı ölçülür |
+| P1-H8 | Topolojiye göre collective seçimi | 🔴 | Bekliyor | H2, B2 | Mesaj boyutu ve bağlantı profiline göre seçim, elle ölçülen en iyi yöntemle karşılaştırılır |
+| P1-I1 | Ayrı prefill ve decode profilleri | 🔴 | İşlevsel | A1 | Kuyruk, ilk ileri geçişler, ilk seçim ve sonraki token aralıkları ayrı raporlanır |
+| P1-I2 | Bağlam uzunluğu benchmark matrisi | 🔴 | Bekliyor | I1, A2 | Desteklenen her uzunlukta tüketilen giriş, çıktı sayısı, TTFT, token/s ve KV tepe belleği kaydedilir |
+| P1-I3 | Prefill için GEMM optimizasyonu | 🔴 | Kısmi | I2, G2 | Aynı istemde sıralı matris-vektör çağrıları ve çok satırlı kernel karşılaştırılır |
+| P1-I4 | Decode için GEMV optimizasyonu | 🔴 | Kısmi | I2, B2 | Gerçek kuantize dilimlerde satır süresi, etkin bant genişliği ve token aralığı ölçülür |
+| P1-I5 | Aşamaya göre plan seçimi | 🟠 | Bekliyor | I3, I4, B3 | Tek plan ve çift plan, geçiş maliyeti dahil farklı giriş ve çıktı uzunluklarında karşılaştırılır |
+| P1-I6 | KV cache taşıma | 🟠 | Bekliyor | I5, G3, E2 | Kesilen aktarımda eski sahip korunur. Başarılı geçişte konum ve sonraki token referansla eşleşir |
+| P1-I7 | Prefill ve decode için ayrı gruplar | 🟡 | Bekliyor | I6, F2 | Taşıma, kuyruk ve ortak ağ yükü dahil toplam hız ve istek gecikmesi tek grupla kıyaslanır |
+| P1-J1 | Sabit 512 MiB sınırının kaldırılması | 🔴 | Kısmi | J2, J3, J14 | Yeterli kapasitede 512 MiB üstü oturum açılır. Aşırı talep tahsisten önce gerekçeli reddedilir |
+| P1-J2 | Dinamik Android bellek bütçesi | 🔴 | İşlevsel | G1 | Otomatik ve manuel kiplerde etkin sınır, güvenlik payı ve kısıtlayan kaynak görünür |
+| P1-J3 | Model ve aktarım bütçelerinin ayrılması | 🔴 | İşlevsel | J2 | Model, KV, çalışma alanı ve ağ rezervasyonları tek toplam tavanı aşamaz |
+| P1-J4 | Ortak bellek tahsis yöneticisi | 🔴 | Kısmi | J3 | Hizalama, alt tahsis, sahiplik ve eşzamanlı rezervasyon testleri geçer |
+| P1-J5 | TensorHandle mimarisi | 🔴 | Kısmi | J4 | Operatörler tampon tutamacı devreder. Eski nesil, taşan aralık ve erken erişim reddedilir |
+| P1-J6 | Kalıcı eşlenmiş tamponlar | 🔴 | Kısmi | J5, C3 | Destekli yolda her adımda yeniden eşleme gerekmez. Alternatif yol aynı sonucu üretir |
+| P1-J7 | CPU–GPU paylaşımlı bellek | 🔴 | Kısmi | J6, J13 | Paylaşımlı ve kopyalı yolların doğruluğu, kopya baytı ve p95 gecikmesi karşılaştırılır |
+| P1-J8 | AHardwareBuffer entegrasyonu | 🔴 | İşlevsel | J7 | Destekli cihazda Vulkan içe aktarımı, tutarlılık ve kapanış doğrulanır. Diğerlerinde geri dönüş sınanır |
+| P1-J9 | Ağ serileştirme kopyalarının kaldırılması | 🔴 | İşlevsel | A3, G1 | Uyumlu little-endian yolda ara paketleme kalkar. Mevcut tel biçimi ve doğrulamalar korunur |
+| P1-J10 | Kalıcı ağ TX/RX tampon havuzu (M3) | 🔴 | Kısmi | J4, J9, C3 | Sabit boyut ve eşzamanlılıkta ısınma sonrası mesaj başına yeni uygulama tamponu ayrılmaz |
+| P1-J11 | GPU üzerinde doğrudan reduction | 🔴 | İşlevsel | J7, J10, G6, H1 | GPU toplaması CPU referansıyla eşleşir. Eksik veya yinelenen katkı residual'ı bozmaz |
+| P1-J12 | Native Vulkan performans prototipi | 🟠 | Bekliyor | G1, J5 | wgpu ve ash ile aynı matvec ve tampon deneyinin süre, kopya ve bellek farkı raporlanır |
+| P1-J13 | Asenkron bellek senkronizasyonu | 🔴 | İşlevsel | G7, J5 | GPU, CPU ve ağ tamamlanmadan yuva yeniden kullanılmaz. İptal ve geç bildirimler sınanır |
+| P1-J14 | Bellek baskısı ve OOM yönetimi | 🔴 | Kısmi | J3 | Baskı altında yeni iş kabulü sınırlanır. Tahsis hatasında kısmi rezervasyonlar geri alınır |
+| P1-J15 | Bellek parçalanması profili | 🟠 | Bekliyor | J4, E2 | Değişken istek yükünde ayrılmış, kullanılan, boş ve en büyük bitişik alan zaman serisi çıkarılır |
+| P1-J16 | RDMA uyumlu taşıma araştırması (M12) | 🟡 | Bekliyor | H1, J10, J13 | Uyumlu donanımda kayıt ve aktarım maliyeti ölçülür. Destek yoksa yetenek raporu ve TCP geri dönüş testi sunulur |
+| P1-J17 | Cihazda doğrulanmış model dilimi önbelleği | 🟠 | Bekliyor | B1, J3, J14 | Aynı dilim tekrar gönderilmez. Bozuk, eksik veya farklı yerleşime ait dilim reddedilir. Soğuk ve sıcak açılış maliyetleri ayrılır |
 
 ## 2. Mevcut motor ve hedef mimari
 
@@ -99,15 +173,15 @@ Bağımlılıklar ilk doğrulama için gereken çıktıları gösterir. Harf sı
 
 | Aşama | Etkin olduğunda | Kalan sınır |
 | --- | --- | --- |
-| P0 · [Vulkan aktivasyonları](../../backends/vulkan/src/activation.rs) | Tek rank veya saf pipeline içinde yerel katmanlar boyunca aktivasyon, RMSNorm, attention, KV, residual ve FFN GPU'da kalır | Rankın tüm katmanları uyumlu olmalı. Tensor ve hibrit yürütme bu zinciri kullanmaz |
+| P0 · [Vulkan aktivasyonları](../../backends/vulkan/src/activation.rs) | Tek rank veya saf pipeline içinde yerel katmanlar boyunca aktivasyon, RMSNorm, attention, KV, residual ve FFN GPU'da kalır | Rankın tüm katmanları uyumlu olmalı. Yerel attention kullanan tek satırlı FFN tensor yolu ayrı bir kalıcı zincir kullanır. Hibrit yol kapsam dışıdır |
 | P1 · [Paylaşımlı havuz](../../backends/vulkan/src/ring.rs) | Giriş embedding'i veya gelen FP32 satır doğrudan eşlenmiş yuvaya yazılabilir. Dört yuva, yuva başına en çok dört bağımsız satır | Standart eşlemede GPU kullanımı öncesi eşleme bırakılır ve sonuç tekrar eşlenir. Desteksiz cihazda kopyalı yol kalır |
-| P2 · [Android](../../backends/vulkan/src/android.rs) ve [Quinn](../../crates/transport/src/matrix.rs) | Uyumlu Android cihazda kalıcı eşlenmiş AHardwareBuffer. Little-endian göndericide Quinn çıkış yuvasının sahipliğini devralabilir | İki özellik bağımsızdır. QUIC, işletim sistemi ve ağ donanımı içinde kopyasız aktarım garantisi yok. RDMA uygulanmadı |
+| P2 · [Android](../../backends/vulkan/src/android.rs) ve [TCP](../../crates/transport/src/matrix.rs) | Uyumlu Android cihazda kalıcı eşlenmiş AHardwareBuffer. Little-endian göndericide TCP çıkış yuvasının sahipliğini devralabilir | İki özellik bağımsızdır. TCP, işletim sistemi ve ağ donanımı içinde kopyasız aktarım garantisi yok. RDMA uygulanmadı |
 
 **Etkinleşme koşulları** — [Yükleyici](../../crates/inference/examples/stage/math.rs) her yerel katmanda birleşik `attn_qkv` veya ayrı `attn_q`, `attn_k`, `attn_v` arar. Ayrıca `attn_output`, `ffn_swiglu` ve `ffn_down` için birer paketli ağırlık yuvası ve yoğun RMS ağırlıkları arar. [Vulkan](../../backends/vulkan/src/lib.rs) 64 veya 128 elemanlı attention başlıkları, 1–2048 konumluk bağlam, KV bağlama sınırı ve çalışma alanını denetler. Dahili toplu işlem kapasitesi en az iki olmalıdır. Tek satırlık istek de uygun olabilir. Çok satırlı pencere bağımsız ve uyumlu diziler gerektirir. Aynı dizinin ardışık konumları bu şekilde paralelleşmez. `--trace-position` seçiliyse kalıcı zincir atlanır.
 
 **Karışık QKV desteği** — `fused_groups` aynı türdeki matrisleri birleştirmeye devam eder. [Vulkan attention](../../backends/vulkan/src/attention.rs) farklı türlerde her matrisi kendi paketli biçiminde okur. Q ve K için Q4_K, V için Q6_K kullanılabilir. Üç ayrı projeksiyon aynı komut tamponuna kaydedilir. Her dizinin GPU çalışma alanındaki satır adımı Q, K ve V genişliklerinin toplamıdır. Katmanlar arasında CPU dönüşü veya yeniden kuantizasyon gerekmez. Her matris tek yuvaya sığmalıdır. İncelenen TinyLlama örneğinin 12 birleşik ve 10 ayrı QKV katmanı aynı zincire girebilir.
 
-**Veri miktarı** — D = 2048 için bir FP32 satır 8 KiB. İki rank pipeline bir konum için gidiş ve dönüşte toplam 16 KiB taşır. 22 katmanlı iki rank tensor planında konum başına teorik yük aşağıdaki gibidir. İki yön dahildir. Başlıklar, token uzlaşması ve QUIC ek yükü hariçtir.
+**Veri miktarı** — D = 2048 için bir FP32 satır 8 KiB. İki rank pipeline bir konum için gidiş ve dönüşte toplam 16 KiB taşır. 22 katmanlı iki rank tensor planında konum başına teorik yük aşağıdaki gibidir. İki yön dahildir. Başlıklar, token uzlaşması ve TCP ek yükü hariçtir.
 
 | Plan | Toplama turu | FP32 | FP16 veya BF16 | INT8 ve ölçek |
 | --- | ---: | ---: | ---: | ---: |
@@ -124,6 +198,8 @@ Hesap her vektörün tek blokta belirtilen biçime sığdığını varsayar. Ek 
 
 | Seçenek | İş dağılımı | Konum başına iletişim |
 | --- | --- | --- |
+| `--tensor-sync full` | Attention ve FFN dilimleri iki rankta hesaplanır | Katman başına iki karşılıklı toplama |
+| `--tensor-sync head` | Tüm decoder ve KV rank 0'da. Yalnız sözlük projeksiyonu bölünür | Tahmin konumunda FP32 satır, aday önerisi ve doğrulanmış yanıt |
 | `--tensor-sync ffn` | Her iki rank tüm attention katmanlarını ve kendi FFN dilimini çalıştırır | Katman başına bir karşılıklı toplama |
 | `--tensor-sync layers` | Her rank ardışık bir katman grubunu kendi KV geçmişiyle çalıştırır | Grup sınırında bir gönderim ve seçim için bir dönüş |
 | `--tensor-sync adaptive` | Tek dizi için toplam gecikme tahminini karşılaştırır | Seçilen plana bağlı |
@@ -143,7 +219,7 @@ flowchart TB
     end
     S -->|Plan ve bütçe| A["Worker A · yerel kuyruk, GPU, KV"]
     S -->|Plan ve bütçe| B["Worker B · yerel kuyruk, GPU, KV"]
-    A <-->|QUIC · kısmi aktivasyonlar| B
+    A <-->|TCP · kısmi aktivasyonlar| B
     A -->|Yerel aday| T
     B -->|Yerel aday| T
     T -->|Seçilen kimlik| A
@@ -153,7 +229,7 @@ flowchart TB
 - **Control Plane** grubu, ağırlık yerleşimini, bağımlılık şablonunu, sahiplikleri ve bellek bütçesini belirler. Planı önceden dağıtır. Her GPU çağrısı için PC'ye gidip gelmek gerekmez. Web arayüzü worker yönetimi ve gözlem içindir.
 - **Worker** yerel hazır iş kuyruğunu, ağırlıkları, özel KV cache'i, GPU komutlarını ve aktarım tamponlarını yönetir. Hazır sonuçları doğrudan tüketiciye yollar. PC model katmanı çalıştırmadan aday karşılaştırması yapabilir.
 - **Veri yolu** doğrudan worker iletişimini referans alır. Merkezi toplama tasarımı aynı iş yükünde alternatif olarak ölçülür. İlgili işlemin bütün girdileri gelince yalnızca o işlemin bağımlıları serbest bırakılır.
-- **Teknoloji** Theta'nın kendi GGUF motoru, Rust çalışma zamanı, mevcut QUIC/mTLS ve CPU, Vulkan, CUDA yolları korunur. Android NPU için operatör desteği ve kopya maliyeti ölçülen ayrı adaptör tasarlanır. Desteklenmeyen işlem için açık geri dönüş yolu gerekir.
+- **Teknoloji** Theta'nın kendi GGUF motoru, Rust çalışma zamanı, mevcut TCP/mTLS ve CPU, Vulkan, CUDA yolları korunur. Android NPU için operatör desteği ve kopya maliyeti ölçülen ayrı adaptör tasarlanır. Desteklenmeyen işlem için açık geri dönüş yolu gerekir.
 - **Alternatifler** C++20/Asio, TCP ve FlatBuffers önerilerini ayrı teknik kararlar olarak tut. Bir değişikliği ancak eşdeğer güvenlik, doğruluk ve aynı yükte ölçülen faydayla kabul et. Kilitli protokol sürümünü ve eski worker ile uyumsuzluk testini kaydet.
 
 ### Görev ve bağımlılık sözleşmesi
@@ -175,13 +251,20 @@ Gönderme ve alma için tek bir mesaj yönlendiricisi kullan. Aynı anda gelen s
 
 ## 3. A — Ölçüm ve kritik yol
 
+### A2–A4, G1 ve H1 uygulama kaydı
+
+- **A2** — [Koşu matrisi](../../benchmarks/inference/ahtp.py) her turda ilk yapılandırmayı değiştirir. Her oturumda ısınmadan sonra izsiz isteği ve varsa en yavaş decode konumunun izli tekrarını kaydeder. Tekrarda aynı gecikmenin oluşması garanti edilmez. Her telefonun bütçesi ayrı uygulanır. Bütçeye sığmayan, tokenları veya TinyLlama FP32 sayaçları uyuşmayan koşular kıyas dışıdır.
+- **A3** — [TCP aracı](../../crates/inference/examples/ahtp_net.rs) 22 × 4 KiB ve 44 × 8 KiB zincirlerinde ikinci rankı her turda 0/1/3/5 ms geciktirir. [Analiz](../../benchmarks/inference/ahtp_net.py) aynı oturum, rank, yük, tur ve örneğin gecikmesiz kaydına göre farkı verir. Uç adresi değişirse seri iptal edilir. MTU ve paket kaybı gözlemi desteklenmediğinde alanlar boş kalır. Fiziksel arayüz doğrulaması ayrıca gerekir.
+- **A4 ve G1** — [Kritik yol](../../benchmarks/inference/ahtp_path.py) epoch, konum, adım, katman ve boyutu denetler. Göndericide GPU sonucu hostta hazır olduğunda, TCP yazımı kabul ettiğinde ve yerel FIN verildiğinde kaydedilen zamanlar alıcının saatinden çıkarılmaz. Token ACK ayrı tutulur. Vulkan'ın eşzamanlı iz yolunda açık tampon kopyaları, host okuma ve yazmaları, submit ve bekleme operatör bazında raporlanır. Readback için yapılan kopya iki sayaçta da görünür. Sayaçları toplama. Asenkron yolun ayrı profili aşağıda açıklanıyor. İki telefonun fiziksel performans kabulü açık.
+- **H1** — Doğrudan FP32 SUM aynı süreçte ve yerel TCP/mTLS üzerinde ortak testten geçti. Grup ve epoch oturuma, sıra ve şekil çağrıya bağlıdır. İptalde özel toplam atılır. Başarısız oturumu yeni bir istek için kullanma. GPU üzerinde yerleşik toplama kendi tampon yolunu korur.
+
 ### Referans deney
 
 TinyLlama 1.1B Chat Q4_K_M, aynı dosya özeti, `Once upon a time`, greedy, bağlam 128, pencere 1, en çok 100 çıktı. PC yalnızca koordinatör. Ağırlık yükleme, prefill, decode, API kuyruğu ve kapanış ayrı zamanlanır. Tek cihazda bütçe yetmiyorsa güvenli bütçeyi yeniden belirle ve farkı kaydet. Sığmayan koşulu hız kıyasına katma.
 
-1. Telefon tek başına, tablet tek başına, pipeline, TP 50/50 ve TP 75/25 koşularını sırayı değiştirerek çalıştır. Önce ısınma, sonra yapılandırma başına en az beş tekrar önerilir. Önceki tekil koşuları yalnızca başlangıç referansı say.
+1. Birinci telefon tek başına, ikinci telefon tek başına, pipeline, TP 50/50 ve TP 75/25 koşularını sırayı değiştirerek çalıştır. Önce ısınma, sonra yapılandırma başına en az beş tekrar önerilir. Önceki tekil koşuları yalnızca başlangıç referansı say.
 2. Cihaz başına monoton saat kullan. CPU kuyruğa giriş, hazır olma, submit, GPU başlangıç/bitiş, readback, gönderme, ilk/son bayt, toplama, seçme, ACK ve teslimi ilişkilendir. İzleri sabit kapasiteli tamponda tut. Düşen olayları ve izleme açık/kapalı farkını yaz.
-3. QUIC üzerinde 104 B kontrol çerçevesi ile 1/4/8/16/32 KiB veri yüklerini dene. Sıcak bağlantıda çift yönlü aktarım, ping-pong ve 44 ardışık değişimi ölç. Bir eşe 1/3/5 ms yapay gecikme ekleyerek bekleme ayrımını doğrula.
+3. TCP üzerinde 104 B kontrol çerçevesi ile 1/4/8/16/32 KiB veri yüklerini dene. Sıcak bağlantıda çift yönlü aktarım, ping-pong ve 44 ardışık değişimi ölç. Bir eşe 1/3/5 ms yapay gecikme ekleyerek bekleme ayrımını doğrula.
 4. Son tamamlanan bağımlılıktan geriye yürü. Bir GPU çağrısını hem host süresi hem GPU süresi olarak iki kez toplama. `forward_ns` içinde `gpu_dispatch_ns` bulunabilir. `transfer_wait_ns` eşin geç hazır olmasını da içerir. `token_sync_ns` ayrı raporlanır.
 
 **Sayaç kontrolü** — Beş giriş ve EOS olmadan 100 çıktı için 104 konum işlenir. 22 katman × 2 toplama × 104 konum = **4.576 mantıksal All-Reduce**. Rank sayaçlarını toplama. 2.048 FP32 eleman, mesaj başına 8 KiB eder. İki rank için her birinin beklenen gönderimi 35,75 MiB, alımı da 35,75 MiB. Protokol ek yükü ve yeniden iletim ayrıdır.
@@ -194,6 +277,10 @@ TinyLlama 1.1B Chat Q4_K_M, aynı dosya özeti, `Once upon a time`, greedy, bağ
 
 **B2.** Eşit büyüklükte iş için kapasiteyi yaklaşık ters servis süresinden, farklı dilimlerde iş miktarı / süre oranından başlat. Bu tahmini gerçek operatör ölçümüyle düzelt. Her backend için Q/K/V, attention, çıkış projeksiyonu, gate/up, down, logits ve kopyaları ayrı ölç. Prefill ve decode tablolarını ayır. Sabit dispatch maliyeti, ısı ve ağ etkileri yüzünden süreyi dilim genişliğiyle doğrusal kabul etme.
 
+**B2 uygulaması.** [Kalibrasyon tablosu](../../theta_model/calibration.py) doğrulanmış istekleri cihaz, backend, sürücü, stage ikili dosyasının özeti, ağırlık biçimleri ve şekilleri, faz, bağlam aralığı, gerçek satır sayısı, katman, KV başlığı ve FFN genişliğiyle saklar. Bağlam aralığının üst sınırı, işlenen konum sayısını kapsayan en küçük ikinin kuvvetidir. Birleşik QKV ve gate/up tek işlemdir. Karışık fazlar ayrı saklanır. Eksik bir rank bütün isteğin kaydını geri alır. Termal sınırı bildiren istekler kalibrasyona alınmaz.
+
+[Planlayıcı](../../theta_model/plan.py) pipeline kesimi ve yerel attention ile FFN paylaşımı için eşleşen son 31 örneğin medyanını kullanır. `cost_sources` alanı doğrudan tensor katmanı, kalıcı decoder kernel toplamı veya attention ve FFN servis sürelerinin toplamını ayırır. Kalıcı decoder için başlık, kopyalar ve tüm pencereye ait bekleme her katmana yeniden yazılmaz. `projection_macs_per_ns` projeksiyon iş miktarının seçilen süreye oranıdır. Sürücü veya ikili dosya değişince `stale_costs` eski kayıtları bildirir. Eşleşmeyen genişlikte başlangıç tahmini korunur. [Doğruluk testleri](../../tests/test_calibration.py) katman kesimi, FFN dağılımı ve hatalı örneklerin dışlanmasını kapsar.
+
 **B3.** Adayları önce bellek ve kuantizasyon hizalamasıyla ele. Bütçeye ağırlıkları, kopyalanan embedding ve normları, KV alanını, geçici aktivasyonları, ağ tamponlarını ve sürücü payını ekle. FP32 KV baytı yaklaşık `2 × 4 × yerel KV başlığı × başlık boyutu × yerel katman × ayrılmış konum` olur.
 
 ```text
@@ -205,6 +292,34 @@ token süresi ≈ embedding + katman süreleri toplamı + çıktı başlığı +
 İletişim ölçümüne eş beklemesini ikinci kez ekleme. En iyi birkaç adayı cihazda dene. Seçilen adayın gerçek süresini en iyi ölçülen süreden çıkararak seçim kaybını kaydet.
 
 **B4.** Hızlı uyarlamada mevcut ağırlıkların izin verdiği hazır işleri ve yeni istekleri yönlendir. Yavaş uyarlamada yeni planı hazırla, ağırlıkları doğrula ve tüm katılımcılardan kabul al. İlk sürümde istek sınırında geç. Aktif taşıma deneyi için KV sahipliği, geri dönüş ve sürüm uyuşmazlığı testleri zorunlu. Beklenen kalan süre kazancı taşıma maliyetini karşılamıyorsa yerleşimi koru.
+
+### B3 ve B4 uygulama kaydı
+
+[Optimizer](../../theta_model/optimizer.py) tek dizi hizmet süresi için 1–4 worker içinden uygun alt kümeleri tarar. Ardışık katman kesimleri dinamik programlamayla bulunur. İki rankta tam TP ve yerel attention seçeneklerinde GQA grubu, down ve attention çıktı blokları, katman bazında FFN genişliği, çoğaltılan ağırlıklar, KV ve geçici bellek hesaba katılır. FFN araması her rank için sabit kesimle bulunan güvenli bellek sınırında kalır. Farklı katmanlarda ters yönde bellek dengelemesi gerektiren tüm kombinasyonları taramaz.
+
+[Oturum](../../theta_model/placement.py) planı istek sınırında yeniden değerlendirir. Yeni manifest nesli ve rank ağırlık özetleri doğrulanır. Hazırlık başarısızsa uygun eski grup korunur. Kullanılamayan veya bütçeyi aşan eski grupla devam edilmez. Aktif KV taşınmaz. [Router](../../theta_model/groups.py) yüklü gruplarda kuyruk, tahmini süre ve termal sınıra göre yönlendirir. Tek oturumlu aynı APK üstünde çift yüklemeye izin verilmez.
+
+[Doğruluk testleri](../../tests/test_placement.py) yavaş ve düşük bellekli rank eleme, katman başına kesim, yeni rota, çift tahsis, geçiş maliyeti, hatalı manifest ve farklı nesillerde çıktı eşleşmesini kapsar. Tahmin hatası ve kayıp gerçek isteklerin karşılaştırılabilir kayıtlarından üretilir. Otomatik deneme çalıştırılmaz. Fiziksel cihazda performans kabulü açıktır.
+
+### B2–B4 ve K1 için yerleşim kararı
+
+[Bugünkü FFN hesabı](../../theta_model/plan.py) yerel attention maliyetini her iki ranka da yazar. TinyLlama örneğinde 2.048 genişlik, 32 sorgu başlığı, 4 KV başlığı ve 5.632 FFN kanalı vardır. Projeksiyon sayısını ortak boyuta bölerek elde edilen yaklaşık iş yükü şöyledir.
+
+| Bileşen | Hesap | Göreli yük |
+| --- | --- | ---: |
+| Yerel attention projeksiyonları | `2 × 2048 × (32 + 4) / 32` | 5.120 |
+| Tam FFN | `3 × 5632` | 16.896 |
+| Tek FFN bloğu ve yerel attention | `5120 + 3 × 256` | 5.888 |
+
+Zayıf cihaza FFN kanallarının yalnızca 1/22’sini vermek bile tam katman projeksiyon yükünün yaklaşık %26,74’ünü bırakır. Bu oran süre tahmini değildir. Bağlama bağlı attention, bellek bant genişliği ve ağ beklemesi ayrıca hesaba katılır.
+
+1. B2 maliyet kayıtlarını cihaz, backend, ağırlık biçimi, katman şekli, bağlam aralığı ve satır sayısıyla anahtarla. Sürücü ya da kernel değiştiğinde eski tahmini işaretle.
+2. B3 her katmanda tam TP, yerel attention ile bölünmüş FFN ve iki rankta tam çoğaltma adaylarını kıyaslasın. Attention kesimi tam GQA gruplarına, FFN kesimi kuantizasyon bloklarına uysun. Planı yüklemede sabitle. Katman başına KV yerleşimini ve beklenen toplama sayısını manifestte belirt.
+3. B4 ve H8 tek cihazı da aday tutar. Bellek ve erişim sınırlarını geçemeyen adayları eler. Kalanları tek dizi gecikmesi veya toplam iş hacmi hedefine göre sıralar. İkinci cihaz yalnız kapasite için gerekiyorsa bunu seçim gerekçesine yaz. Kullanıcının açıkça istediği TP modunu sessizce değiştirme.
+
+### B5–B6 için model desteği
+
+[GGUF okuyucusu](../../theta_model/gguf.py) ile planlayıcı arasında mimariye özel bir sözleşme tanımla. Her strateji tensör adlarını, bölünebilir eksenleri, replika ağırlıkları, KV sahipliğini ve gerekli collective işlemlerini bildirsin. Önce mevcut Llama planını aynı çıktıyla üret. Yeni mimarileri ayrı doğrulama örnekleriyle ekle. MoE deneyinde uzman seçimi, yönlendirme ağırlıkları ve token sırasını tek cihaz sonucuyla karşılaştır. Uzmanlar arası trafik kazancı siliyorsa dağıtımı kapalı tut.
 
 ## 5. C — Hazır işlerin asenkron yürütülmesi
 
@@ -238,7 +353,7 @@ Q/K/V aynı girdiden, gate ve up aynı normalize vektörden hesaplanabilir. Bağ
 
 **C2–C4.** Hazır işler, GPU submit, CPU hesaplama, ağ gönderme/alma ve tamamlanma için sınırlı kuyruklar kur. Bloklayan sürücü çağrısını ağ yürütücüsünden ayır. A isteği veri beklerken B'nin hazır GPU işi başlayabilsin. Bağımsız iş yoksa beklemeyi “hazır iş yok” olarak işaretle. Kuyruk doluysa kabulü yavaşlat. Çift tamponda yazan GPU, okuyan ağ görevi ve son tüketici bitmeden nesli değiştirme. Sıralı süre ile örtüşen süre farkını aynı iş ve bellek bütçesinde ölç.
 
-**C5 uygulaması** — `--reduce-block` ile numaralı bloklar tek QUIC akışında alınır. Doğrulanan her blok özel projeksiyon vektörüne eklenir. Son boyut ve FIN doğrulaması başarılı olduğunda residual bir kez uygulanır. Eksik, yinelenen, sıra dışı ve kısa son bloklar için doğruluk testleri bulunur. Zaman karşılaştırması yapılmadı.
+**C5 uygulaması** — `--reduce-block` ile numaralı bloklar tek TCP akışında alınır. Doğrulanan her blok özel projeksiyon vektörüne eklenir. Son boyut ve FIN doğrulaması başarılı olduğunda residual bir kez uygulanır. Eksik, yinelenen, sıra dışı ve kısa son bloklar için doğruluk testleri bulunur. Zaman karşılaştırması yapılmadı.
 
 **C5.** Farklı çıktı aralıklarını doğru ofsete yerleştir. Aynı çıktı elemanına ait katkıları topla. Yerel tüketilebilen sütunları sırf birleştirmek için taşıma. Parçalı toplamada residual'ı yalnız bir kez ekle. 8 KiB aktivasyonu 512 B, 1, 2, 4 ve 8 KiB parçalarla dene. Erken gelen blokları işle, tüm vektöre bağımlı RMSNorm için tamamlanma koşulunu koru. FP32 toplama sırasının etkisini sabit sıra referansıyla ölç. Eksik, çift ve sıra dışı blokları sınamadan etkinleştirme.
 
@@ -268,9 +383,13 @@ Pipeline'da son worker gizli aktivasyonu rank 0'a döndürür. Tensor modunda ar
 | Son toplamı tek alıcıya gönderme | TP son FFN katkıları yalnız çıktı başlığı sahibinde toplanır | Diğer rank'ın son vektöre ihtiyacı yoksa bir yönün kaldırılmasını doğrula |
 | D1–D2 | Vocabulary satırları dağıtılır. Yerel skor ve global kimlik PC'ye gider. PC kazananı yayınlar | Aynı adaylarla PC ve rank 0 seçimini karşılaştır. Merkezi yola eklenen turu ölç |
 
-**D1–D3 uygulaması** — İki ranklı tensor planında `--vocab-shards rank0` ve `--vocab-shards pc` yerel greedy adaylarını birleştirir. Vulkan tek paketli dilimde kimlik ve skoru sekiz baytta okur. PC yanıtı bağımsız olarak doğrulanır. [Seçim kodu](../../crates/inference/examples/stage/selection.rs) ve token onayı plan, epoch, adım, dizi ve KV konumuna bağlıdır. Onay beklerken sıradaki bağımsız dizinin çıktı projeksiyonu çalışabilir. Onay süresi 30 saniyedir. Hatalı veya gecikmiş onay grubu durdurur. Kopma sonrası otomatik devam ve çerçeveye eklenmiş ACK uygulanmadı.
+**D1–D3 uygulaması** — İki ranklı tensor planında `--vocab-shards rank0` ve `--vocab-shards pc` yerel greedy adaylarını birleştirir. Vulkan tek paketli dilimde kimlik ve skoru sekiz baytta okur. PC yanıtı bağımsız olarak doğrulanır. [Seçim kodu](../../crates/inference/examples/stage/selection.rs) ve token onayı plan, epoch, adım, dizi ve KV konumuna bağlıdır. Onay beklerken sıradaki bağımsız dizinin çıktı projeksiyonu çalışabilir. Onay süresi 30 saniyedir. Hatalı veya gecikmiş onay grubu durdurur. Adaptif USB oturumunda kopma sonrası kesinleşmiş tokenlardan KV yeniden kurulur. Bağımsız satırlar pencere onayını paylaşır.
 
 **D1.** Greedy için her dilim en yüksek skor ve global kimliği yollar. Eşitlikte küçük global kimliği seç. FP32 skor ve u32 kimlik, üst veri hariç rank başına 8 bayt eder. Yerel Top-K listelerinden global Top-K üretilebilir. Tam Top-P için eksik olasılık kütlesini yok sayma. İlk aşamada doğrulanmış tam logits yoluna dön.
+
+**İki cihazda çıktı projeksiyonu.** `--tensor-sync head` seçildiğinde KV ve decoder ilk cihazda kalır. Son FP32 aktivasyonu ikinci cihaza gider. İlk cihaz kendi adayını gönderir. İkinci cihaz adayını, aldığı öneriyi ve hesapladığı kazananı tek bir onayda döndürür. İlk cihaz aynı kazananı bağımsız olarak doğrulamadan token yayınlamaz. Eşit skorda küçük kimlik kazanır. Bu yol tek akış gecikmesine yöneliktir ve katman paylaşımından ayrı ölçülmelidir.
+
+**Bağımsız diziler.** Uyumlu iki aşamalı Vulkan planında iki veya dört satırlı Q4_K ve Q6_K projeksiyonları her çift için ağırlıkları bir kez açar. Pencere onayı iki uçta destek varsa dizi ve konum sırasını tek yanıtta doğrular. İzleme ve spekülatif üretimde ayrı onay korunur. Tek satırlı Q4_K yolu dört komşu sütunu birlikte işler. Toplama sırası değişebildiği için doğruluk kontrolü hem sayısal toleransı hem greedy çıktıyı kapsamalıdır.
 
 **D2–D3.** Seçimi plan sürümü, epoch, istek, dizi ve KV konumuyla ilişkilendir. ACK beklerken başka dizi ilerleyebilsin. Sonraki çerçeveye ACK eklenmesi denenecekse dairesel beklemeyi önlemek için süreli bağımsız ACK ve EOS kapanış yolu ekle. Onaylanmamış sonucu kesin çıktı olarak yayınlama. Kayıp, yinelenen ve geç ACK, kopma ve geri bağlanma testlerinde aynı konum en fazla bir kez teslim edilmeli.
 
@@ -290,6 +409,14 @@ Pipeline'da son worker gizli aktivasyonu rank 0'a döndürür. Tensor modunda ar
 - **E4** — Aynı katmandaki uyumlu dizileri tek GPU çağrısında işle. Sıralı GEMV, batched GEMV ve GEMM'i aynı etkin token sayısında karşılaştır. Her dizinin maskesi, KV tablosu ve çıktı sırası kendisine ait olmalı.
 
 **Zorunlu test** — Uzun A sürerken kısa B katılır ve A bitmeden yanıt alır. C, B'nin bıraktığı alanı kullanır. B'nin tekil ve toplu çıktıları karşılaştırılır. Aynı testi B iptal edildiğinde, erken EOS aldığında ve istemci bağlantısı kapandığında tekrarla. 1/2/4/8 istemcide ortak bağlam bütçesini aşmadan kuyruk süresi, adalet, tepe bellek ve toplam token/s kaydet.
+
+### E6 → E5 · Ortak istemlerde KV sayfalarını yeniden kullanma
+
+Önce [GPU sayfa tablosuna](../../backends/vulkan/src/pages.rs) referans sayımı ve yazarken kopyalama ekle. Tamamlanmış ortak sayfaları salt okunur tut. Yeni token için özel sayfa ayır. Kısmen dolu paylaşılan bir sayfaya yazmak gerekirse yalnız o sayfayı ayırıp kopyala. İptal edilen bir isteğin sayfasını diğer okurlar ve GPU işleri bitmeden geri verme.
+
+E5 en uzun ortak **token kimliği** dizisini arar. Anahtar yetki alanı, model ve tokenizer özeti, RoPE ayarları, KV biçimi ve yerleşim sürümünü içerir. Tam eşleşmede logits saklanmıyorsa son tokenı yeniden işle. Ranklar istek kabulünde doğrulanmış ortak uzunluğu kararlaştırır. Bir rankta kayıt eksikse güvenli ortak sınıra veya sıfıra dön. Decode döngüsüne yeni bir onay turu ekleme.
+
+Bellek baskısında kullanılmayan en eski kayıtları önce çıkar. Soğuk referansta önbelleği kapat. Sıcak koşuda eşleşen token, yeniden hesaplanan token, kopyalanan sayfa, TTFT ve tepe KV belleğini kaydet. Farklı son ekler, tam eşleşme, eşzamanlı iptal ve plan değişiminde önbelleksiz çıktıyla karşılaştır.
 
 ## 8. F — Isı, ölçek ve speculative decoding
 
@@ -316,6 +443,18 @@ Her rank aynı etkin satır sayısı, konum aralığı ve üretim evresi için s
 
 **Uygulanan yol** — P0 uygun bir pencerenin tüm yerel katmanlarını tek komut gönderiminde çalıştırır. [RMSNorm ve residual](../../backends/vulkan/src/activation.wgsl) dahil birden fazla hesaplama geçişi vardır. Ara katmanlarda host okuması gerekmez. Pencere sonunda çıktı hazır olana kadar beklenir.
 
+### G1 · Asenkron ölçüm
+
+`--profile-position` birinci dizinin seçilen konumunu içeren gerçek yürütme penceresini izler. [Stage](../../crates/inference/examples/stage/capture.rs) her görev için dizi, konum ve fazı saklar. Tek gönderimin maliyeti satır sayısıyla çarpılmaz. [Vulkan](../../backends/vulkan/src/profile.rs) her gönderime özel sorgu sonuçlarını mevcut tamamlanma işçisinde okur. İptal edilen görevlerin sonuçları yeni kayda geçmez. CUDA olayları GPU akışında ölçülür. CPU projeksiyon süreleri `host_` önekiyle ayrılır.
+
+| Alan | Yorum |
+| --- | --- |
+| `admission_ns`, `queue_ns`, `encode_ns`, `submit_ns` | Tampon kabulü, işe başlama, host çağrısı ve kuyruk gönderimi. İç içe geçen süreleri toplama. |
+| `wait_ns`, `poll_ns`, `map_ns`, `ready_ns` | Sonucu tüketen görevin beklemesi, GPU işçisinin beklemesi, sonuç işleme ve görevin başlangıcından hazır olana kadar geçen süre. |
+| `write_bytes`, `readback_bytes`, `copy_bytes`, `host_copy_bytes` | Host yükleme, staging okuması, açık GPU tampon kopyası ve host üzerindeki kopyalar. Staging okuması aynı zamanda GPU kopyası olabilir. |
+| `mapped_in`, `mapped_out`, `external` | Eşlenmiş alan boyutu ve harici tampon kullanımı. Bunlar fiziksel veri trafiğini göstermez. |
+| `operators` | İşlem, genişlik ve nanosaniye üçlüleri. Kopyalarda genişlik bayttır. Desteklenmeyen donanım zaman damgaları için kernel süresi üretilmez. |
+
 ### G1–G6 · Veriyi tüketileceği yerde tut
 
 Aşağıdaki şema tensor paralelliğinde hedeflenen kesintisiz GPU zinciridir. J11 toplama ve residual adımını GPU'da çalıştırır. Genel projeksiyon yolunda sonraki normalizasyon host üzerinde başlar. Tek satırlı kalıcı tensor yolunda GPU üzerindedir. Şema bölünmüş attention içindir. Yerel attention ilk iletişim adımını kaldırır. P0'ın yerel zincirinde iki iletişim adımı da yoktur.
@@ -334,7 +473,7 @@ GPU tamponu → RMSNorm → QKV → RoPE → KV yazımı → attention ve softma
 ### G7–G10 · GPU ve CPU beklemesini azalt
 
 - GPU ilerlemesi ve tamamlanma bildirimleri ayrı yürütülür. `dag_resident_nodes` başarıyla tamamlanan kalıcı decoder düğümlerini sayar. Her düğüm bir pencereyi işler ve `gpu_resident_readbacks` bir artar. Dört yuvanın kullanılması dört pencerenin eşzamanlı çalıştığını kanıtlamaz. C4 ölçümü açık.
-- Dört yuvalı havuzda GPU tamamlanmasını, tüketici ömrünü ve Quinn'in son referansı bırakmasını ayrı izle. Yuva bekleme süresini GPU yürütme süresinden ayır.
+- Dört yuvalı havuzda GPU tamamlanmasını, tüketici ömrünü ve TLS yazımının son referansı bırakmasını ayrı izle. Yuva bekleme süresini GPU yürütme süresinden ayır.
 - Tekrar kullanılabilir pipeline, bind group ve kaynak yerleşimlerini biçime göre önbellekle. wgpu'da gönderilmiş komut tamponunu ikinci kez göndermeye çalışma. Komut kaydı hâlâ baskınsa native Vulkan komut havuzu, tekrar kullanılabilir kayıt ve timeline semaphore prototipini ayrı ölç.
 - G8 yolunda tek rank, tek paketli çıktı matrisi, tüm satırlarda tahmin ve `satır × sözlük ≤ 65536` koşullarında yalnızca token kimliği ve skor okunabilir (8 bayt/satır). 32.000 sözcük için bir ve iki satır sığar. Üç ve dört satırda alternatif seçim yoluna dönülür. Pipeline son rankı tam aktivasyonu geri gönderir.
 - G9 için çevrimiçi softmax kararlılığını büyük skorlar, maske ve eksik son blokla sına.
@@ -349,8 +488,12 @@ Theta inference → collective planı → asenkron işlem tutamacı → tamamlan
        Send / Receive / Broadcast / Reduce / AllReduce
                    ReduceScatter / AllGather
                          ↓
-             QUIC + mTLS → seçilmiş ağ arayüzü
+             TCP + mTLS → seçilmiş ağ arayüzü
 ```
+
+**H1 ve H8 için bağlantı grafiği** — Her yönlü kenarda iki uç, arayüz, rota, desteklenen taşıma, yük boyutuna göre gecikme ve bant genişliği, kayıp ve son doğrulama zamanı bulunsun. Aynı cihaz çifti için USB ve Wi-Fi ayrı kenarlardır. Rota değişince ilgili maliyet kaydını geçersiz kıl. Eski epoch içindeki katkıları yeni rotayla karıştırma.
+
+H1 önce aynı süreçteki test taşımasını ve mevcut TCP/mTLS yolunu aynı sözleşmeyle çalıştırsın. H8 algoritmayı bağlantıdan ayrı seçsin. İki cihazda doğrudan karşılıklı değişimi referans al. Çok cihazlı adaylarda gerekli tüm kenarları doğrula. J16 için iki uçta donanım, bellek kaydı ve aktarım testi geçmeden RDMA seçeneğini açma. Desteksiz cihazda doğrulanmış TCP yolunu ve geri dönüş nedenini göster.
 
 **H1–H5.** Her çağrı grup, epoch, dizi, işlem, veri türü, şekil ve tampon sahipliğini taşısın. İşlem gönderilince scheduler bağımsız işi seçebilsin. Yalnızca sonucu tüketen görev tamamlanma olayını beklesin. Gecikmiş mesajı yeni isteğe bağlama. İptal ve hata davranışını aynı test paketiyle her algoritmada doğrula.
 
@@ -362,17 +505,17 @@ Theta inference → collective planı → asenkron işlem tutamacı → tamamlan
 | Merkezi toplama | PC üzerinden yıldız topolojisi | PC kuyrukları ve çift yönlü trafik |
 | Hiyerarşik toplama | Hızlı alt gruplar ve yavaş gruplar arası bağlantı | Grup sınırı ve ortak Wi-Fi çekişmesi |
 
-**H5 uygulaması** — [Kodlayıcı](../../crates/transport/src/activation.rs) varsayılan FP32 yolunu korur. `--activation auto` her blokta göreli L2 hatası en fazla %0,5 olacak şekilde ölçekli INT8, FP16 ve BF16 dener. Hiçbiri uygun değilse FP32 gönderir. Sabit sıkıştırma kipleri bu hata sınırını uygulamaz. [QUIC katmanı](../../crates/transport/src/matrix.rs) tür ve uzunluğu denetler. Tensor toplamında gönderen de kendi katkısını aynı baytlardan açar. `activation_tx` biçim başına blok sayısını, yükü ve FP32 karşılığını bildirir. Kayıplı aktarımın logit ve token sapması ile dönüştürme maliyeti için kabul ölçümü açık.
+**H5 uygulaması** — [Kodlayıcı](../../crates/transport/src/activation.rs) varsayılan FP32 yolunu korur. `--activation auto` her blokta göreli L2 hatası en fazla %0,5 olacak şekilde ölçekli INT8, FP16 ve BF16 dener. Hiçbiri uygun değilse FP32 gönderir. Sabit sıkıştırma kipleri bu hata sınırını uygulamaz. [TCP katmanı](../../crates/transport/src/matrix.rs) tür ve uzunluğu denetler. Tensor toplamında gönderen de kendi katkısını aynı baytlardan açar. `activation_tx` biçim başına blok sayısını, yükü ve FP32 karşılığını bildirir. Kayıplı aktarımın logit ve token sapması ile dönüştürme maliyeti için kabul ölçümü açık.
 
 ### H6–H8 · Bağlantı ve algoritmayı birlikte değerlendir
 
 | Öncelik | Veri yolu | Doğrulama |
 | --- | --- | --- |
-| 🔴 | Mevcut Wi-Fi QUIC, USB tethering, USB-C Ethernet ve doğrudan kablolu Ethernet | Aynı QUIC/mTLS oturumu ayarları, model, dilim, MTU kaydı ve güç koşullarıyla A3 ve A2'yi tekrarla |
+| 🔴 | Mevcut Wi-Fi TCP, USB tethering, USB-C Ethernet ve doğrudan kablolu Ethernet | Aynı TCP/mTLS oturumu ayarları, model, dilim, MTU kaydı ve güç koşullarıyla A3 ve A2'yi tekrarla |
 | 🟠 | Wi-Fi Direct, Wi-Fi 6E/7, Android USB bulk | Donanım ve sürücü desteğini kontrol et. USB bulk için ayrı çerçeveleme, kimlik doğrulama ve akış kontrolü maliyetini yaz |
 | 🟡 | Uygun PC'lerde RDMA, Thunderbolt RDMA destekli Mac worker | Donanım varsa taşıma prototipi kur. Metal hesaplama adaptörünü ayrı deneyde değerlendir |
 
-**H6 rota desteği** — `--usb-tether` Linux PC ve tek Android için [USB arayüzlerini ve iki yönlü rotayı](../../theta_model/usb.py) doğrular. QUIC uçlarını ilgili IPv4 adreslerine bağlar ve oturum açılışında karşı adresi kontrol eder. Paylaşımı veya sistem rotasını değiştirmez. USB trafiği fiziksel cihazlarla doğrulandı. Eş koşullarda Wi-Fi karşılaştırması açık.
+**H6 rota desteği** — [USB keşfi](../../theta_model/usb.py) PC ile bir veya birkaç Android, iki telefon ve yalnızca aktarım yapan Linux PC yollarını ayırır. Her uç için iki yönlü adres ve rota doğrulaması gerekir. Aşağıdaki eski fiziksel sonuçlar TCP geçişine ait değildir.
 
 #### USB-C ile iki GPU
 
@@ -391,7 +534,7 @@ Linux PC'de Radeon ve Android'de Adreno 810 aynı TinyLlama Q4_K_M isteğini Vul
 
 ADB'nin bağlı olması verinin USB'den gittiğini kanıtlamaz. Her iki uçta seçilen IP, rota ve arayüz bayt farklarını doğrula. PC üzerinden USB yönlendirmesi kullanılırsa PC'nin model hesaplamasına katılmadığını ve aktarma yükünü kaydet. Desteklenmeyen bağlantıyı ölçülmüş gibi raporlama.
 
-H8, bağlantı başına RTT, bant genişliği, kayıp, p95, ortak kanal yükü, mesaj boyutu ve grup büyüklüğüne göre algoritma seçer. B4 cihazları, F3 modelin dağıtım biçimini seçer. Kararları aynı raporda ayrı alanlarda tut. Yeni yol ölçülemezse doğrulanmış QUIC yoluna dön.
+H8 cihaz grubunu B4, bölümlemeyi B3 ile değerlendirir. Doğrudan yol, merkezden iletim ve PC üzerinden iki atlama farklı maliyetlere sahiptir. Doğrulanmamış USB rotası kabul edilmez. Kopmada yeni kimliklerle tekrar bağlanılır. Uygulanabilir aday yoksa istek durur.
 
 ## 11. I — Prefill ve decode için ayrı planlar
 
@@ -449,18 +592,18 @@ Taşıma ilk seçimden önceyse maliyetini TTFT'ye de yansıt. Örtüşen sürel
 ### J9–J11 · Ağ verisini doğrudan tüketme
 
 - **J9** — [MatrixLink](../../crates/transport/src/matrix.rs) ile `receive_into()` gelen pipeline satırını önceden ayrılmış FP32 hedefe okur. Ara rankta bu hedef eşlenmiş yuva olabilir. Rank 0 son sonucu tekrar kullanılan host vektörüne alır. Başlık, boyut, sıra ve değer doğrulamaları korunur.
-- **J10** — Little-endian `send_owned` yolunda `Bytes::from_owner` yuvayı tutar. Quinn `write_chunk` ile aynı belleğin dilimlerini alır. Gönderim çağrısının bitmesi veya iptali tek başına yuvayı serbest bırakmaz. Yeniden iletim dahil son referansın bırakılması gerekir. Ödünç gönderim ve big-endian dönüştürme yolları korunur.
+- **J10** — Little-endian `send_owned` ve `send_shared` yolları sahipli veriyi ödünç dilimler halinde TLS yazıcısına verir. Kısmi yazımda imleç ilerletilir. Eşlenmiş bellek son kullanıcıdan ve GPU tamamlanmasından önce havuza dönmez.
 - **J11 uygulandı** — İki ranklı tensor planında [DAG](../../crates/inference/examples/stage/dag.rs) her uygun attention ve FFN projeksiyonunun GPU okuma tamponunu toplama için saklar. Toplu sonuçta her satır kendi ofsetini kullanır. [Vulkan](../../backends/vulkan/src/reduction.rs) karşı rankın katkısını dört yuvalı RX havuzunda alır. `receive_into()` kimlik, adım, blok sırası, uzunluk, sonlu değer ve akış sonunu doğruladıktan sonra [kernel](../../backends/vulkan/src/reduction.wgsl) aynı yuvaya `residual + (yerel + uzak)` yazar. Hatalı alımda GPU işi gönderilmez. DAG, sonuç tamamlanıp doğrulanınca bir sonraki düğümü serbest bırakır.
 
 **Kalıcı tensor yolu** — Tek satırlı, izsiz, yerel attention kullanan Vulkan yürütmesinde [tensor adımı](../../backends/vulkan/src/activation/tensor.rs) residual ve yuvarlanmış yerel katkıyı ayrı yuvalarda tutar. [Shader](../../backends/vulkan/src/activation/tensor.wgsl) GPU üzerinde INT8, FP16, BF16 veya FP32 biçimini seçip ağ yükünü hazırlar. Gönderici aynı bitlerden yerel katkıyı oluşturur. Alıcı `receive_encoded` ile tek blokluk yükü doğrudan eşlenmiş yuvaya okur. Tür, uzunluk, sıra, sonluluk ve akış sonu doğrulanınca GPU sıkıştırılmış veriyi açar ve toplama ile sonraki RMSNorm'u aynı komut gönderiminde çalıştırır. Son katmandan sonra tam sonuç hosta döner. KV imleçleri başarılı tamamlanmadan ilerletilmez.
 
-Bu yol 8–4096 elemanlı, dördün katı genişlikte uyumlu projeksiyonlar ister. Her katmanda ağ gönderimi için GPU okuma tamponuna aktarım ve Quinn için sahipli bayt kopyası sürer. `tensor_resident_layers` bu yoldaki satır-katman sayısıdır. `gpu_resident_readbacks` son aktivasyonu sayar, ağ katkılarının sayısını vermez. Çok satırlı tensor pencereleri genel projeksiyon yolunu kullanır. Katman grupları yerel P0 zincirini ve grup sınırında pipeline kodlayıcısını kullanır.
+Bu yol 8–4096 elemanlı, dördün katı genişlikte uyumlu projeksiyonlar ister. Uyumlu tek satırlı zincirde kodlayıcı paylaşımlı TX yuvasına yazar. TCP aynı aralığın sahipliğini alır. `tensor_resident_layers` bu yoldaki satır-katman sayısıdır. `gpu_resident_readbacks` son aktivasyonu sayar, ağ katkılarının sayısını vermez. Çok satırlı tensor pencereleri genel projeksiyon yolunu kullanır. Katman grupları yerel P0 zincirini ve grup sınırında pipeline kodlayıcısını kullanır.
 
 **Genel J11 yolunun sınırları** — Eşlenebilir Vulkan belleği, uygun satır hizalaması, yeterli bütçe ve GPU'da saklanabilen projeksiyon gerekir. `--reduce-block` parçalı CPU yolunu seçer. Konum izi, CPU backend'i ve desteklenmeyen projeksiyonlar CPU toplamasını kullanır. Yerel katkı ağ için hosta okunur, FP32 aktarımında GPU toplaması için yeniden yüklenmez. Sıkıştırılan katkı açıldıktan sonra GPU'ya tekrar yazılır. Residual GPU'ya yazılır ve toplam bir sonraki host işlemi için okunur. Bu yol P0'ın tüm katmanları kapsayan zincirinden bağımsızdır.
 
 **J11 doğrulaması** — `gpu_reductions` tamamlanmış GPU toplamalarını, `gpu_ahb_reductions` bunların Android donanım tamponu kullanan alt kümesini sayar. Kapsamı rank başına `gpu_reductions / all_reduce` ile izle. Tam kapsamada her satır-katman çifti için yerel attention ile bir, bölünmüş attention ile iki toplama gerçekleşir. [Vulkan testi](../../backends/vulkan/src/attention.rs) ters sıradaki satırları FP32 referansıyla karşılaştırır ve eski tahsisleri reddeder. [Taşıma testleri](../../crates/transport/src/matrix.rs) eksik, geç ve yinelenen katkıları denetler. Performans karşılaştırması açık.
 
-**Yolu doğrulama** — [Entegrasyon testlerinde](../../tests/test_native_model.py) `gpu_shared_slots` dört yuvanın pencere dağılımını, `gpu_ahb_windows` Android donanım tamponu kullanan pencere sayısını gösterir. `gpu_shared_rx` ve `gpu_shared_tx` satır sayar. `quinn_owned_tx` paylaşımlı gönderimlerin sahiplik devredilen alt kümesidir. `gpu_resident_tokens` değerini tüm dizilerdeki üretilen tokenlarla karşılaştır. GPU bekleme, gönderim ve ileri geçiş süreleri iç içe olabilir. Süreleri toplama.
+**Yolu doğrulama** — [Entegrasyon testlerinde](../../tests/test_native_model.py) `gpu_shared_slots` dört yuvanın pencere dağılımını, `gpu_ahb_windows` Android donanım tamponu kullanan pencere sayısını gösterir. `gpu_shared_rx` ve `gpu_shared_tx` satır sayar. `tcp_owned_tx` paylaşımlı gönderimlerin sahiplik devredilen alt kümesidir. `gpu_resident_tokens` değerini tüm dizilerdeki üretilen tokenlarla karşılaştır. GPU bekleme, gönderim ve ileri geçiş süreleri iç içe olabilir. Süreleri toplama.
 
 ### J12, J15 ve J16 · Karar deneyleri
 
@@ -468,25 +611,186 @@ Bu yol 8–4096 elemanlı, dördün katı genişlikte uyumlu projeksiyonlar iste
 | --- | --- | --- |
 | J12 | wgpu ve Rust ash ile aynı kuantize matvec, paylaşımlı tampon, submission ve GPU tamamlanma deneyi | Yerel prototip avantajını gerçek token gecikmesinde doğrula. Desteklenmeyen özellikler için wgpu yolunu koru |
 | J15 | Değişken bağlam, erken EOS, iptal ve tekrarlı model yüklemede tepe bellek, iç israf, en büyük boş blok ve tahsis gecikmesi | Sızıntıyı parçalanmadan ayır. Gerçek sürücü verisi ile uygulama havuzu ölçümünü etiketle |
-| J16 | Uyumlu PC'de RDMA, uygun NVIDIA sisteminde GPUDirect RDMA, destekli Mac'te Thunderbolt RDMA ve QUIC referansı | Donanım, sürücü, bellek kaydı, erişim yetkisi ve güvenli bağlantı kapanışını doğrula. Wi-Fi üzerinden uygulama kopyalarının azalmasını RDMA olarak raporlama |
+| J16 | Uyumlu PC'de RDMA, uygun NVIDIA sisteminde GPUDirect RDMA, destekli Mac'te Thunderbolt RDMA ve TCP referansı | Donanım, sürücü, bellek kaydı, erişim yetkisi ve güvenli bağlantı kapanışını doğrula. Wi-Fi üzerinden uygulama kopyalarının azalmasını RDMA olarak raporlama |
 
 **Kabul kaydı** — G1 referansına göre token başına CPU↔GPU geçiş sayısı, iki yönde bayt, host bekleme süresi, ağ paketleme kopyaları, tahsis sayısı, p95 ve tepe belleği birlikte yaz. Sıfır kopya ifadesini yalnızca ölçülen üretici–tüketici sınırı için kullan. Aynı model, giriş, token dizisi ve hata testleriyle doğrula.
 
-## 13. Teslim sırası ve kabul kaydı
+### J17 · Model dilimlerinin yeniden kullanımı
 
-**P2 sonrası öncelikler**
+[Plan oluştururken](../../theta_model/plan.py) üretilen dilim özetini [Android dağıtımında](../../theta_model/runtime.py) sorgula. Model özeti, ağırlık biçimi, dilim aralıkları ve paketleme sürümü aynıysa cihazdaki dosyanın boyutunu ve özetini doğrula. Eksik dosyayı geçici ada aktar, doğrulandıktan sonra atomik olarak yayımla. Oturum anahtarları, sertifikalar ve KV verisi bu önbelleğe girmez. Disk kotası dolduğunda açık oturumun kullandığı dilimi silme. Kazancı yükleme süresi ve gönderilen ağırlık baytlarıyla değerlendir.
+
+## 13. K — İki Android cihazda asenkron tensor paralelliği
+
+**Hedef** — Tek dizide bir sonraki tokenın hazır olma süresini kısalt. İlk hedef iki Android telefon. Tablet yok. PC yalnızca yönetim ve ölçüm yapar, model ağırlığı çalıştırmaz. İki süreç doğrudan haberleşir. PC üzerinden yönlendirme gerekiyorsa bunu ayrı bir topoloji olarak kaydet. İki telefonda da GPU referans yolu kalır. [Backend seçicisinde](../../crates/device/src/lib.rs) bugün CPU, Vulkan ve CUDA var. [Oturum testi](../../crates/inference/src/session.rs) NPU adını reddediyor. QNN/Hexagon ve GPU–NPU paylaşımı bu bölümün geliştirme hedefidir.
+
+### İş bölümü ve zorunlu bağımlılıklar
+
+Her cihaz attention ve KV geçmişini yerel tutar. Aynı FFN kanal aralığı gate/up satırlarına ve down sütunlarına uygulanır. İki cihazın dilimleri kesişmez ve birleşimleri tüm kanalları örter. Her cihaz kendi down sonucunu üretir. Karşılıklı katkılar doğrulanınca her cihaz aynı toplamı kendi residual akışına **bir kez** ekler. Farklı aritmetik kullanan cihazlarda yerel attention sapmasını ayrıca izle.
+
+```text
+Her rank, konum t ve katman L
+  GPU  RMSNorm → attention + KV → residual → RMSNorm
+                                               ↓ hazır olayı
+  GPU veya NPU                    gate/up → SwiGLU → down
+                                               ↓
+  TX                              kodla → sahipli gönderim → son referans
+                                    ↓ aynı bitlerden yerel katkı
+  RX   eşe ait yuvayı ayır → al → doğrula ──→ GPU toplama + residual
+                                                        ↓
+                                         L+1 RMSNorm veya çıktı
+```
+
+- **Mevcut K2 adımı** [Tek satırlı Vulkan FFN döngüsü](../../crates/inference/examples/stage/dag.rs) GPU gönderiminden sonra eşin kodlanmış katkısını almayı yerel GPU sonucu ve TX ile eşzamanlı yürütür. Aynı adımda tek okuyucu vardır. Yerel gönderim ile doğrulanmış RX birlikte bitmeden sonraki adıma geçilmez. Son okuma adımında ağ alımı açılmaz. Hata istek yürütmesini durdurur. KV imleçleri başarılı tamamlanmada ilerler.
+- **Sayaçlar.** `tensor_rx_early` yerel GPU sonucunun gözlenmesinden önce tamamen doğrulanan RX sayısıdır. Payda `tensor_resident_layers`. Sıfır, kısmi örtüşmeyi dışlamaz. Bu yolda `gpu_wait_ns` yerel sonucun gözlenmesine kadar geçen süreyi, `transfer_wait_ns` ardından açıkta kalan TX/RX süresini kapsar. Yuva hazırlığı bu ilk süreye girebilir. Bunlar saf kernel ve hat süreleri değildir.
+- **Sonraki adım.** TX verisini değişmez bağımsız bir tutamaçta sakla. TX için kredi ve sıra garantisi alındığında yerel ve uzak katkıları hazır olan toplamayı gönderim kuyruğunun boşalmasından ayır. İletim başarısızsa ilgili epoch'u iptal et. Doğrulanmamış tokenı yayınlama. Dolu halkada yalnız ilgili üreticiyi durdur. Bir sonraki katmanın aynı diziye ait attention hesabı toplamayı atlayamaz.
+
+### Sıfır kopyanın sınırı ve tampon sözleşmesi
+
+**Kabul sınırı** model ısındıktan sonra aynı cihazdaki operatörler arasında ara aktivasyonun gereksiz kopyalanmaması ve aktarım için ek uygulama tamponuna taşınmamasıdır. Kodlama yeni bir gösterim üretir, onun maliyetini ayrıca say. Aynı fiziksel tahsisi kullandığı gösterilemeyen sürücü veya ağ içi adımları bilinmiyor olarak kaydet. USB paylaşımı ve Wi-Fi üzerindeki TCP için uçtan uca RDMA iddiası yoktur.
+
+| Geçiş | Bugün | Hedef ve geri dönüş |
+| --- | --- | --- |
+| GPU → GPU | Uyumlu yerel zincirde ara değerler GPU'da | Operatörler arasında host okuması ve ek tampon kopyası sıfır. Desteklenmeyen şekli gerekçesiyle raporla |
+| GPU → NPU → GPU | Backend yok | Aynı AHardwareBuffer tahsisini iki tarafa bir kez kaydet. Veri düzeni, tür, hizalama, erişim ve fence aktarımı doğrulanamazsa FFN'i Vulkan'da tut |
+| Tensor GPU → TCP | Vulkan paylaşımlı TX veya sahipli FP32 satır görünümü | Eşleme desteklenmiyorsa okuma havuzu ve CPU dönüşümü kullanılır |
+| TCP → GPU | `receive_encoded` tek blokta eşlenmiş RX yuvasına yazar | Çok blokta ofset, kapsam, FIN ve sonluluk doğrulaması. Eksik blokta sonucu görünür kılma |
+| Son katman → seçim | Kalıcı FFN yolunda CPU eşlenmiş satırı doğrudan okur | Uyumlu yerel head için norm, projeksiyon ve argmax GPU'da. Yalnız kimlik ve gerekiyorsa skor oku. Dağıtık head aktivasyon aktarımını ayrıca say |
+
+**CUDA ve alternatif yollar.** [CUDA eşlemesi](../../backends/cuda/src/driver/mapped.rs) giriş dilimini ve sonuç vektörünü çağrı boyunca kaydeder. FFN ara değeri cihazda kalır. Sürücü eşlemeyi reddederse kullanılabilirlik için cihaz tamponlarına dönülür. Ağırlıkların VRAM yüklemesi korunur. Kayıt ve PCIe erişimi maliyetlidir. Sıfır açık kopya sayacı tek başına hızlanma kanıtı sağlamaz.
+
+[TCP aktarımı](../../crates/transport/src/matrix.rs) FP32 ara rank geçişinde doğrulanan RX yuvasını gönderim için yeniden kullanır. FP16, BF16 ve INT8 alımı hedef satırda açılır. Kayıplı kodlamanın yerel aynası ve TLS tamponları ayrıca hesaba katılır.
+
+**Ömür.** Her yön ve çalışma alanı için başlangıçta dört yuva kullan. TX, RX ve residual aynı anda yazılabilir bir aralığı paylaşamaz. J3 bütçesine fiziksel tahsisi bir kez yaz. Tutamaçta havuz, yuva, nesil, ofset, uzunluk, veri türü, düzen ve son üretici olayı bulunur. İletişim anahtarına plan özeti, epoch, dizi, KV konumu, katman, işlem, kaynak rank ve blok sırası bağlanır. Mevcut tel biçiminde eksik alanlar için sürüm ve yetenek uzlaşması gerekir.
+
+```text
+Boş → tek yazıcı → üretici tamamlandı → salt okunur tüketiciler → boş
+                    ↘ iptal → yeni erişimi kapat → son tüketiciyi bekle → nesli artır
+```
+
+GPU ve NPU tamamlanması, görünürlük ve erişim devri ayrı koşullardır. Uyumlu dış fence yoksa olay beklemesini ayrı sınırlı kuyrukta yap veya paylaşımı kapat. CPU erişiminde gerekli eşleme ve önbellek işlemlerini uygula. TLS yazımı son referansı bırakmadan TX'i geri verme. Zaman aşımı tek başına yeniden kullanım izni vermez. Geç bildirim yeni nesle dokunamaz. Kapanışta önce yeni işleri kes, uçuşta olan işleri bitir veya güvenle iptal et, sonra kayıtları ve tahsisleri bırak.
+
+### K2–K3 · Gönderim ile toplamanın bağımlılıklarını ayırma
+
+[Tensor zinciri](../../backends/vulkan/src/activation/tensor.rs) kodlama ve yerel katkıyı aynı dispatch içinde bağımsız hedeflere yazar. Taşıma katmanı eşlenmiş TX görünümünü son referansa kadar tutar. [Tam TP](../../backends/vulkan/src/reduction.rs) uyumlu paketli projeksiyonda aynı sahiplik modelini kullanır. Dolu TX halkasında sınırlı okuma havuzuna döner. [Yerel testler](../../tests/test_calibration.py) iki rankta FP32 prefill ve decode katmanlarında açık kopya, host kopyası ve ara okuma sayaçlarını denetler. Son logits, yükleme, sürücü ve TCP içi işlemler bu kabulün dışındadır.
+
+Önceki yol için D = 2048, 22 katman ve FP16 için koddan türetilen yaklaşık kopya bütçesi rank başına bir decode konumunda şöyledir.
+
+| İşlem | Önceki açık kopya | Paylaşımlı Vulkan yolu |
+| --- | ---: | --- |
+| Yerel katkıyı saklama | 176 KiB | Shader yuvarlanmış yerel katkıyı doğrudan reduction yuvasına yazıyor |
+| Kodlanmış çıktıyı okuma tamponuna taşıma | 176 KiB + 88 B | Uyumlu cihazda shader doğrudan paylaşımlı TX yuvasına yazıyor |
+| Quinn yükünü oluşturma | 88 KiB | Quinn doğrulanmış aralığı sahipli görünümle alıyor |
+
+Önceki yolda toplam yaklaşık 440 KiB ek kopya vardı. Bu hesap son aktivasyonu, sürücü içi hareketleri ve ağ trafiğini dışarıda bırakır. FP16 için tek yöndeki 88 KiB ağ yükü, kopyalar kaldırıldığında da taşınır.
+
+```text
+GPU kodlama ─┬─ yerel katkı hazır ─────────┐
+             └─ TX sırası ve kredi alındı ─┼─ GPU toplama → sonraki katman
+RX doğrulandı ─────────────────────────────┘
+TX gönderimi → son ağ referansı bırakıldı → yalnız TX yuvasını iade et
+```
+
+K2 için sınama sırasında TX kabul edildikten sonra tamamlanmasını geciktir. Yerel katkı ve RX hazırsa toplama ilerlemeli, TX yuvası yeniden yazılmamalı. TX hatasında yeni iş kabulünü kes, ilgili epoch'u iptal et ve doğrulanmamış KV ya da tokenı yayımlama. Bozuk FIN, ters sırada tamamlanma, dört dolu yuva ve iptal sonrasında referans sayısını denetle. K3 kabulünde üç kopya sayacını, açıkta kalan beklemeyi ve geri dönüş nedenini ayrı raporla.
+
+### Senkronizasyon ve iletişim bütçesi
+
+1. **Tur sayısı.** TinyLlama'da tam TP 44, tüm FFN'leri paylaşan yerel attention 22 karşılıklı toplama gerektirir. Bunlara token onayları dahil değildir. Aynı matematikle 22'nin altına inmek için bazı FFN'leri iki cihazda da tam çalıştırmayı dene. İki rankta tam ağırlığı ve bütçesi bulunan `r` katman için `22 − r` tur kalır. Tek cihazda hesaplayıp diğerine sonucu yayınlamak hâlâ iletişim gerektirir. Karışık planda sayısal sapma veya bellek sınırı aşılırsa eski plana dön.
+2. **Kritik yol.** Her katman için iki rankın yerel attention, FFN, dönüşüm ve kuyruk maliyetini tahmin et. Paylaşılan katmanın maliyeti geç biten rankın süresi artı örtüşmeyen iletişim ve reduction süresidir. Tam çoğaltmanın maliyeti daha yavaş tam FFN yoludur. Birikimli ağırlık, KV ve uçuşta tampon bütçeleri içinde toplam gecikmeyi en aza indir. Tekil aşama p95 değerlerini toplamak yerine uçtan uca dağılımı doğrula.
+3. **Bayt ve mesaj.** H5'te yalnız izin verilen hata sınırını sağlayan biçimleri karşılaştır. Kaydedilen aktarım süresi kodlama, açma ve ek mesaj maliyetini aşmıyorsa FP32 kullan. Kısa satırda tek akış ve tek blokla başla. Büyük satırda blok bazlı down üretimi, TX ve GPU toplamasını örtüştür. Nihai residual için tüm benzersiz bloklar ve FIN gerekir. Blok sayısını azaltılmış toplama turu olarak raporlama.
+4. **Kontrol trafiği.** D3 pencere onayını yalnız bağımsız dizilerde kullan. Tek dizide bir sonraki aktivasyona onay eklemeyi ancak bağımsız zaman aşımı, EOS, son token, iptal ve yinelenen mesaj yolu doğrulanırsa aç. Başarı ölçüsü daha az açıkta kalan bekleme ve aynı sıralı teslimdir.
+
+### Uygulama sırası ve kabul
+
+| Aşama | İş | Durum | Girdi | Kapanış koşulu |
+| --- | --- | --- | --- | --- |
+| P1-K1 | Asimetrik FFN ve katman başına paylaşım | Kısmi | B1–B3 | Blok sınırları ve iki bellek bütçesi korunur. Tam çoğaltılan katmanlar, beklenen tur sayısı ve tahmin hatası doğrulanır |
+| P1-K2 | Erken RX, bağımsız TX ve GPU toplama (M4) | Kısmi | C2, C3, J11, M5 | RX önce veya sonra bittiğinde çıktı aynı kalır. Geciken TX toplamayı durdurmaz. Hatalı FIN ve iptal altında sızıntı olmaz |
+| P1-K3 | Tensor TX sahipliği ve kopyasız çerçeveleme (M13) | Bekliyor | J8–J10, J13, M5 | Ara GPU kopyası, host paketleme kopyası ve yerel seçimde tam satır okuması sıfır. Dört dolu yuvada geri basınç doğrulanır |
+| P1-K4 | Qualcomm QNN/Hexagon FFN adaptörü | Bekliyor | K1, J3 | Gerçek NPU üzerinde gate/up, SwiGLU ve down çalışır. SoC, çalışma zamanı, ağırlık dönüşümü, doğruluk ve gerçek operatör yerleşimi kaydedilir. Sessiz CPU geçişi kabul edilmez |
+| P1-K5 | AHardwareBuffer ve olay devri | Bekliyor | K4, J8, J13 | Aynı tahsis GPU → NPU → GPU arasında yeniden kullanılır. Fence, eski nesil, uyumsuz düzen, iptal ve kapanış testleri geçer |
+| P1-K6 | CPU/GPU/NPU yerleşimi | Bekliyor | K1, K2, K5 | Planlayıcı destek, bellek, geçiş süresi ve ölçülmüş maliyetle her rankta bir FFN yolu seçer. NPU yokken Vulkan veya CPU yolu yeniden üretilebilir |
+| P1-K7 | İki Android cihazda kabul | Bekliyor | K2, K3, K6 | İki ayrı telefonun gerçek NPU sayaçları, rota, kopya dökümü, kalite ve tek dizi gecikmesi karşılaştırılır. PC hesaplamaya katılmaz |
+
+**NPU adaptörü.** İlk prototipte yalnız FFN alt grafiği derlenir. Her telefonun hızlandırıcısını ayrı sorgula. QNN yolu ikinci cihazda desteklenmiyorsa uygun başka bir adaptör olmadan K7 çift NPU kabulünü kapatma. Q4_K ve Q6_K ağırlıkların doğrudan kullanılabildiğini varsayma. Gerekli dönüşümü yükleme sırasında yap, tepe bellek ve hata payına ekle. Derlenmiş grafiği model özeti, katman dilimi, şekil, tür, cihaz ve çalışma zamanı sürümüne göre ayır. CPU görevleri hazırlık ve kontrol kuyruğunda kalır. GPU, NPU, RX ve TX sınırlı kuyruklarla tamamlanma olaylarını DAG'a iletir. Çalışan istek sırasında hata olursa kısmen yazılmış KV'yi yayımlama. İlk sürümde yeni yerleşimi istek sınırında ve iki rankın kabulüyle etkinleştir.
+
+**K7 doğrulama sırası.** Önce sentetik küçük modelde FP32 referansı, tam kapsam, tekil residual, eski epoch, sıra dışı tamamlanma ve bağlantı kesintisi testleri. Sonra aynı model, istem, bağlam ve üretim uzunluğunda her telefonu ayrı GPU ile, iki telefonu GPU+GPU ile, ardından her iki cihazda NPU etkin planla karşılaştır. Tek dizi TTFT, decode token/s, p50/p95, açıkta kalan iletişim, tur, uygulama ve hat baytları, kopya baytları, yuva beklemesi, NPU görevleri ve KV tepe belleğini ayrı kaydet. Kayıpsız yolda referans tokenları, dönüşümlü yolda önceden belirlenmiş hata ve token sapması sınırlarını denetle. En hızlı tek telefona karşı tekrarlanabilir kazanç ve kabul edilebilir p95 yoksa iki cihazı hız için varsayılan yapma. Toplam çoklu istek hızını ayrı değerlendir.
+
+## 14. M — Düşük gecikmeli iletişim ve senkronizasyon
+
+**Hedef** — Aynı model ve doğruluk düzeyinde, kesinleşen token başına kritik yolda kalan beklemeyi azalt. İlk referans iki ranklı FFN tensor paralelliğidir. Her etkin yol TCP/mTLS kullanır. USB paylaşımı bir IP bağlantısıdır. Yerel AHardwareBuffer kullanımı cihazlar arasında RDMA sağlandığını göstermez.
+
+### İşler ve kabul sahipliği
+
+**Kabul kaydı** sütunu hangi işin kapatılacağını gösterir. Kendi M numarasını taşıyan M1, M2, M5, M7 ve M8 yeni ve **Bekliyor** durumundadır. Diğer dokuz satırın ölçütleri ilgili ana kayda eklenir. Ana kayıt kısmen çalışıyor olsa bile yeni ölçüt için ayrıca kanıt gerekir.
+
+| Madde | Geliştirme | Öncelik | Kabul kaydı | Girdi | Doğrulama |
+| --- | --- | --- | --- | --- | --- |
+| P1-M1 | Kalıcı QUIC akışları | Kapatıldı | Tarihsel | — | Yürütme yolu kaldırıldı. Eski ölçümler yalnız karşılaştırma içindir |
+| P1-M2 | Kalıcı TCP_NODELAY ve karşılıklı TLS | P0 | İşlevsel | H1, A3 | TLS oturum çifti, iptal, eski nesil, kısmi mesaj ve rank kimliği testleri. Fiziksel hız kabulü açık |
+| P1-M3 | Önceden ayrılmış TX/RX bellek bölgeleri | 🔴 P0 | J10 | J4, J9, C3 | Isınma sonrası sabit yükte yeni uygulama tamponu ayrılmaz. Dolu yuva ve iptalde nesil korunur |
+| P1-M4 | Ayrı gönderim ve tamamlanma kuyrukları | 🔴 P0 | K2 | C2, C3, J11, M5 | TX kabulünden sonra ağ tamamlanması geciktirilir. Hazır toplama ilerler, TX verisi değişmez |
+| P1-M5 | Kredi tabanlı akış kontrolü | 🔴 P0 | M5 | H1, J10, J13 | Taşma, çift kredi iadesi ve karşılıklı kilitlenme test edilir. İptal sonunda tüm krediler uzlaştırılır |
+| P1-M6 | Token onayını sonraki çerçeveye ekleme | 🔴 P0 | D3 | D2, M7 | Uygun adımda ayrı ACK azalır. Son token, EOS, zaman aşımı ve kopmada tekil teslim korunur |
+| P1-M7 | Onay beklerken geçici yürütme ve KV geri alma | 🔴 P0 | M7 | C1, E2, J13 | Hatalı onayda geçici KV, çıktı ve imleçler son kesin konuma döner. Sonraki token seri referansla eşleşir |
+| P1-M8 | Doğrudan USB Bulk taşıma prototipi | 🟠 P1 | M8 | H1, M5, H6 | Uyumlu cihazda tethering olmadan doğrulanmış çift yönlü aktarım, kablo kopması ve güvenli yeniden açılış sınanır |
+| P1-M9 | USB NCM ve alternatif bağlantı keşfi | 🟠 P1 | H6 | A3 | İki uçta etkin sürücü, arayüz, rota ve trafik doğrulanır. Destek yoksa gerekçe ve kullanılabilir yol kaydedilir |
+| P1-M10 | Küçük mesajlarda maliyete duyarlı kodlama | 🔴 P0 | H5 | H1, G1, A3 | FP32, FP16, BF16 ve INT8 arasında hata sınırını sağlayan en düşük uçtan uca maliyetli biçim seçilir |
+| P1-M11 | Küçük taslak model ve toplu doğrulama | 🔴 P0 | F4 | E1, E4, M7 | Kabul, kısmi ret ve ilk adayda ret sınanır. Taslak maliyeti dahil kesinleşen token/s ve tur/token raporlanır |
+| P1-M12 | Yerel RDMA taşıma araştırması | 🟡 P2 | J16 | H1, J10, J13 | İki uçta uygun donanım varsa bellek kaydı ve gerçek aktarım doğrulanır. Aksi halde yetenek raporu ve TCP geri dönüşü sınanır |
+| P1-M13 | Scatter/gather ve kopyasız çerçeveleme | 🟠 P1 | K3 | J8–J10, J13, M5 | Başlık ve değişmez yük dilimleri tek ara vektörde birleştirilmez. Kısmi yazım ve yeniden iletimde sahiplik korunur |
+| P1-M14 | Taşıma maliyetine duyarlı plan seçimi | 🔴 P0 | B3 | B1, B2, A4, H1 | Tek cihaz, tam TP, FFN ve katman grubu adayları aynı profilde sıralanır. Tahmin hatası ve seçim gerekçesi kaydedilir |
+
+### M1–M5 ve M13 · Veri yolu sözleşmesi
+
+[MatrixLink](../../crates/transport/src/matrix.rs) kalıcı veri ve kontrol bağlantılarını kullanır. [Taşıma katmanı](../../crates/transport/src/tcp.rs) çift yönlü sıra numarasıyla uzunlukları doğrular. Eski M1 yoluna dönüş yoktur.
+
+- **Çerçeve sınırı.** Kalıcı akışta FIN oturumu bitirir. Her mesajı sürüm, sınırlı uzunluk, plan özeti, epoch, dizi, konum, işlem, katman, blok ve biçimle doğrula. Son blok ve toplam boyut doğrulanmadan sonucu yayımlama. Kesik akışı iptal et. Eski eşlerle mevcut akış biçiminde kal.
+- **Kredi ve sahiplik.** Her yön için başlangıç kredisi karşı tarafın ayırdığı boş RX yuvası ve bayt bütçesiyle sınırlıdır. Veri göndermeden önce kredi al. RX tüketicisi tamamlandığında aynı nesil için bir kez iade et. Yerel TX yuvasını son taşıma referansı bırakır. Kredi, ACK ve iptal için veri kuyruğundan bağımsız ilerleyebilen kontrol kapasitesi ayır.
+- **Bağımlılık.** [Bugünkü FFN döngüsünde](../../crates/inference/examples/stage/dag.rs) erken RX vardır. K2 için yerel katkı, doğrulanmış RX ve garantili TX kabulü toplamayı başlatır. Sonraki TX hatası epoch’u geçersiz kılar. Bekleyen işleri ve tamponları güvenli kapat. K3’te önce tek yuva sahipliğini doğrula, ardından M13 ile çok parçalı aktarımı aynı kabul kaydında tamamla.
+
+### M6, M7 ve M11 · Geçici hesap ile kesin teslim
+
+Önce M7 ile tek konumluk geçici pencere kur. Onaylı KV imlecini sabit tut. Geçici sayfaları ve varsa örnekleme durumunu ayrı izle. Eşin önceki tokenı doğruladığı ilk uygun dönüş çerçevesi M6 onayını taşır. Sonraki verinin kendisi onaya bağlıysa bağımsız kontrol yolunu hemen kullan. Onay gelmeden dışarı token verme veya geçici KV’yi kalıcı sayma. Eski, kayıp ve yinelenen ACK, EOS, iptal ve son token için ayrı test yaz.
+
+M11’de [mevcut tek adaylı yolu](../../crates/inference/examples/stage/main.rs) referans tut. Aynı tokenizer ile önce iki, sonra dört taslak tokenı tek dizide nedensel maske ve geçici KV ile doğrula. Bağımsız dizileri gruplayan E4 tek başına yeterli değildir. İlk uyuşmazlıkta yalnız doğrulanmış öneki tut, hedef model kararını uygula ve kalan sayfaları bırak. İlk kabul greedy modunda taslaksız sonuçla birebir eşleşme gerektirir. Her katmanda konumları birlikte göndermeden tur azalması varsayma.
+
+### M8–M10, M12 ve M14 · Bağlantı ve seçim
+
+H6’da önce aktif USB ağ modunu doğrula. M8 için Android Open Accessory ve PC tarafında asenkron USB Bulk desteğini ayrı araştır. NCM bir ağ arayüzüdür, doğrudan Bulk için önkoşul değildir. USB-C konektörü veya sürücü tanımlayıcısı M12 için yeterli kanıt sayılmaz. J16 kapsamında fiziksel RDMA testi yalnız uyumlu iki uçta açılır.
+
+M10 kararında kodlama, kopya, hat ve çözme süresini birlikte kullan. Eşik aşılırsa FP32’ye dön. M14 bu profili yük boyutu, bağlantı, cihaz çifti ve yürütme evresine göre saklar. H8 bağlantı ve collective yöntemini, B3 modelin yerleşimini seçer. Hedef tek diziyse en hızlı uygun tek cihazı da karşılaştır. Fiziksel rota değişince eski tahminleri geçersiz kıl.
+
+<a id="14-teslim-sırası-ve-kabul-kaydı"></a>
+
+## 15. Teslim sırası ve kabul kaydı
+
+**İlk karar** — Aynı derlemede darboğazın eşin geç hazır olması, yerel GPU, kopya veya ağ kaynaklı olup olmadığını ayır. İki taraf eşzamanlı gönderdiğinde her toplama bir tam RTT tutmayabilir. Aktarım beklemesini salt ağ süresi olarak kullanma.
+
+| Sıra | İşler | İlerleme koşulu |
+| --- | --- | --- |
+| 1 · P0 | A2–A4, G1, B2 ve H1 | Tek cihaz ve iki rank referansını aynı sürümle kaydet. Aynı rotada 22 × 4 KiB ve 44 × 8 KiB karşılıklı değişimi hesaplamasız ve gecikme enjeksiyonlu ayır. GPU hazır, RX tamam, TX kabul, TX bitiş ve ACK olaylarını ilişkilendir |
+| 2 · P0 | M3 → M5 → M4 ile K3 tek yuva yolu | Gecikmiş TX altında toplama ilerler. Kopya baytları, yuva beklemesi, geç olaylar ve iptal sonrası kaynak iadesi doğrulanır |
+| 3 · P0 | M2, M10, M14 ve K1 | Eski sürümün karşılaştırılabilir kayıtları varsa aynı yükte değerlendir. Aksi halde hızlanma doğrulanmamış kalır |
+| 4 · P0 | M7 → M6 ve M11 | Önce geri alma güvenliğini kanıtla. Onay birleştirme ve taslak modeli ayrı değerlendir. Kabul edilen token başına tur, bayt, gecikme ve ek KV belleğini raporla |
+| 5 · P1 | M9 → M8, M13, H8 ve B4 | Uyumlu bağlantı ve cihazları karşılaştır. M9’da NCM bulunmaması M8’i engellemez. Ayrı yük dilimlerinde K3 kabulünü kapat |
+| 6 · P1 | E6 → E5, J17 ve K4 → K5 → K6 → K7 | Sıcak istem, model yükleme ve iki telefonda NPU etkisini ayrı doğrula. K7 kapanmadan NPU varsayılan olmasın |
+| 7 · P2 | B5 → B6 ve M12 | MoE doğruluğu ve RDMA donanım uygunluğu ayrı değerlendirilir |
+
+C4’ün geniş performans karşılaştırması ertelendi. F1–F3 donduruldu. F4’ten yalnız M11 kapsamı açıldı. Aşağıdaki eski sıralama önceki kararları izlemek için korunur.
+
+**P2 sonrası kayıt**
 
 **Uygulandı** — Karışık Q4_K/Q6_K projeksiyonları tek ve çok satırlı kalıcı zincire bağlandı. [Sayısal test](../../backends/vulkan/src/attention.rs) tek ve dört satırdaki GQA sonuçlarını üç konum boyunca eşdeğer birleşik ağırlıklarla karşılaştırır. [Entegrasyon testi](../../tests/test_native_model.py) tek ve iki rankta token eşleşmesini, DAG kapsamını, KV iadesini ve pipeline gönderim sahipliğini denetler.
 
 1. Bağımsız RX, GPU ve TX pencereleri uygulandı. C4 performans kabulü açık. Gönderimin bekletildiği bağımlılık testi ve tek pencereyle çıktı karşılaştırması işlevsel kanıttır.
 2. Her rankta zincirin seçilmeme nedenini, yuva bekleme süresini ve kopyalanan baytları kaydet. İzleme yürütme yolunu değiştirmemeli.
-3. Büyük sözlükte toplu çıktı projeksiyonunu küçük gruplara bölmeyi değerlendir. J11 performans karşılaştırması ve J16 açık. F grubu beklemede.
+3. Büyük sözlükte toplu çıktı projeksiyonunu küçük gruplara bölmeyi değerlendir. J11 performans karşılaştırması ve J16 açık.
 
-Aşağıdaki tablo başlangıçtaki bağımlılık sırasını ve kabul için gereken kanıtları gösterir.
+Aşağıdaki tablo tarihsel bağımlılık sırasını gösterir. K7 için A2 karşılaştırmasında tabletin yerini ikinci Android telefon alır.
 
 | Sıra | Çalışma | Sonraki kararı belirleyen kanıt |
 | --- | --- | --- |
-| 1 | A1, I1 ve A2 ile tek telefon, tek tablet ve dağıtık referans | İkinci cihaz aynı istek için hız mı, kapasite mi sağlıyor? |
+| 1 | A1, I1 ve A2 ile iki ayrı telefon ve dağıtık referans | İkinci cihaz aynı istek için hız mı, kapasite mi sağlıyor? |
 | 2 | G1, A3 ve A4 ile GPU, CPU, aktarım ve kritik yol | En pahalı üç bağımlılık ve ölçüm belirsizliği |
 | 3 | J2 → J3 → J14 → J1 ile Android bütçesi. A3 ve G1 sonrası J9 | Sabit sınırı kaldırmadan önce bellek baskısı ve üst sınır testleri |
 | 4 | J4–J5 ve C1–C3 ile ortak tahsis, tutamaç ve görev altyapısı | Sahiplik, hizalama ve güvenli iade |
@@ -520,14 +824,28 @@ Doğruluk / iptal ve hata testleri / kalan rezervasyonlar
 Karar / geri dönüş yolu / sonraki deney
 ```
 
-## 14. Tasarım kaynakları ve Theta deneyleri
+<a id="15-tasarım-kaynakları-ve-theta-deneyleri"></a>
+
+## 16. Tasarım kaynakları ve Theta deneyleri
 
 - [Apple MLX ve RDMA araştırması](https://machinelearning.apple.com/research/mlx-distributed-inference) — CPU–GPU senkronizasyonu, farklı bağlamlarda pipeline ve tensor karşılaştırması, parçalı prefill. G7, I2 ve I3 için deney tasarımı.
 - [WWDC26 dağıtık MLX sunumu](https://developer.apple.com/videos/play/wwdc2026/233/) — JACCL ile collective katmanının ayrılması, bağlantı topolojisi ve RDMA. H1, H2 ve H8 için mimari referans.
 - [MLX](https://github.com/ml-explore/mlx) ve [MLX-LM](https://github.com/ml-explore/mlx-lm) — Ortak bellekte veri ömrü ve model bölme yaklaşımı. G2 ve B1 için kaynak kod incelemesi.
-- [EXO](https://github.com/exo-explore/exo) — Cihaz kaynaklarıyla bağlantı maliyetini birlikte değerlendirme. B4 ve F3 için karşılaştırma.
+- [EXO ana projesi](https://github.com/exo-explore/exo) — İncelenen fork ve tasarım kararları aşağıda ayrı kaydedildi.
 - [Heterojen Mac Studio ölçümü](https://echalupa.com/blog/exo-heterogeneous-mac-studio-cluster) — Aynı cihazlarda farklı iletişim yöntemlerini ve prefill ile decode sonuçlarını ayrı ölçme fikri. Tek kullanıcı deneyini Android için hız hedefi olarak kullanma.
 - [Android MemoryInfo](https://developer.android.com/reference/android/app/ActivityManager.MemoryInfo) ve [Vulkan bellek bütçesi](https://docs.vulkan.org/refpages/latest/refpages/source/VK_EXT_memory_budget.html) — J2 ve J14 için sistem baskısı ve GPU tahsis sınırları.
 - [Android AHardwareBuffer](https://developer.android.com/ndk/reference/group/a-hardware-buffer) ve [Vulkan Android dış belleği](https://docs.vulkan.org/refpages/latest/refpages/source/VK_ANDROID_external_memory_android_hardware_buffer.html) — J6–J8 için paylaşım, biçim ve sahiplik koşulları.
 
 Bu kaynaklar mimari referanstır. Theta kendi GGUF motorunu korur. Apple donanımında ölçülen hızlar Android veya Wi-Fi için kabul eşiği oluşturmaz.
+
+### EXO incelemesi
+
+Referans [techsd/exo-AI-cluster, 9b5cae3](https://github.com/techsd/exo-AI-cluster/tree/9b5cae3db67418f6914897b54d1db0a9d9b713b6) sürümüdür. Theta kendi GGUF, Vulkan ve TCP/mTLS yollarını korur. Apple Silicon ve Thunderbolt sonuçları Android performans hedeflerine aktarılmaz.
+
+| İncelenen uygulama | Theta kararı |
+| --- | --- |
+| [Yerleşim](https://github.com/techsd/exo-AI-cluster/blob/9b5cae3db67418f6914897b54d1db0a9d9b713b6/src/exo/master/placement.py) ve [topoloji](https://github.com/techsd/exo-AI-cluster/blob/9b5cae3db67418f6914897b54d1db0a9d9b713b6/src/exo/shared/topology.py) | B4 ve H8 bağlantı grafiğini kullanır. Bellek uygunluğundan sonra operatör ve ağ maliyetleriyle seçim yapılır. |
+| [Model stratejileri ve bağımlılıklar](https://github.com/techsd/exo-AI-cluster/blob/9b5cae3db67418f6914897b54d1db0a9d9b713b6/src/exo/worker/engines/mlx/auto_parallel.py) | B5 ve B6 mimariye göre bölünmeyi tanımlar. K2 bağımlılıkları DAG olaylarına taşır. Llama için tam TP ve yerel attention seçenekleri ayrı kalır. |
+| [Ring ve JACCL seçimi](https://github.com/techsd/exo-AI-cluster/blob/9b5cae3db67418f6914897b54d1db0a9d9b713b6/src/exo/worker/engines/mlx/utils_mlx.py) | H1 ve J16 algoritma ile fiziksel taşıma seçimini ayırır. |
+| [KV önbelleği](https://github.com/techsd/exo-AI-cluster/blob/9b5cae3db67418f6914897b54d1db0a9d9b713b6/src/exo/worker/engines/mlx/cache.py) ve [üretim](https://github.com/techsd/exo-AI-cluster/blob/9b5cae3db67418f6914897b54d1db0a9d9b713b6/src/exo/worker/engines/mlx/generator/generate.py) | E5 en uzun ortak başlangıcı arar. E6 ortak sayfaları referansla paylaşır. |
+| [Dilim indiricisi](https://github.com/techsd/exo-AI-cluster/blob/9b5cae3db67418f6914897b54d1db0a9d9b713b6/src/exo/download/impl_shard_downloader.py) | J17 doğrulanmış ağırlık dilimlerini cihazda tekrar kullanır. |

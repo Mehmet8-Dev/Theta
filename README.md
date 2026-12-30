@@ -4,7 +4,7 @@ Yerel ağdaki cihazlarla dağıtık AI inference.
 
 Bir PC ile üç Android telefon ve bir tableti aynı yerel ağda kullanan, [Theta model motoru](docs/architecture/runtime.md) için çalışma alanı. PC, C2 sunucusunu ve ayrı bir worker sürecini barındırır. Worker yönetimi CLI veya yerel React paneli üzerinden yapılır. Metin üretimi için CLI araçları doğrudan [C2 yerel API’sine](benchmarks/inference/c6/README.md) bağlanır.
 
-**[P0 açık](docs/MVP.md).** Linux süreçleri arasında gRPC kontrolü, mTLS ile QUIC aktarımı, iptal ve PostgreSQL geçmişi çalışıyor. Android ARM64 debug paketi üretildi. Fiziksel Android ve Wi-Fi deneyleri bekliyor. Ağ deneyleri sentetik U8 verisi taşıyor. [B1](docs/architecture/runtime.md#b1--yerel-f32-çarpımı) ile tek cihazda Theta F32 matris çarpımı çalışıyor. [B2–B3](docs/architecture/matmul.md) ile iki worker gerçek QUIC üzerinden tek matris çarpımını paylaşabiliyor. [B4](docs/architecture/reduce.md) ile 2, 3 ve 5 Linux worker üzerinde Reduce ve All-Reduce doğrulandı. [B5](docs/architecture/weighted.md) ile C2, cihaz profillerine göre K dilimlerini seçebiliyor. [B6](tests/fault-injection/README.md) ile worker kaybında grup durduruluyor ve yeni planla yeniden çalışabiliyor. [C2 yerel örneği](benchmarks/inference/c2/README.md) Stories260K ile çok adımlı metin üretir. [C4](benchmarks/inference/c4/README.md) aynı modelin ileri geçişini 2–4 Linux CPU sürecine dağıtır. [C5](benchmarks/inference/c5/README.md) ile bu süreçler ortak token seçimi ve yerel KV önbellekleriyle metin üretir.
+**[P0 açık](docs/MVP.md).** Linux süreçleri arasında gRPC kontrolü, mTLS ile TCP aktarımı, iptal ve PostgreSQL geçmişi çalışıyor. Android ARM64 debug paketi üretildi. Fiziksel Android ve Wi-Fi deneyleri bekliyor. Ağ deneyleri sentetik U8 verisi taşıyor. [B1](docs/architecture/runtime.md#b1--yerel-f32-çarpımı) ile tek cihazda Theta F32 matris çarpımı çalışıyor. [B2–B3](docs/architecture/matmul.md) ile iki worker gerçek TCP üzerinden tek matris çarpımını paylaşabiliyor. [B4](docs/architecture/reduce.md) ile 2, 3 ve 5 Linux worker üzerinde Reduce ve All-Reduce doğrulandı. [B5](docs/architecture/weighted.md) ile C2, cihaz profillerine göre K dilimlerini seçebiliyor. [B6](tests/fault-injection/README.md) ile worker kaybında grup durduruluyor ve yeni planla yeniden çalışabiliyor. [C2 yerel örneği](benchmarks/inference/c2/README.md) Stories260K ile çok adımlı metin üretir. [C4](benchmarks/inference/c4/README.md) aynı modelin ileri geçişini 2–4 Linux CPU sürecine dağıtır. [C5](benchmarks/inference/c5/README.md) ile bu süreçler ortak token seçimi ve yerel KV önbellekleriyle metin üretir.
 
 ## Başlangıç
 
@@ -19,7 +19,7 @@ Kalıcı kurulum için `./theta doctor` ve `./theta install --autostart` kullan.
 | Soru | Belge |
 |---|---|
 | İki worker tek bir matrisi nasıl çarpar? | [Grafik, dağıtık F32 çarpımı ve kabul kaydı](docs/architecture/matmul.md) |
-| QUIC aktarımını nasıl ölçerim? | [A5 ağ deneyi ve komutları](benchmarks/network/README.md) |
+| TCP aktarımını nasıl ölçerim? | [A5 ağ deneyi ve komutları](benchmarks/network/README.md) |
 | İki worker ile nasıl denerim? | [A4 kayıt, plan ve iptal](docs/protocol/membership.md) |
 | Sıradaki işler neler? | [Ana plan](docs/MVP.md) · [Altyapı](docs/plans/P0-A.md) · [Hesaplama](docs/plans/P0-B.md) · [Inference](docs/plans/P0-C.md) · [P1](docs/plans/P1.md) |
 | Altyapı nasıl doğrulanıyor? | [P0-A iş listesi](docs/P0.md) |
@@ -62,7 +62,7 @@ Rust testleri sistemde protoc veya çalışan bir veritabanı servisi gerektirme
 [İkinci Linux PC’yi worker olarak ekle](docs/protocol/second-pc.md)
 
 1. [Docker kılavuzu](infrastructure/docker/README.md) ile PostgreSQL ve etcd'yi başlat. Aynı kabukta `DATABASE_URL` ve `POSTGRES_PASSWORD` yüklü kalsın. Çalışan C2 varsa ikinci süreç açmadan önce durdur.
-2. [PC eşleştirmesiyle](docs/protocol/enrollment.md) bir kez `var/worker.pem` üret. C2'yi aşağıdaki ayarlarla depo kökünden başlat. `PC_IP` için yerel ağ arayüzündeki gerçek IP'yi kullan. Paneli yalnız PC'den aç. Telefonlardan TCP 18443 ve 18444 ile UDP 19444 erişimi gerekir.
+2. [PC eşleştirmesiyle](docs/protocol/enrollment.md) bir kez `var/worker.pem` üret. C2'yi aşağıdaki ayarlarla depo kökünden başlat. `PC_IP` için yerel ağ arayüzündeki gerçek IP'yi kullan. Paneli yalnız PC'den aç. Telefonlardan TCP 18443 ve 18444 ile TCP 19444 erişimi gerekir.
 
 ```bash
 export PC_IP=192.168.1.20
@@ -79,7 +79,7 @@ C2_WEB_TOKEN="$(cat var/operator)" C2_GRPC_ADDR="$PC_IP:18444" \
 ```bash
 export WORKER_BENCH_DIR="$PWD/var/traces"
 mkdir -p "$WORKER_BENCH_DIR"
-WORKER_QUIC_ADDR="$PC_IP:19444" "${CARGO_TARGET_DIR:-target}/debug/worker-daemon" \
+WORKER_TCP_ADDR="$PC_IP:19444" "${CARGO_TARGET_DIR:-target}/debug/worker-daemon" \
     "$PC_IP:18444" var/worker.pem
 ```
 
