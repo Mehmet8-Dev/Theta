@@ -29,16 +29,20 @@ GPU Graph, eşleme ve affinity donanıma ve sürücüye bağlıdır. Android cih
 
 Bu tur, kalıcı hesaplama ve bellek yollarının kalan maliyetlerini kapatır. Yüzde 30 ek ilerleme isteğini yeni bir uygulama paketi olarak ele alıyoruz. Genel kabul tablosunun yüzdesi, çalıştırılmayan deneylerden kredi almaz.
 
-- [ ] Katman ve projeksiyon anahtarlarını yüklemede hazırla.
-- [ ] Host projeksiyonlarına çağıranın sağladığı çıktı tamponunu ekle.
-- [ ] Q, K, V ve birleşik QKV çalışma belleğini işçi başına yeniden kullan.
-- [ ] Attention için RoPE katsayılarını ve skor ölçeğini hazırla.
-- [ ] CPU başlık seçiminde logits vektörü oluşturmadan kazananı hesapla.
-- [ ] CUDA başlığında dense ve paketli ağırlıkların logits değerlerini aygıtta tut ve yalnız kazananı oku.
-- [ ] Dilimlenmiş başlıkta adayları küçükten büyüğe sırayla birleştir ve eşitlikte küçük kimliği koru.
-- [ ] Android’de kalıcı işçileri farklı yüksek kapasiteli çekirdeklere dağıt ve termal baskıda izin maskesini geri yükle.
-- [ ] Pipeline’ın seri yolunda CPU satırını son TCP yazımına kadar elde tut ve sonraki konumda yeniden kullan.
-- [ ] Uygulama durumunu ve kalan fiziksel kabul koşullarını kaydet. Değişiklikleri commit’le.
+- [x] Katman ve projeksiyon anahtarlarını yüklemede hazırla.
+- [x] Host projeksiyonlarına çağıranın sağladığı çıktı tamponunu ekle. Seri RMSNorm ve eşli başlık normalizasyonunu aynı tahsisleri kullanacak şekilde düzenle.
+- [x] Q, K, V ve birleşik QKV çalışma belleğini işçi başına yeniden kullan.
+- [x] Attention için RoPE katsayılarını ve skor ölçeğini hazırla.
+- [x] CPU başlık seçiminde logits vektörü oluşturmadan kazananı hesapla.
+- [x] CUDA başlığında dense ve paketli ağırlıkların logits değerlerini aygıtta tut ve yalnız kazananı oku.
+- [x] Dilimlenmiş başlıkta adayları küçükten büyüğe sırayla birleştir ve eşitlikte küçük kimliği koru.
+- [x] Android’de kalıcı işçileri farklı yüksek kapasiteli çekirdeklere dağıt ve termal baskıda izin maskesini geri yükle.
+- [x] Pipeline’ın seri yolunda CPU satırını son TCP yazımına kadar elde tut ve sonraki konumda yeniden kullan.
+- [x] Uygulama durumunu ve kalan fiziksel kabul koşullarını kaydet. Değişiklikleri commit’le.
+
+**Uygulama kaydı** — CPU başlığı ve GPU dilimleri kazananı [stage](../../crates/inference/examples/stage/math.rs) içinde aynı kimlik sırasıyla seçer. [CUDA PTX](../../backends/cuda/src/select.ptx) normal ve paketli projeksiyonlar için sekiz baytlık aday döndürür. CUDA attention hâlâ host yolunu kullanabilir. Vulkan dense başlık dilimlerinde aygıt içi seçim yoksa bir seferde tek dilim okunur. [Android işçi maskeleri](../../crates/inference/examples/stage/affinity.rs) soğuk durumda çekirdek başına bir öncelik kullanır. Seri pipeline [aynı aktivasyon satırını](../../crates/inference/examples/stage/main.rs) alım ve gönderimde kullanır.
+
+Bu turda işlevsel test ve benchmark çalıştırılmadı. Yeni CUDA seçiminin ve Android çekirdek dağılımının fiziksel kabulü ile tüm decode yolunun tahsissiz olması genel kabul tablosunda açık kalır.
 
 ## T0–T10 · TCP ve USB geçişi
 
