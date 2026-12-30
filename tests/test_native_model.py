@@ -80,6 +80,26 @@ class Native(unittest.TestCase):
         fixture(self.path)
         self.model = Model(self.path)
 
+    @unittest.skipUnless(os.getenv("THETA_STAGE_BIN"), "requires stage executable")
+    def test_head_split_tied_weights_and_remote_winner(self):
+        binary = Path(os.environ["THETA_STAGE_BIN"]).resolve()
+        args = argparse.Namespace(
+            android=[], ranks=2, apk=False, tensor=True, tensor_sync="head", tensor_percent=60,
+            hub="127.0.0.1", context=32, backends="cpu", profile=None, memory="32",
+            hybrid=False, window=2,
+        )
+        with Group(Path(__file__).resolve().parents[1], binary, None, self.model, args) as g:
+            self.assertEqual(g.plan["head_cut"], 3)
+            self.assertEqual(g.plan["cuts"], [0, 4, 4])
+            for _ in range(2):
+                result = g.generate("a", 3)
+                self.assertEqual(result["tokens"], [4, 4, 4])
+                self.assertEqual(result["profile"][1]["layers"], 0)
+                self.assertEqual(result["thermal"]["effective"], 1)
+        args.activation = "int8"
+        with self.assertRaisesRegex(ValueError, "FP32"):
+            Group(Path(__file__).resolve().parents[1], binary, None, self.model, args)
+
     @unittest.skipUnless(
         os.getenv("THETA_STAGE_BIN") and os.getenv("THETA_TEST_VULKAN"),
         "requires stage executable and a physical Vulkan adapter",
@@ -114,6 +134,7 @@ class Native(unittest.TestCase):
                             tx = stats["activation_tx"]
                             self.assertGreater(tx["bytes"], 0)
                             self.assertEqual(tx["bytes"] < tx["fp32_bytes"], mode != "fp32")
+                            self.assertLessEqual(stats["tensor_rx_early"], stats["tensor_resident_layers"])
                             if width == 1 and sync != "full":
                                 self.assertEqual(stats["tensor_resident_layers"], stats["layers"])
                                 self.assertEqual(stats["cpu_jobs"], 0)
@@ -151,24 +172,30 @@ class Native(unittest.TestCase):
                 with Group(Path(__file__).resolve().parents[1], binary, None, Model(dest), args) as g:
                     # Vary both positions and EOS limits, including a partial final window.
                     batch = [("a" * (1 + i % 3), 1 + i % 3) for i in range(15)]
+                    for stage in g.ready:
+                        self.assertTrue(stage.pop("window_ack"))
                     args.pipeline_depth = 1
                     reference = g.generate("a", 3, batch)
                     self.assertTrue(all(s["pipeline"]["rounds"] == 0 for s in reference["profile"]))
+                    self.assertTrue(all(s["ack_windows"] == 0 for s in reference["profile"]))
+                    for stage in g.ready:
+                        stage["window_ack"] = True
                     args.pipeline_depth = 4
                     result = g.generate("a", 3, batch)
                     self.assertEqual(reference["tokens"], result["tokens"])
                     self.assertEqual(reference["batch"], result["batch"])
                     for stats in result["profile"]:
+                        self.assertGreater(stats["ack_windows"], 0)
                         pipeline = stats["pipeline"]
                         self.assertEqual(pipeline["depth"], 4)
                         self.assertGreater(pipeline["rounds"], 0)
                         self.assertTrue(2 <= pipeline["peak_windows"] <= 4)
                         self.assertGreaterEqual(pipeline["peak_phases"], 2)
-                        self.assertEqual(stats["gpu_shared_tx"], stats["quinn_owned_tx"])
+                        self.assertEqual(stats["gpu_shared_tx"], stats["tcp_owned_tx"])
                         self.assertEqual(stats["kv_gpu_pages"]["live"], 0)
                         self.assertGreater(stats["gpu_attention_batches"], 0)
                     for sender, receiver in zip(result["profile"], result["profile"][1:]):
-                        self.assertEqual(sender["quinn_owned_tx"], receiver["gpu_shared_rx"])
+                        self.assertEqual(sender["tcp_owned_tx"], receiver["gpu_shared_rx"])
                     if ranks == 2:
                         args.window = 2
                         args.pipeline_depth = 3
@@ -227,8 +254,8 @@ class Native(unittest.TestCase):
                             self.assertEqual(stats["gpu_resident_layers"], stats["layers"])
                             self.assertEqual(stats["kv_gpu_pages"]["live"], 0)
                             if ranks == 2:
-                                self.assertGreater(stats["quinn_owned_tx"], 0)
-                                self.assertEqual(stats["quinn_owned_tx"], stats["gpu_shared_tx"])
+                                self.assertGreater(stats["tcp_owned_tx"], 0)
+                                self.assertEqual(stats["tcp_owned_tx"], stats["gpu_shared_tx"])
 
     @unittest.skipUnless(
         os.getenv("THETA_STAGE_BIN") and os.getenv("THETA_TEST_VULKAN"),
@@ -300,7 +327,7 @@ class Native(unittest.TestCase):
                 self.assertEqual(receiver["gpu_shared_tx"], receiver["gpu_shared_rx"])
                 for stats in pipeline["profile"]:
                     self.assertTrue(all(stats["gpu_shared_slots"]))
-                    self.assertEqual(stats["quinn_owned_tx"], stats["gpu_shared_tx"])
+                    self.assertEqual(stats["tcp_owned_tx"], stats["gpu_shared_tx"])
                     self.assertEqual(stats["gpu_ahb_windows"], 0)
                     self.assertGreater(stats["gpu_resident_layers"], 0)
                     self.assertEqual(stats["gpu_resident_tokens"], 0)
@@ -328,6 +355,7 @@ class Native(unittest.TestCase):
                         self.assertGreater(stats["gpu_reductions"], 0)
                         self.assertEqual(stats["gpu_reductions"], 2 * stats["layers"])
                         self.assertEqual(stats["gpu_reductions"], stats["all_reduce"])
+                        self.assertEqual(stats["tcp_owned_tx"], stats["gpu_reductions"])
                         self.assertEqual(stats["kv_gpu_pages"]["live"], 0)
                 args.trace_position = 0
                 traced = g.generate("a", 2)
@@ -362,10 +390,10 @@ class Native(unittest.TestCase):
             pc, phone = result["profile"]
             self.assertTrue(all(phone["gpu_shared_slots"]))
             self.assertEqual(phone["gpu_ahb_windows"], sum(phone["gpu_shared_slots"]))
-            self.assertEqual(phone["gpu_shared_rx"], pc["quinn_owned_tx"])
+            self.assertEqual(phone["gpu_shared_rx"], pc["tcp_owned_tx"]+pc["tcp_borrowed_tx"])
             for stats in (pc, phone):
-                self.assertGreater(stats["quinn_owned_tx"], 0)
-                self.assertEqual(stats["gpu_shared_tx"], stats["quinn_owned_tx"])
+                self.assertGreater(stats["tcp_owned_tx"], 0)
+                self.assertEqual(stats["gpu_shared_tx"], stats["tcp_owned_tx"])
                 self.assertEqual(stats["kv_gpu_pages"]["live"], 0)
 
     @unittest.skipUnless(os.getenv("THETA_STAGE_BIN"), "requires stage executable")
