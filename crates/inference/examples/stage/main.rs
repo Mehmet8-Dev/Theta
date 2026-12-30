@@ -1257,7 +1257,10 @@ async fn main() -> Result<()> {
             );
         }
         Some("serve") if a.len() == 6 => {}
-        _ => anyhow::bail!("expected serve DIR INDEX SHA BACKEND BUDGET, probe or pack"),
+        Some("admit-rdma") if a.len() == 4 => {}
+        _ => anyhow::bail!(
+            "expected serve DIR INDEX SHA BACKEND BUDGET, admit-rdma DIR INDEX SHA, probe or pack"
+        ),
     }
     let dir = Path::new(&a[1]);
     let rank: usize = a[2].parse()?;
@@ -1268,6 +1271,19 @@ async fn main() -> Result<()> {
     let hash: [u8; 32] = Sha256::digest(&raw).into();
     ensure!(hex::encode(hash) == a[3], "manifest mismatch");
     let plan: Plan = serde_json::from_slice(&raw)?;
+    if a[0] == "admit-rdma" {
+        plan.check(rank)?;
+        let links = plan.rdma_links(rank);
+        ensure!(
+            !links.is_empty(),
+            "no Thunderbolt ports assigned to rank {rank}"
+        );
+        for (peer, port) in links {
+            infer_transport::admit_thunderbolt_port(port, plan.spec.dim * 4, plan.rdma_direct)
+                .with_context(|| format!("Thunderbolt rank {rank} to rank {peer} on {port}"))?;
+        }
+        return Ok(());
+    }
     let n = plan.weights.len();
     let mut stage = Stage::load(
         plan,

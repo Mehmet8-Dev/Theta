@@ -3,6 +3,7 @@ use infer_core::{
     BootId, Budget, Epoch, Error, NodeId, PROTOCOL_MAJOR, Registration, RunId, TransferPlan,
 };
 
+pub const MODEL_STAGE_RDMA_CAPABILITY: &str = "model-stage-rdma-v1";
 pub const MODEL_STAGE_CAPABILITY: &str = "model-stage-v1";
 
 pub fn model_stage_backend(value: &str) -> bool {

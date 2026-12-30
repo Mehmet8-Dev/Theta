@@ -1,6 +1,6 @@
 //! Two-sided activation transfer. The TCP/mTLS peer supplies rendezvous and
 //! receive credits; the RNIC only sees one owned RX and TX window.
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use std::{
     sync::{
         Mutex,
@@ -106,6 +106,23 @@ impl Drop for Transfer<'_> {
             }
         }
     }
+}
+
+pub(super) fn capacity(payload_bytes: usize) -> Result<usize> {
+    payload_bytes
+        .checked_add(72)
+        .context("RDMA capacity overflow")
+}
+
+/// Check that the assigned local Verbs port can allocate a lane for this stage.
+pub fn admit_thunderbolt_port(port: &str, payload_bytes: usize, direct: bool) -> Result<()> {
+    Lane::open(
+        port,
+        capacity(payload_bytes)?,
+        Duration::from_secs(30),
+        direct,
+    )?;
+    Ok(())
 }
 
 impl Lane {

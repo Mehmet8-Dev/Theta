@@ -84,13 +84,15 @@ class C2Ranks:
         check("error" not in reply, f"C2 rejected {words[0]} ({reply.get('error')})")
         return reply
 
-    def inventory(self):
+    def inventory(self, *, rdma=False):
         nodes = {node["id"]: node for node in self.request("nodes")["nodes"]}
         inventory = {}
         for worker in self.workers:
             node = nodes.get(worker)
             check(node and node["state"] == "Ready" and "model-stage-v1" in node["backends"],
                   f"C2 worker {worker} is not ready for model stages")
+            check(not rdma or "model-stage-rdma-v1" in node["backends"],
+                  f"C2 worker {worker} does not advertise Thunderbolt RDMA")
             inventory[worker] = node
         return inventory
 

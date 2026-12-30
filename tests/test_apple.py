@@ -153,6 +153,29 @@ hca_id: rdma_en6
                 with self.assertRaisesRegex(ValueError, r"Missing direct Thunderbolt edges: \[\(1, 2\)\]"):
                     Group(root, root / "stage", None, Model(gguf), args)
 
+    def test_c2_rdma_keeps_fixed_rank_ports_and_requires_worker_capability(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            gguf = root / "fixture.gguf"
+            fixture(gguf)
+            worker = "01" * 16
+            args = options("run", "--c2-worker", worker, "--hub", "192.0.2.1",
+                           "--mac-ip", "192.0.2.2", "--transport", "tb-rdma",
+                           "--rdma-port", "rdma_en1", "--rdma-port", "rdma_en2",
+                           "--backends", "metal:0", "--rdma-direct", "--window", "1")
+            with (patch("theta_model.runtime.platform.system", return_value="Darwin"),
+                  patch("theta_model.runtime.platform.machine", return_value="arm64")):
+                group = Group(root, root / "stage", None, Model(gguf), args)
+            self.assertEqual(group.c2.workers, (worker,))
+            self.assertEqual(group.rdma_ports, ["rdma_en1", "rdma_en2"])
+            self.assertTrue(group.rdma_direct)
+            node = dict(id=worker, state="Ready", backends=["metal:0", "model-stage-v1"])
+            with patch.object(group.c2, "request", return_value={"nodes": [node]}):
+                with self.assertRaisesRegex(ValueError, "does not advertise Thunderbolt RDMA"):
+                    group.c2.inventory(rdma=True)
+                node["backends"].append("model-stage-rdma-v1")
+                self.assertEqual(group.c2.inventory(rdma=True)[worker], node)
+
     def test_mac_addresses_are_unique_and_rdma_is_opt_in(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

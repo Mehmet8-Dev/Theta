@@ -205,10 +205,8 @@ class Group:
                        or getattr(args, "mac_stage", None) or getattr(args, "android_only", False)
                        or getattr(args, "usb_tether", False) or getattr(args, "groups", 1) != 1
                        or getattr(args, "cost_table", None) or getattr(args, "prepare_pair", None)
-                       or getattr(args, "optimize", False) or args.profile
-                       or getattr(args, "mac_topology", "star") != "star"
-                       or getattr(args, "transport", "auto") not in ("auto", "tcp")),
-                  "C2 requires fixed TCP ranks and a local coordinator")
+                       or getattr(args, "optimize", False) or args.profile),
+                  "C2 requires fixed ranks and a local coordinator")
             check(c2_data is not None or not c2_ssh, "--c2-ssh requires --c2-data on that host")
             self.c2 = C2Ranks(c2_data or os.environ.get("C2_DATA_DIR", "var"), c2_ssh, c2_workers)
         else:
@@ -237,7 +235,7 @@ class Group:
         if self.mac_ring:
             check(len(self.mac_ips) >= 2 and not getattr(args, "relay", False)
                   and not args.hybrid and not args.tensor,
-                  "Mac TCP ring requires two or three explicitly addressed SSH workers and pipeline placement")
+                  "Mac TCP ring requires two or three explicitly addressed remote workers and pipeline placement")
         self.ane_bundle = getattr(args, "ane_bundle", None)
         self.ane_mode = getattr(args, "ane", None)
         self.metal4_ml_bundle = getattr(args, "metal4_ml_bundle", None)
@@ -279,17 +277,17 @@ class Group:
             from .apple import cable_edges
 
             check(platform.system() == "Darwin" and platform.machine() == "arm64"
-                  and 1 <= len(self.macs) == len(self.mac_ips) <= 3
+                  and 1 <= len(self.remote_ranks) == len(self.mac_ips) <= 3
                   and getattr(args,"activation","fp32") == "fp32"
                   and not args.hybrid,
                   "tb-rdma requires Apple Silicon, explicit --mac-ip for each worker and FP32 activations")
-            if len(self.macs) == 1:
+            if len(self.remote_ranks) == 1:
                 check(not rdma_edges and len(self.rdma_ports) == 2
                       and all(re.fullmatch(r"rdma_en[0-9]+", p) for p in self.rdma_ports)
                       and not getattr(args, "optimize", False),
                       "Two-rank RDMA requires fixed ranks and two --rdma-port values")
             else:
-                ranks = 1 + len(self.macs)
+                ranks = 1 + len(self.remote_ranks)
                 pinned = getattr(args, "pin_workers", None) == tuple(range(ranks))
                 optimize = getattr(args, "optimize", False)
                 ffn_star = args.tensor and args.tensor_sync == "ffn" and optimize and pinned
@@ -391,7 +389,9 @@ class Group:
         if self.rdma_ports or self.rdma_edges:
             endpoints = list(enumerate(self.rdma_ports)) or [end for cable in self.rdma_edges for end in cable]
             probes = [apple_command, *(mac.probe for mac in self.macs)]
-            reports = [(i, port, rdma_status(port, probes[i])) for i, port in endpoints]
+            # C2 leaves check their own assigned ports during authenticated preparation.
+            reports = [(i, port, rdma_status(port, probes[i])) for i, port in endpoints
+                       if not self.c2 or i == 0]
             check(all(reason == "port_active" for _, _, reason in reports),
                   "Thunderbolt RDMA unavailable: " + ", ".join(
                       f"rank {i} {port}={reason}" for i, port, reason in reports))
@@ -408,7 +408,7 @@ class Group:
         kernels = {}
         dirs = []
         apps = {}
-        c2_inventory = self.c2.inventory() if self.c2 else None
+        c2_inventory = self.c2.inventory(rdma=bool(self.rdma_ports or self.rdma_edges)) if self.c2 else None
         for i, serial in enumerate(devices):
             c2_leaf = self.c2 is not None and i > 0
             d = root
@@ -660,6 +660,9 @@ class Group:
         digest = hashlib.sha256(raw).hexdigest()
         self.digest = digest
         if self.c2:
+            if self.rdma_ports or self.rdma_edges:
+                sp.run([self.binary, "admit-rdma", str(root), "0", digest],
+                       check=True, timeout=20)
             self.c2.stage(self.stack, root, digest, names, self.profiles)
         else:
             for i, (serial, d) in enumerate(zip(devices, dirs)):

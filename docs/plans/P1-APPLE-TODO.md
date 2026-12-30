@@ -7,7 +7,7 @@ Bu liste P1-APPLE planının kod durumunu ve açık kabul koşullarını izler. 
 | AP1 | Metal aileleri, çalışma kümesi önerisi, Core ML aygıtları, köprü üyeleri, IPv4 rota türü ve iki uçta Verbs port durumu | [ ] Ethernet, Thunderbolt IP ve Thunderbolt RDMA raporlarını aynı iki Mac’te kaydet |
 | AP2 | `metal:0` ile dense ve paketli projeksiyonlar. Sabit FFN dilimi için açık seçimli Metal 4 ML komut kuyruğu, giriş/çıkış tensörleri ve tamamlanma denetimi | [ ] Fiziksel Metal’de F32, F16, Q8_0, Q5_0, Q4_K ve Q6_K referans karşılaştırmalarını ve Metal 4 FFN izini doğrula |
 | AP3 | Tek GPU dilimine sığan F32, F16’dan F32’ye çevrilen ve paketli matrislerde kalıcı decoder, KV sayfaları ve uygun vocabulary head’de GPU greedy seçimi | [ ] Çok dilimli dense katmanları kalıcı yola al. Tek Mac’te EOS, iptal, eşzamanlı istekler ve bellek sınırını doğrula |
-| AP4 | SSH ve C2 rank yaşam döngüsü, oturuma bağlı dosya aktarımı, rank başına bütçe ve ağırlık doğrulaması, bağlanmış IPv4 ve mTLS | [ ] İki fiziksel Mac’te C2 üzerinden Metal pipeline ve FFN/SUM çalıştır. Ethernet ve Thunderbolt IP rotalarını ayrı kaydet |
+| AP4 | SSH ve C2 rank yaşam döngüsü, oturuma bağlı dosya aktarımı, rank başına bütçe ve ağırlık doğrulaması, bağlanmış IPv4 ve mTLS. C2 ayrıca açık seçimli Verbs taşımasını başlatır | [ ] İki fiziksel Mac’te C2 üzerinden Metal pipeline ve FFN/SUM çalıştır. Ethernet, Thunderbolt IP ve Verbs kayıtlarını ayrı tut |
 | AP5 | `MatrixLink` içinde TCP kontrolü, FP32 yan taşıyıcı, kredi ve token onayı, taklit Verbs ile sıralı yıldız SUM ve kısa alım testleri | [ ] Aynı sınırları fiziksel Verbs sağlayıcısında doğrula |
 | AP6 | macOS Verbs, iki rank, UC SEND/RECV, cihaz sınırı ve iki yönlü açılış kontrolü | [ ] Gerçek port ve QP tamamlanmalarını, mesaj sınırını ve kısa alımı fiziksel kabloda doğrula |
 | AP7 | İki ranklı pipeline’ın ileri kenarında Metal ve Verbs ortak tahsisi, tahsis ve tamamlanma sırası denetimi, uygulama kopya sayaçları | [ ] Uygulama kayıtlarını Metal ve Verbs fiziksel iziyle eşleştir. Sürücü içi aktarımı fiziksel iz ile doğrula |
@@ -30,6 +30,17 @@ Apple Silicon worker’da paket içindeki `Theta.command` programını başlat. 
 Koordinatör C2 ile aynı makinedeyse yerel C2 veri dizinini kullan ve `--c2-ssh` seçeneğini çıkar. SSH kullanıldığında anahtar doğrulaması C2 operatör bağlantısında zorunludur. Worker, kendi shard ve geçici rank kimliğini kayıtlı C2 oturumu üzerinden indirir. C2, tüm rank’lar hazır olduğunda stage’leri başlatır. Model trafiği, seçilen IPv4 adreslerine bağlı TCP/mTLS üzerinden akar. FFN/SUM için iki rank kullan ve `--tensor --tensor-sync ffn` ekle.
 
 Linux CPU doğrulamasında iki ranklı pipeline ve FFN/SUM aynı beklenen tokenları üretti. Hatalı plan özeti reddedildi ve geçici rank dosyaları temizlendi.
+
+### C2 ile Thunderbolt RDMA
+
+Her iki Mac’te macOS 26.2 veya sonrası, Thunderbolt 5 kablosu ve etkin Verbs portları gerekir. Worker’ın C2 envanterinde `model-stage-rdma-v1` ile göründüğünü doğrula. İki rank için yukarıdaki C2 komutunda `--transport tcp` yerine `--transport tb-rdma --rdma-port LOCAL_PORT --rdma-port WORKER_PORT` kullan. Üç veya dört ranklı pipeline için kabloları `--rdma-edge` ile tanımla. Varsayılan yıldız rank 0 üzerinden aktarır. `--mac-topology ring` için doğrudan halka kabloları gerekir.
+
+C2 worker, doğrulanmış planındaki yerel Verbs portlarını shard indirmeden önce denetler. Stage’ler eşler arası Verbs yoklamasından sonra hazır sayılır. C2 üyelik ve dosya aktarımını mTLS üzerinden, model stage’leri ise kredi ve token onaylarını kendi TCP/mTLS kanallarından yürütür. C2 ile başlatılan iki rankta `--tensor --tensor-sync ffn` ara tamponlu FFN/SUM’u, `--rdma-direct --window 1` ise pipeline’ın ortak tamponlu ileri kenarını seçer.
+
+Linux C2 entegrasyon testi, desteklenmeyen worker’ın RDMA planını stage başlamadan reddettiğini doğruladı. Taklit Verbs yıldız testi aktarım sırasını ve token onayını doğruladı. Stage ve worker için macOS ARM64 çapraz kontrolü geçti.
+
+- [ ] İki fiziksel Mac’te C2 ile TCP referansı, ara tamponlu RDMA pipeline ve FFN/SUM çıktılarının eşleştiğini doğrula. Her rank’ın `data_transport` alanında `tb-rdma-staged` ve aktarımda sıfırdan büyük Verbs tamamlanma sayaçları kaydet.
+- [ ] Ortak tamponlu ileri kenarda `tb-rdma-direct`, `rdma_gpu` ve `rdma_observations` kayıtlarını eşleştir. Kablo kesintisinde `--rdma-tcp-recovery` ile yeni C2 çalışmasının kesinleşmiş önekten devam ettiğini doğrula.
 
 ## Fiziksel kurulum
 

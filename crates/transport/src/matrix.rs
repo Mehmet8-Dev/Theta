@@ -176,9 +176,7 @@ impl MatrixLink {
             "Thunderbolt RDMA requires an authenticated peer and FP32 activation"
         );
         let timeout = std::time::Duration::from_millis(u64::from(plan.timeout_ms));
-        let capacity = (plan.payload_bytes as usize)
-            .checked_add(72)
-            .context("RDMA capacity overflow")?;
+        let capacity = super::rdma::capacity(plan.payload_bytes as usize)?;
         let (lane, local) = super::rdma::Lane::open(port, capacity, timeout, direct)?;
         let mut offer = [0; 38];
         offer[..32].copy_from_slice(&local);

@@ -149,6 +149,9 @@ impl<P: Platform> Worker<P> {
         ];
         if self.platform.model_stage().is_some() {
             backends.push(infer_protocol::MODEL_STAGE_CAPABILITY.into());
+            if infer_transport::thunderbolt_compiled() {
+                backends.push(infer_protocol::MODEL_STAGE_RDMA_CAPABILITY.into());
+            }
         }
         let req = RegisterRequest {
             protocol_major: PROTOCOL_MAJOR,

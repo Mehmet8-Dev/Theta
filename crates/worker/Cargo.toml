@@ -21,6 +21,8 @@ infer-transport = {path="../transport"}
 infer-coordinator = { path = "../coordinator" }
 infer-collectives = { path = "../collectives" }
 infer-tensor = { path = "../tensor" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 sha2 = "0.10"
 tempfile = "3"
 hex = "0.4"

@@ -18,6 +18,22 @@ use std::{
 use tokio::{io::AsyncWriteExt, sync::oneshot, task::JoinSet, time::timeout};
 use tonic::transport::Channel;
 
+#[derive(serde::Deserialize)]
+struct TransportPlan {
+    #[serde(default)]
+    rdma_ports: Vec<String>,
+    #[serde(default)]
+    rdma_edges: Vec<[(usize, String); 2]>,
+    #[serde(default)]
+    rdma_direct: bool,
+}
+
+impl TransportPlan {
+    fn requests_rdma(&self) -> bool {
+        self.rdma_direct || !self.rdma_ports.is_empty() || !self.rdma_edges.is_empty()
+    }
+}
+
 struct Stage {
     id: RunId,
     state: Arc<AtomicI32>,
@@ -151,6 +167,27 @@ async fn run(
         digest.as_slice() == command.manifest_sha256,
         "model stage manifest differs from C2 assignment"
     );
+    let transport: TransportPlan = serde_json::from_slice(&tokio::fs::read(&plan).await?)?;
+    if transport.requests_rdma() {
+        let status = timeout(
+            Duration::from_secs(20),
+            tokio::process::Command::new(&executable)
+                .arg("admit-rdma")
+                .arg(dir.path())
+                .arg(rank.to_string())
+                .arg(hex::encode(digest))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .kill_on_drop(true)
+                .status(),
+        )
+        .await
+        .context("rank Thunderbolt admission timed out")??;
+        ensure!(
+            status.success(),
+            "rank {rank} rejected its Thunderbolt plan"
+        );
+    }
     for (kind, suffix, limit) in [
         (ModelStageFile::Identity, "pem", 32 << 10),
         (ModelStageFile::Weights, "bin", command.budget_bytes),
