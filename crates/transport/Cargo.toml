@@ -14,8 +14,8 @@ bytes = "1.10"
 bytemuck = "1"
 anyhow = "1"
 infer-core.workspace = true
-tokio = {workspace = true, features = ["fs"]}
-quinn = {version = "0.11", default-features = false, features = ["runtime-tokio","rustls-ring"]}
+tokio = {workspace = true, features = ["fs","io-util","sync"]}
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 rustls = {version="0.23",default-features=false,features=["ring","std"]}
 sha2 = "0.10"
 futures-util = "0.3"

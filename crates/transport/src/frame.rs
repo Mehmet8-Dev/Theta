@@ -1,10 +1,22 @@
 //! v1 network byte order. One unidirectional stream carries exactly one U8 tensor.
+use super::tcp::{Connection, RecvStream};
 use anyhow::{Result, ensure};
 use infer_core::{MAX_PAYLOAD_BYTES, TransferPlan};
-use quinn::{Connection, RecvStream};
 
 pub(super) fn header(p: &TransferPlan, rank: u32, seq: u64, response: bool) -> [u8; 68] {
-    let mut h = [0; 68];
+    build_header(p, rank, seq, response)
+}
+
+pub(super) fn build_header<const N: usize>(
+    p: &TransferPlan,
+    rank: u32,
+    seq: u64,
+    response: bool,
+) -> [u8; N] {
+    const {
+        assert!(N >= 68);
+    }
+    let mut h = [0; N];
     h[..8].copy_from_slice(b"INFR\x01\x01\x01\x01");
     h[5] += u8::from(response);
     h[8..24].copy_from_slice(p.run_id.as_bytes());
@@ -14,7 +26,7 @@ pub(super) fn header(p: &TransferPlan, rank: u32, seq: u64, response: bool) -> [
     let pos = if response { 48 } else { 52 };
     h[pos..pos + 4].copy_from_slice(&rank.to_be_bytes());
     h[56..64].copy_from_slice(&p.payload_bytes.to_be_bytes());
-    h[64..].copy_from_slice(&(p.payload_bytes as u32).to_be_bytes());
+    h[64..68].copy_from_slice(&(p.payload_bytes as u32).to_be_bytes());
     h
 }
 
@@ -48,9 +60,10 @@ pub async fn send(
     buf: &[u8],
 ) -> Result<()> {
     let mut stream = conn.open_uni().await?;
-    stream.write_all(&header(p, rank, seq, response)).await?;
-    stream.write_all(buf).await?;
-    stream.finish()?;
+    stream
+        .block(&header(p, rank, seq, response), buf, true)
+        .await?;
+    stream.finish().await?;
     Ok(())
 }
 
@@ -118,26 +131,30 @@ mod tests {
 #[cfg(test)]
 #[tokio::test]
 async fn malformed_streams_never_pass() {
-    let (nodes, _) = super::tests::cluster(2, 8192, 1);
-    let (hub, leaf) = (&nodes[0], &nodes[1]);
-    let (sender, recipient) = tokio::join!(
-        async { hub.endpoint.accept().await.unwrap().await.unwrap() },
-        async {
-            leaf.endpoint
-                .connect(leaf.route.hub, "worker.infer")
-                .unwrap()
-                .await
-                .unwrap()
-        }
-    );
     for (size, seq, rank) in [(8191, 1, 1), (8193, 1, 1), (8192, 0, 1), (8192, 1, 2)] {
+        let (nodes, _) = super::tests::cluster(2, 8192, 1);
+        let (hub, leaf) = (&nodes[0], &nodes[1]);
+        let (sender, recipient) = tokio::join!(
+            async {
+                hub.endpoint
+                    .accept(&hub.plan, &hub.route, 1)
+                    .await
+                    .unwrap()
+                    .remove(&1)
+                    .unwrap()
+            },
+            leaf.endpoint
+                .connect(leaf.route.hub, &leaf.plan, &leaf.route, 0)
+        );
+        let recipient = recipient.unwrap();
+
         let mut stream = sender.open_uni().await.unwrap();
         stream
             .write_all(&header(&hub.plan, rank, seq, false))
             .await
             .unwrap();
         stream.write_all(&vec![0; size]).await.unwrap();
-        stream.finish().unwrap();
+        stream.finish().await.unwrap();
         let mut buf = vec![];
         let recv = recipient.accept_uni().await.unwrap();
         assert!(

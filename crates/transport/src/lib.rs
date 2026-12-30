@@ -1,16 +1,14 @@
-//! A bounded, per-plan QUIC star. The TLS root authenticates the cluster;
+//! A bounded, per-plan TCP star. The TLS root authenticates the cluster;
 //! the fingerprint list from the control plane assigns each connection its rank.
 mod activation;
+pub mod collective;
 mod frame;
 mod matrix;
 use anyhow::{Context, Result, ensure};
 use futures_util::future::try_join_all;
 use infer_core::{MAX_PAYLOAD_BYTES, TransferPlan};
-pub use matrix::MatrixLink;
-use quinn::{
-    Connection, Endpoint, TransportConfig,
-    crypto::rustls::{QuicClientConfig, QuicServerConfig},
-};
+pub use matrix::{MatrixLink, PeerPath};
+mod tcp;
 use rustls::{
     RootCertStore,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
@@ -21,9 +19,10 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use tcp::Endpoint;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-const ALPN: &[u8] = b"infer-tensor/1";
+const ALPN: &[u8] = b"theta-tcp/2";
 const MAX_CONNECTION_BYTES: u64 = 32 << 20;
 #[derive(Clone)]
 pub struct Pool(Arc<Semaphore>);
@@ -72,36 +71,11 @@ pub fn required(p: &TransferPlan) -> Result<u64> {
             1
         })
 }
-fn limits() -> Arc<TransportConfig> {
-    let mut config = TransportConfig::default();
-    config
-        .max_concurrent_bidi_streams(0u32.into())
-        .max_concurrent_uni_streams(1u32.into())
-        .send_window(2 << 20)
-        .receive_window((2u32 << 20).into())
-        .stream_receive_window((2u32 << 20).into())
-        .keep_alive_interval(Some(Duration::from_secs(5)))
-        .max_idle_timeout(Some(Duration::from_secs(15).try_into().unwrap()));
-    Arc::new(config)
-}
-
-fn rank(conn: &Connection, pins: &[Vec<u8>]) -> Result<usize> {
-    let identity = conn.peer_identity().context("no TLS identity")?;
-    let cert = identity
-        .downcast_ref::<Vec<CertificateDer>>()
-        .and_then(|v| v.first())
-        .context("missing peer certificate")?;
-    let digest = Sha256::digest(cert.as_ref());
-    pins.iter()
-        .position(|p| p[..] == digest[..])
-        .context("peer outside plan")
-}
-
 fn server_config(
     roots: RootCertStore,
     chain: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
-) -> Result<quinn::ServerConfig> {
+) -> Result<rustls::ServerConfig> {
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
@@ -114,9 +88,7 @@ fn server_config(
         .with_client_cert_verifier(verifier)
         .with_single_cert(chain, key)?;
     tls.alpn_protocols = vec![ALPN.to_vec()];
-    let mut config = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
-    config.transport_config(limits());
-    Ok(config)
+    Ok(tls)
 }
 
 impl Channel {
@@ -141,6 +113,15 @@ impl Channel {
             pool,
             client,
         )
+    }
+    /// Bind each verified tether independently. Never expose a wildcard listener.
+    pub fn add_tether(&mut self, ip: std::net::Ipv4Addr) -> Result<()> {
+        ensure!(
+            self.plan.rank == 0 && !ip.is_unspecified() && !ip.is_loopback(),
+            "invalid tether"
+        );
+        self.endpoint
+            .add_listener(SocketAddr::new(ip.into(), self.route.hub.port()))
     }
     pub fn mobile(
         plan: TransferPlan,
@@ -200,16 +181,12 @@ impl Channel {
                 builder.with_client_auth_cert(chain, key.context("client key")?)?
             };
             tls.alpn_protocols = vec![ALPN.to_vec()];
-            let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
-            config.transport_config(limits());
             let bind = match client {
                 Some(ip) => SocketAddr::new(ip.into(), 0),
                 None if route.hub.is_ipv4() => "0.0.0.0:0".parse()?,
                 None => "[::]:0".parse()?,
             };
-            let mut ep = Endpoint::client(bind)?;
-            ep.set_default_client_config(config);
-            ep
+            Endpoint::Client(bind, Arc::new(tls).into())
         };
         Ok(Self {
             endpoint,
@@ -222,18 +199,13 @@ impl Channel {
     async fn hub(&self) -> Result<Vec<u64>> {
         let setup = Instant::now();
         let mut peers = Vec::new();
-        while peers.len() + 1 < self.route.pins.len() {
-            let incoming = self.endpoint.accept().await.context("listener closed")?;
-            let conn = incoming.await?;
-            let id = rank(&conn, &self.route.pins)? as u32;
-            ensure!(
-                id != 0 && !peers.iter().any(|(r, _, _)| *r == id),
-                "duplicate peer"
-            );
-            peers.push((id, conn, vec![0; self.plan.payload_bytes as usize]));
+        for (id, conn) in self
+            .endpoint
+            .accept(&self.plan, &self.route, self.route.pins.len() - 1)
+            .await?
+        {
+            peers.push((id as u32, conn, vec![0; self.plan.payload_bytes as usize]));
         }
-        // No more handshakes during the run.
-        self.endpoint.set_server_config(None);
         let setup_us = setup.elapsed().as_micros();
         let mut samples = vec![];
         let mut trace = String::from(
@@ -270,9 +242,8 @@ impl Channel {
             samples.push(us);
         }
         for (_, conn, _) in peers {
-            conn.close(0u32.into(), b"verified");
+            conn.verify(true).await?;
         }
-        self.endpoint.wait_idle().await;
         if let Some(dir) = std::env::var_os("WORKER_BENCH_DIR") {
             let id = self
                 .plan
@@ -291,9 +262,8 @@ impl Channel {
     async fn leaf(&self) -> Result<Vec<u64>> {
         let conn = self
             .endpoint
-            .connect(self.route.hub, "worker.infer")?
+            .connect(self.route.hub, &self.plan, &self.route, 0)
             .await?;
-        ensure!(rank(&conn, &self.route.pins)? == 0, "unexpected hub");
         let mut buf = Vec::new();
         for seq in 1..=self.route.rounds as u64 {
             frame::receive(
@@ -307,10 +277,7 @@ impl Channel {
             .await?;
             frame::send(&conn, &self.plan, self.plan.rank, seq, true, &buf).await?;
         }
-        ensure!(
-            matches!(conn.closed().await,quinn::ConnectionError::ApplicationClosed(ref c) if c.error_code==0u32.into() && c.reason.as_ref()==b"verified"),
-            "missing verification"
-        );
+        conn.verify(false).await?;
         Ok(vec![])
     }
     pub async fn run(self, remaining: Duration) -> Result<Vec<u64>> {
@@ -324,11 +291,5 @@ impl Channel {
         .await?
     }
 }
-impl Drop for Channel {
-    fn drop(&mut self) {
-        self.endpoint.close(1u32.into(), b"session ended");
-    }
-}
-
 #[cfg(test)]
 mod tests;
