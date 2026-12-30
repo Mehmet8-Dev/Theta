@@ -6,12 +6,38 @@ use infer_backend::Backend;
 ))]
 mod driver {
     use super::*;
+    mod mapped;
+    use cudarc::driver::{CudaEvent, sys};
     use cudarc::{
         driver::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg},
         nvrtc::Ptx,
     };
+    use infer_backend::profile;
     use std::sync::Arc;
+    fn mark(stream: &CudaStream) -> anyhow::Result<Option<CudaEvent>> {
+        if profile::active().is_some() {
+            Ok(Some(stream.record_event(Some(
+                sys::CUevent_flags::CU_EVENT_DEFAULT,
+            ))?))
+        } else {
+            Ok(None)
+        }
+    }
+    fn elapsed(
+        start: Option<&CudaEvent>,
+        end: Option<&CudaEvent>,
+        label: &'static str,
+        width: usize,
+    ) -> anyhow::Result<()> {
+        if let (Some(a), Some(b)) = (start, end) {
+            let ns = (a.elapsed_ms(b)? * 1e6).round() as u64;
+            profile::count(|s| s.operators.push((label, width, ns)));
+        }
+        Ok(())
+    }
     struct Cuda {
+        staging: Option<mapped::Staging>,
+        driver: String,
         name: String,
         stream: Arc<CudaStream>,
         kernel: CudaFunction,
@@ -21,6 +47,10 @@ mod driver {
         weights: Vec<(usize, usize, u32, bool, cudarc::driver::CudaSlice<f32>)>,
     }
     pub fn open(index: usize) -> anyhow::Result<Box<dyn Backend>> {
+        Ok(Box::new(open_cuda(index)?))
+    }
+
+    fn open_cuda(index: usize) -> anyhow::Result<Cuda> {
         // SAFETY: probe the system driver ABI before cudarc's infallible lazy loader.
         unsafe {
             cudarc::driver::sys::Lib::new(if cfg!(windows) {
@@ -31,15 +61,23 @@ mod driver {
         }
         let ctx = CudaContext::new(index)?;
         let module = ctx.load_module(Ptx::from_src(include_str!("project.ptx")))?;
-        Ok(Box::new(Cuda {
+        let mut version = 0;
+        // SAFETY: the initialized driver writes one integer into a live local.
+        unsafe {
+            sys::cuDriverGetVersion(&mut version).result()?;
+        }
+        let stream = ctx.new_stream()?;
+        Ok(Cuda {
+            staging: mapped::Staging::new(&ctx, version >= 12000).ok(),
+            driver: version.to_string(),
             name: format!("cuda:{index} {}", ctx.name()?),
-            stream: ctx.default_stream(),
+            stream: stream.clone(),
             kernel: module.load_function("project")?,
             packed: module.load_function("packed_rows")?,
-            a: ctx.default_stream().alloc_zeros(65536)?,
-            b: ctx.default_stream().alloc_zeros(65536)?,
+            a: stream.alloc_zeros(mapped::WIDTH)?,
+            b: stream.alloc_zeros(mapped::WIDTH)?,
             weights: Vec::new(),
-        }))
+        })
     }
     impl Backend for Cuda {
         fn pin_rows(&mut self, w: &[f32], k: usize) -> anyhow::Result<usize> {
@@ -56,25 +94,25 @@ mod driver {
             gated: bool,
         ) -> anyhow::Result<usize> {
             let n = infer_backend::quant_rows(b.len(), k, kind, gated)?;
-            // Preserve raw bits, padding just the final word for the common allocation type.
-            let data: Vec<f32> = b
-                .chunks(4)
-                .map(|part| {
-                    let mut word = [0; 4];
-                    word[..part.len()].copy_from_slice(part);
-                    f32::from_le_bytes(word)
-                })
-                .collect();
-            self.weights
-                .push((k, n, kind, gated, self.stream.memcpy_stod(&data)?));
+            // Upload the raw bytes directly, including non-word-aligned Q8 rows.
+            // Zero the device tail without constructing a second host matrix.
+            let mut device = self.stream.alloc_zeros::<f32>(b.len().div_ceil(4))?;
+            {
+                // SAFETY: all byte patterns are valid for packed storage and
+                // this exclusive view covers at most the allocated word count.
+                let mut bytes = unsafe { device.transmute_mut::<u8>(b.len()) }
+                    .ok_or_else(|| anyhow::anyhow!("invalid packed extent"))?;
+                self.stream.memcpy_htod(b, &mut bytes)?;
+            }
+            self.weights.push((k, n, kind, gated, device));
             Ok(self.weights.len() - 1)
         }
         fn gated_down(&mut self, gate: usize, down: usize, x: &[f32]) -> anyhow::Result<Vec<f32>> {
-            let (k, n, kind, gated, w) = self
+            let (k, n, _, gated, _) = self
                 .weights
                 .get(gate)
                 .ok_or_else(|| anyhow::anyhow!("bad gate"))?;
-            let (width, out, ty, other, b) = self
+            let (width, out, _, other, _) = self
                 .weights
                 .get(down)
                 .ok_or_else(|| anyhow::anyhow!("bad down"))?;
@@ -87,8 +125,20 @@ mod driver {
                     && x.iter().all(|v| v.is_finite()),
                 "invalid CUDA FFN"
             );
+            self.stream.context().bind_to_thread()?;
+            if let Some(values) = self.mapped(x, gate, Some(down))? {
+                return Ok(values);
+            }
+            let (k, n, kind, _, w) = &self.weights[gate];
+            let (_, out, ty, _, b) = &self.weights[down];
+            let upload = mark(&self.stream)?;
+            let writing = upload.as_ref().map(|_| std::time::Instant::now());
             self.stream
                 .memcpy_htod(x, &mut self.a.slice_mut(..x.len()))?;
+            if let Some(t) = writing {
+                profile::count(|s| s.upload_ns += t.elapsed().as_nanos() as u64);
+            }
+            let start = mark(&self.stream)?;
             Self::launch(
                 &self.stream,
                 &self.packed,
@@ -97,6 +147,7 @@ mod driver {
                 &mut self.b,
                 [*n as u32, 1, *k as u32, *kind],
             )?;
+            let middle = mark(&self.stream)?;
             Self::launch(
                 &self.stream,
                 if *ty == 0 { &self.kernel } else { &self.packed },
@@ -110,10 +161,26 @@ mod driver {
                     *ty,
                 ],
             )?;
-            Ok(self.stream.memcpy_dtov(&self.a.slice(..*out))?)
+            let end = mark(&self.stream)?;
+            let wait = profile::active().map(|_| std::time::Instant::now());
+            let result = self.stream.memcpy_dtov(&self.a.slice(..*out))?;
+            if let Some(wait) = wait {
+                let ns = wait.elapsed().as_nanos() as u64;
+                let read = mark(&self.stream)?;
+                elapsed(upload.as_ref(), start.as_ref(), "upload", x.len() * 4)?;
+                elapsed(start.as_ref(), middle.as_ref(), "gate_up", *n)?;
+                elapsed(middle.as_ref(), end.as_ref(), "down", *out)?;
+                elapsed(end.as_ref(), read.as_ref(), "readback", *out * 4)?;
+                profile::count(|s| {
+                    s.write_bytes += (x.len() * 4) as u64;
+                    s.readback_bytes += (*out * 4) as u64;
+                    s.poll_ns += ns;
+                });
+            }
+            Ok(result)
         }
         fn matvec(&mut self, slot: usize, x: &[f32]) -> anyhow::Result<Vec<f32>> {
-            let (k, n, kind, gated, w) = self
+            let (k, _, _, _, _) = self
                 .weights
                 .get(slot)
                 .ok_or_else(|| anyhow::anyhow!("bad CUDA handle"))?;
@@ -121,8 +188,19 @@ mod driver {
                 x.len() == *k && x.iter().all(|v| v.is_finite()),
                 "invalid input"
             );
+            self.stream.context().bind_to_thread()?;
+            if let Some(values) = self.mapped(x, slot, None)? {
+                return Ok(values);
+            }
+            let (k, n, kind, gated, w) = &self.weights[slot];
+            let upload = mark(&self.stream)?;
+            let writing = upload.as_ref().map(|_| std::time::Instant::now());
             self.stream
                 .memcpy_htod(x, &mut self.a.slice_mut(..x.len()))?;
+            if let Some(t) = writing {
+                profile::count(|s| s.upload_ns += t.elapsed().as_nanos() as u64);
+            }
+            let start = mark(&self.stream)?;
             Self::launch(
                 &self.stream,
                 if *kind == 0 {
@@ -144,7 +222,25 @@ mod driver {
                     *kind,
                 ],
             )?;
-            Ok(self.stream.memcpy_dtov(&self.b.slice(..*n))?)
+            let end = mark(&self.stream)?;
+            let wait = profile::active().map(|_| std::time::Instant::now());
+            let result = self.stream.memcpy_dtov(&self.b.slice(..*n))?;
+            if let Some(wait) = wait {
+                let ns = wait.elapsed().as_nanos() as u64;
+                let read = mark(&self.stream)?;
+                elapsed(upload.as_ref(), start.as_ref(), "upload", x.len() * 4)?;
+                elapsed(start.as_ref(), end.as_ref(), "projection", *n)?;
+                elapsed(end.as_ref(), read.as_ref(), "readback", *n * 4)?;
+                profile::count(|s| {
+                    s.write_bytes += (x.len() * 4) as u64;
+                    s.readback_bytes += (*n * 4) as u64;
+                    s.poll_ns += ns;
+                });
+            }
+            Ok(result)
+        }
+        fn driver(&self) -> &str {
+            &self.driver
         }
         fn name(&self) -> &str {
             &self.name
@@ -161,11 +257,15 @@ mod driver {
     }
     impl Cuda {
         fn dispatch(
-            &self,
+            &mut self,
             x: &[f32],
             w: &[f32],
             [count, n, k, op]: [u32; 4],
         ) -> anyhow::Result<Vec<f32>> {
+            self.stream.context().bind_to_thread()?;
+            if let Some(values) = self.mapped_dispatch(x, w, [count, n, k, op])? {
+                return Ok(values);
+            }
             let w = self.stream.memcpy_stod(w)?;
             let x = self.stream.memcpy_stod(x)?;
             let mut y = self.stream.alloc_zeros(count as usize)?;
@@ -196,6 +296,7 @@ mod driver {
                 .arg(&n)
                 .arg(&k)
                 .arg(&op);
+            let submit = profile::active().map(|s| (s, std::time::Instant::now()));
             // SAFETY: the PTX signature matches these seven arguments. Projection, Kernel or the validated
             // resident stripe bounds every access. Packed rows have one writer per warp.
             unsafe {
@@ -204,6 +305,12 @@ mod driver {
                 } else {
                     infer_backend::threads(count, op)
                 }))?;
+            }
+            if let Some((sample, t)) = submit {
+                sample.update(|v| {
+                    v.submits += 1;
+                    v.submit_ns += t.elapsed().as_nanos() as u64;
+                });
             }
             Ok(())
         }
