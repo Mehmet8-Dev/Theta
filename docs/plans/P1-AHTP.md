@@ -109,6 +109,12 @@ Tek isteğin kesinleşen token/s değeri önceliklidir. [Çalıştırma ve kabul
 
 **Kapsam** — İlk 65 iş, K grubundaki yedi iş ve [EXO incelemesinden](#exo-incelemesi) gelen beş iş önceki 77 kaydı oluşturur. [M grubunun](#14-m--düşük-gecikmeli-iletişim-ve-senkronizasyon) 14 maddesinden beşi yeni, dokuzu mevcut işlerin kapsamındadır. Toplam 82 bağımsız kabul kaydı vardır.
 
+## Apple Silicon ve Thunderbolt kümesi
+
+[Apple Silicon ve Thunderbolt uygulama planı](P1-APPLE.md), M12/J16 kapsamını iki Mac Studio için genişletir. Başlangıç sırası native Metal, iki Mac üzerinde Thunderbolt IP/TCP ve ardından doğrulanmış Thunderbolt 5 RDMA’dır. Core ML üzerinden Neural Engine ayrı bir backend olarak değerlendirilir. Ortak Metal/RDMA tamponu kabul edilmeden uçtan uca kopyasızlık tamamlandı sayılmaz.
+
+Apple işi AP1–AP12 olarak ayrı izlenir. Aşağıdaki tarihsel durum sayımı değişmez. Mevcut Linux ve Android sırası korunur.
+
 ## İlerleme ve açık işler
 
 Bu sayım çalışma ağacındaki uygulama ve test kapsamına dayanır. Ana yolun çalıştığını kodla birlikte test veya cihaz kaydı da gösteriyorsa işi **İşlevsel** olarak sınıflandırdık. Temel bileşeni bulunan ancak kapsamı ya da doğrulaması eksik işleri **Kısmi**, doğrudan uygulama veya hedef deney için kanıt bulamadığımız işleri **Bekliyor** olarak işaretledik. Her kabul kaydı bir kez sayılır. M tablosunda başka bir kayda bağlanan satırlar o kaydın durumunu izler. Kısmi işlere yüzdelik kredi verilmez. Süre, efor ve performans kabulü bu oranlardan çıkarılamaz. Öncelik renkleri durumdan bağımsızdır.

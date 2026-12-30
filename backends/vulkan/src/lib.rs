@@ -1,4 +1,4 @@
-//! Hardware-only Vulkan compute, with explicit host readback.
+//! Hardware-only WGSL compute over Vulkan or native Metal.
 mod activation;
 #[cfg(target_os = "android")]
 mod android;
@@ -54,16 +54,30 @@ struct Vulkan {
 }
 
 pub fn open(index: usize) -> Result<Box<dyn Backend>> {
+    open_compute(index, wgpu::Backends::VULKAN, "vulkan")
+}
+
+/// Use wgpu's native Metal HAL on Apple Silicon, with the same resident
+/// kernels, pages, buffer roles and completion protocol as the Vulkan path.
+pub fn open_metal(index: usize) -> Result<Box<dyn Backend>> {
     anyhow::ensure!(
-        wgpu::Instance::enabled_backend_features().contains(wgpu::Backends::VULKAN),
-        "Vulkan unavailable in this build"
+        cfg!(all(target_os = "macos", target_arch = "aarch64")),
+        "Metal requires macOS on Apple Silicon"
+    );
+    open_compute(index, wgpu::Backends::METAL, "metal")
+}
+
+fn open_compute(index: usize, backend: wgpu::Backends, kind: &str) -> Result<Box<dyn Backend>> {
+    anyhow::ensure!(
+        wgpu::Instance::enabled_backend_features().contains(backend),
+        "{kind} unavailable in this build"
     );
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::VULKAN,
+        backends: backend,
         ..Default::default()
     });
     let adapter = instance
-        .enumerate_adapters(wgpu::Backends::VULKAN)
+        .enumerate_adapters(backend)
         .into_iter()
         .filter(|a| {
             matches!(
@@ -72,7 +86,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
             )
         })
         .nth(index)
-        .context("no matching Vulkan GPU")?;
+        .with_context(|| format!("no matching {kind} GPU"))?;
     let desc = wgpu::DeviceDescriptor {
         required_features: adapter.features()
             & (wgpu::Features::TIMESTAMP_QUERY
@@ -249,7 +263,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
             adapter.get_info().driver,
             adapter.get_info().driver_info
         ),
-        name: format!("vulkan:{index} {}", adapter.get_info().name),
+        name: format!("{kind}:{index} {}", adapter.get_info().name),
         device,
         queue,
         pipeline,

@@ -32,6 +32,7 @@ fn open(name: &str) -> Result<Box<dyn Backend>> {
         "cpu" if index == 0 => return Ok(Box::new(Cpu::default())),
         "cuda" => infer_cuda::open(index)?,
         "vulkan" => infer_vulkan::open(index)?,
+        "metal" => infer_vulkan::open_metal(index)?,
         _ => bail!("unknown backend {name}"),
     };
     let probe = checked(
@@ -88,7 +89,11 @@ impl Device {
         let mut warnings = Vec::new();
         let allow_fallback = name == "auto";
         let candidates: &[&str] = if allow_fallback {
-            &["cuda", "vulkan", "cpu"]
+            if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+                &["metal", "cpu"]
+            } else {
+                &["cuda", "vulkan", "cpu"]
+            }
         } else {
             &[name]
         };

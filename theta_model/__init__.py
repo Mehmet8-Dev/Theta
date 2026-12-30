@@ -13,6 +13,8 @@ def configure(commands):
     sub = commands.add_parser("model", help="Theta GGUF motoru").add_subparsers(
         dest="op", required=True
     )
+    apple = sub.add_parser("apple", help="Report Apple Silicon and Thunderbolt capabilities")
+    apple.add_argument("--peer", metavar="IPV4", help="Inspect the route to a peer")
     for op in ("inspect", "quantize", "run", "serve"):
         p = sub.add_parser(op)
         p.add_argument("path", type=Path)
@@ -26,6 +28,9 @@ def configure(commands):
                 help="Partition ranks into independent model replicas",
             )
             p.add_argument("--ranks", type=int, default=1, help="same-host ranks")
+            p.add_argument("--mac", action="append", default=[], metavar="SSH_HOST")
+            p.add_argument("--mac-stage", metavar="ABSOLUTE_PATH",
+                           help="Installed Apple Silicon stage path on each Mac")
             p.add_argument("--android", action="append", default=[], metavar="SERIAL")
             p.add_argument(
                 "--tensor", action="store_true", help="Distribute transformer projections over two ranks"
@@ -118,6 +123,11 @@ def configure(commands):
 
 
 def main(args, root, data, kit):
+    if args.op == "apple":
+        from .apple import capabilities
+
+        print(json.dumps(capabilities(args.peer), indent=2))
+        return
     model = Model(args.path)
     if args.op == "inspect":
         print(

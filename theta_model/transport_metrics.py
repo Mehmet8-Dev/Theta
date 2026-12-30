@@ -14,7 +14,8 @@ def record(group, row, revision):
         model_hash = hashlib.file_digest(source, "sha256").hexdigest()
     workers = []
     for device, stage in zip(group.devices, group.ready, strict=True):
-        label = "android:" + device if device else "host:" + platform.node()
+        label = ("mac:" + device.host if hasattr(device, "host") else
+                 "android:" + device if device else "host:" + platform.node())
         workers.append([hashlib.sha256(label.encode()).hexdigest(), stage["ready"], stage.get("driver")])
     route = dict(kind="relay" if group.plan.get("usb_bridge") else
                  "usb" if group.usb_peer else "tcp", hub=group.hub,

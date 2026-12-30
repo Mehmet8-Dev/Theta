@@ -192,6 +192,19 @@ class Group:
         self.epoch = 0
         self.thermal = ThermalPolicy(getattr(args, "thermal", "off"))
         self.hub = str(ipaddress.IPv4Address(args.hub))
+        from .mac_rank import MacRank
+        mac = getattr(args, "mac", ())
+        self.macs = [MacRank(host, args.mac_stage or "") for host in mac]
+        if self.macs:
+            check(not (args.android or args.apk or getattr(args, "android_only", False)
+                       or getattr(args, "usb_tether", False) or args.ranks != 1
+                       or getattr(args, "groups", 1) != 1 or args.cost_table
+                       or getattr(args, "optimize", False) or getattr(args, "pin_workers", None)
+                       or getattr(args, "prepare_pair", None)),
+                  "Mac SSH rank groups currently require a fixed local coordinator and standalone stages")
+            check(len({rank.host for rank in self.macs}) == len(self.macs)
+                  and not ipaddress.ip_address(self.hub).is_loopback,
+                  "Use a reachable --hub IPv4 address and distinct Mac SSH hosts")
         check(all(s.strip() for s in args.android), "Empty Android serial")
         self.mobile_only = getattr(args, "android_only", False)
         self.usb_paths = {}
@@ -212,7 +225,9 @@ class Group:
             not self.mobile_only or (args.android and (not args.apk or self.usb_peer)),
             "Android-only mode needs ADB and a shell rank on the first device",
         )
-        self.n = (int(not self.mobile_only) + len(args.android)) if args.android else args.ranks
+        self.n = 1 + len(self.macs) if self.macs else (
+            (int(not self.mobile_only) + len(args.android)) if args.android else args.ranks
+        )
         check(
             not self.tensor or ((self.n == 2 or (self.n>2 and getattr(args,"optimize",False))) and not args.hybrid and not args.apk),
             "Tensor mode requires two matching standalone stages without hybrid",
@@ -251,7 +266,7 @@ class Group:
         self.placement = None
         self.root = root
         devices = (
-            args.android if self.mobile_only else [None] + (args.android or [None] * (self.n - 1))
+            args.android if self.mobile_only else [None] + (self.macs or args.android or [None] * (self.n - 1))
         )
         names = args.backends.split(",")
         if len(names) == 1:
@@ -259,7 +274,7 @@ class Group:
         check(
             len(names) == self.n
             and all(
-                s in ["cpu", "cuda:0", "vulkan", "vulkan:0", "vulkan:1", "auto"] for s in names
+                s in ["cpu", "cuda:0", "vulkan", "vulkan:0", "vulkan:1", "metal", "metal:0", "auto"] for s in names
             ),
             "Invalid backend list",
         )
@@ -290,7 +305,9 @@ class Group:
                                           capacity=mem[i], unavailable=True,
                                           disconnected=serial in getattr(args,"offline",())))
                 continue
-            if serial and args.apk and not (self.mobile_only and i == 0):
+            if serial in self.macs:
+                d = serial.prepare(self.stack)
+            elif serial and args.apk and not (self.mobile_only and i == 0):
                 apps[i] = Application(serial)
                 mem[i] = min(mem[i], apps[i].limit)
             elif serial:
@@ -312,7 +329,14 @@ class Group:
                 kind = 8
             # A fixed single-rank placement has no cuts to calibrate.
             fixed = self.n == 1 and names[i] != "auto" and not apps
-            if fixed:
+            if self.macs:
+                # Do not invoke the timing probe for Apple group admission.
+                identity = stage_probe(self.command(serial, d, ["identity", names[i]]))
+                names[i] = identity["backend"].split()[0]
+                gpu = not names[i].startswith("cpu:")
+                names[i] = names[i] if gpu else "cpu"
+                cost = 1
+            elif fixed:
                 if self.cost_table is not None:
                     probe = stage_probe(self.command(serial, d, ["identity", names[i]]))
                 gpu = names[i] != "cpu"
@@ -329,7 +353,7 @@ class Group:
                 cost = probe["ns"] * max(1, (4 * self.spec["dim"] + 3 * self.spec["ffn"]) // 256)
             # Conservative planning defaults, never reported as measured RTT.
             network = 500_000 if self.usb_peer and i else 0
-            if serial and i and not args.profile and not self.usb_peer:
+            if serial and serial not in self.macs and i and not args.profile and not self.usb_peer:
                 network = wireless_rtt(serial, self.hub)
 
             profile = dict(gpu=gpu, ns=cost, network_ns=network, budget=mem[i], capacity=mem[i])
@@ -463,7 +487,9 @@ class Group:
         digest = hashlib.sha256(raw).hexdigest()
         self.digest = digest
         for i, (serial, d) in enumerate(zip(devices, dirs)):
-            if i in apps:
+            if serial in self.macs:
+                serial.upload(d, [root / "plan.json", root / f"{i}.bin", root / f"{i}.pem"])
+            elif i in apps:
                 apps[i].prepare(root, i)
                 self.stack.callback(self.cleanup_pending, apps[i])
             elif serial:
@@ -528,6 +554,8 @@ class Group:
             app.discard()
 
     def command(self, serial, d, params):
+        if serial in self.macs:
+            return serial.command(serial.stage, *params)
         if serial:
             return [
                 "adb",
