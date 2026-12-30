@@ -17,11 +17,13 @@ import time
 from contextlib import ExitStack
 from pathlib import Path
 
+from .calibration import CostTable, identity
 from .android import Application, model_allocation, probe_result
 from .gguf import check
 from .plan import stage_files
 from .tokens import Tokenizer
-from .usb import usb_route
+from .usb import usb_graph, TetherRelay
+from .recovery import Journal
 
 
 def stage_probe(cmd):
@@ -34,11 +36,20 @@ def read(proc, timeout=300):
         if not select.select([proc.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
             raise TimeoutError("Stage timed out")
         data = os.read(proc.stdout.fileno(), 65536)
-        check(data, "Stage closed without a complete response")
+        if not data:
+            raise ConnectionError("Stage closed without a complete response")
         proc.pending += data
         check(len(proc.pending) < 1 << 20, "Oversized stage response")
     line, proc.pending = proc.pending.split(b"\n", 1)
     return json.loads(line)
+
+
+def remove_remote(adb, directory):
+    import warnings
+    try:
+        sp.run(adb + ["shell", "rm", "-r", str(directory)], check=True, timeout=15)
+    except (OSError, sp.SubprocessError) as error:
+        warnings.warn(f"Could not clean temporary stage directory {directory}: {error}")
 
 
 def stop(proc):
@@ -155,37 +166,62 @@ class ThermalPolicy:
         decision["next_limited_ranks"] = limited.copy()
 
 
+def profile_entries(args):
+    entries = json.loads(args.profile.read_text())
+    indices = getattr(args, "group_indices", None)
+    if not indices:
+        return entries
+    result = []
+    for i in indices:
+        entry = dict(entries[i])
+        if "links" in entry:
+            links = entry["links"]
+            entry["links"] = {str(local): links[str(peer)] for local, peer in enumerate(indices)
+                              if str(peer) in links}
+        result.append(entry)
+    return result
+
+
 class Group:
     def __init__(self, repo, binary, arm, model, args):
         self.repo, self.binary, self.arm, self.model, self.args = repo, binary, arm, model, args
         self.tokens = Tokenizer(model.meta)
         self.spec = model.spec(args.context)
+        self.cost_table = None
+        self.identities = []
         self.epoch = 0
         self.thermal = ThermalPolicy(getattr(args, "thermal", "off"))
         self.hub = str(ipaddress.IPv4Address(args.hub))
         check(all(s.strip() for s in args.android), "Empty Android serial")
         self.mobile_only = getattr(args, "android_only", False)
-        self.usb_peer = None
+        self.usb_paths = {}
+        self.bridge = self.mobile_only and getattr(args,"relay",False) and getattr(args,"usb_tether",False)
         if getattr(args, "usb_tether", False):
-            check(len(args.android) == 1 and not self.mobile_only, "USB requires PC and one Android")
-            host, self.usb_peer = usb_route(args.android[0])
+            serials = [s for s in args.android if s not in getattr(args, "offline", ())]
+            self.usb_paths = usb_graph(serials, self.mobile_only and not self.bridge) if serials else {}
+            check(serials or getattr(args,"offline",()), "USB requires at least one Android peer")
+            host = next(iter(self.usb_paths.values()), (self.hub,None))[0]
             check(self.hub in ("127.0.0.1", host), "--hub conflicts with USB route")
             self.hub = host
+        self.usb_peer = bool(self.usb_paths)
         self.tensor = getattr(args, "tensor", False)
+        if getattr(args, "tensor_sync", "") == "head":
+            check(getattr(args, "activation", "fp32") == "fp32" and not getattr(args, "speculate", False),
+                  "Head mode requires FP32 transfer and no speculation")
         check(
-            not self.mobile_only or (args.android and not args.apk),
+            not self.mobile_only or (args.android and (not args.apk or self.usb_peer)),
             "Android-only mode needs ADB and a shell rank on the first device",
         )
         self.n = (int(not self.mobile_only) + len(args.android)) if args.android else args.ranks
         check(
-            not self.tensor or (self.n == 2 and not args.hybrid and not args.apk),
+            not self.tensor or ((self.n == 2 or (self.n>2 and getattr(args,"optimize",False))) and not args.hybrid and not args.apk),
             "Tensor mode requires two matching standalone stages without hybrid",
         )
         check(
             not args.android
             or (
                 args.ranks == 1
-                and (self.n == 1 or not ipaddress.ip_address(self.hub).is_loopback)
+                and (self.n == 1 or getattr(args,"offline",()) or not ipaddress.ip_address(self.hub).is_loopback)
                 and len(set(args.android)) == len(args.android)
             ),
             "Use a LAN --hub and unique Android serials",
@@ -212,7 +248,7 @@ class Group:
     def setup(self):
         args = self.args
         root = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
-        pins = credentials(self.repo, root, self.n)
+        self.placement = None
         self.root = root
         devices = (
             args.android if self.mobile_only else [None] + (args.android or [None] * (self.n - 1))
@@ -231,11 +267,30 @@ class Group:
         if len(mem) == 1:
             mem *= self.n
         check(len(mem) == self.n and all(0 < v <= 1 << 40 for v in mem), "Invalid memory budgets")
+        if getattr(args, "cost_table", None):
+            check(not args.profile, "Choose either measured costs or a manual profile")
+            target = args.cost_context if args.cost_context is not None else self.spec["context"]
+            check(1 <= target <= self.spec["context"], "Cost context exceeds allocation")
+            self.cost_table = CostTable(args.cost_table)
+            self.stack.callback(self.cost_table.close)
+        overrides = None
+        if args.profile:
+            overrides = profile_entries(args)
+            check(len(overrides) == self.n, "Profile count mismatch")
+        kernels = {}
         dirs = []
         apps = {}
         for i, serial in enumerate(devices):
             d = root
-            if serial and args.apk:
+            if getattr(args, "optimize", False) and ((overrides and overrides[i].get("unavailable")) or serial in getattr(args,"offline",())):
+                dirs.append(d)
+                if self.cost_table is not None:
+                    self.identities.append(None)
+                self.profiles.append(dict(gpu=False, ns=1, network_ns=0, budget=mem[i],
+                                          capacity=mem[i], unavailable=True,
+                                          disconnected=serial in getattr(args,"offline",())))
+                continue
+            if serial and args.apk and not (self.mobile_only and i == 0):
                 apps[i] = Application(serial)
                 mem[i] = min(mem[i], apps[i].limit)
             elif serial:
@@ -243,7 +298,7 @@ class Group:
                 d = Path("/data/local/tmp/theta-" + secrets.token_hex(12))
                 adb = ["adb", "-s", serial]
                 sp.run(adb + ["shell", "mkdir", "-m", "700", str(d)], check=True, timeout=15)
-                self.stack.callback(sp.run, adb + ["shell", "rm", "-r", str(d)], timeout=15)
+                self.stack.callback(remove_remote, adb, d)
                 sp.run(
                     adb + ["push", self.arm, str(d / "stage")],
                     check=True,
@@ -258,6 +313,8 @@ class Group:
             # A fixed single-rank placement has no cuts to calibrate.
             fixed = self.n == 1 and names[i] != "auto" and not apps
             if fixed:
+                if self.cost_table is not None:
+                    probe = stage_probe(self.command(serial, d, ["identity", names[i]]))
                 gpu = names[i] != "cpu"
                 cost = 1
             else:
@@ -270,21 +327,72 @@ class Group:
                 gpu = not probe["backend"].startswith("cpu:")
                 names[i] = probe["backend"].split()[0] if gpu else "cpu"
                 cost = probe["ns"] * max(1, (4 * self.spec["dim"] + 3 * self.spec["ffn"]) // 256)
-            network = 0
-            if serial and i and not args.profile and (not self.usb_peer or getattr(args, "tensor_sync", "") == "adaptive"):
+            # Conservative planning defaults, never reported as measured RTT.
+            network = 500_000 if self.usb_peer and i else 0
+            if serial and i and not args.profile and not self.usb_peer:
                 network = wireless_rtt(serial, self.hub)
 
-            self.profiles.append(dict(gpu=gpu, ns=cost, network_ns=network, budget=mem[i]))
-        if args.profile:
-            overrides = getattr(args, "group_profile", None)
-            if overrides is None:
-                overrides = json.loads(args.profile.read_text())
-            check(len(overrides) == self.n, "Profile count mismatch")
+            profile = dict(gpu=gpu, ns=cost, network_ns=network, budget=mem[i], capacity=mem[i])
+            if self.usb_paths:
+                profile["bytes_per_s"] = 40_000_000
+                profile["usb_host"] = serial is None
+                profile["usb_bridge"] = self.bridge
+                profile["route"] = list(self.usb_paths.get(serial, ("hub",self.hub)))
+            if self.cost_table is not None:
+                check(probe.get("driver"), "Update stage for device calibration")
+                binary = self.arm if serial else self.binary
+                if i in apps:
+                    binary = apps[i].binary, i
+                    kernels[binary] = apps[i].stage_digest()
+                if binary not in kernels:
+                    with binary.open("rb") as source:
+                        kernels[binary] = hashlib.file_digest(source, "sha256").hexdigest()
+                key = identity(self.model, self.spec, serial, probe["backend"], probe["driver"], kernels[binary])
+                self.identities.append(key)
+                profile.update(self.cost_table.lookup(key, self.spec, args.cost_phase, target, args.cost_rows))
+            self.profiles.append(profile)
+        self.inventory_keys = list(self.identities)
+        self.base_profiles = [dict(p) for p in self.profiles]
+        if overrides is not None:
             for p, entry in zip(self.profiles, overrides):
+                if p.get("unavailable"):
+                    continue
+                if getattr(args,"optimize",False):
+                    for k in ("links","route","bytes_per_s","reserve_bytes","embedding_ns","selection_ns","logits_ns","unavailable","migration_ns"):
+                        if k in entry and not (k=="route" and self.usb_paths):
+                            p[k]=entry[k]
                 for k in ("ns", "network_ns", "budget"):
                     if k in entry:
                         check(type(entry[k]) is int, "Expected integer profile cost")
                         p[k] = min(entry[k], p[k]) if k == "budget" else entry[k]
+        choice = None
+        if getattr(args,"optimize",False):
+            from .placement import choose
+            self.inventory = self.profiles
+            decision_profiles = getattr(args,"proposed_profiles",self.inventory)
+            for current, proposed in zip(self.inventory,decision_profiles,strict=True):
+                check(current.get("unavailable") == proposed.get("unavailable") and
+                      (current.get("unavailable") or (current["gpu"] == proposed["gpu"] and current["budget"] >= proposed["budget"])),
+                      "Worker capabilities changed during admission")
+            self.placement = choose(self.model,self.spec,decision_profiles,args)
+            choice = self.placement["selected"]
+            expected = getattr(args,"expected_plan",None)
+            check(expected is None or expected == choice["id"], "Placement changed during preparation")
+            indices = choice["workers"]
+            self.n = len(indices)
+            self.profiles = [self.inventory[i] for i in indices]
+            devices = [devices[i] for i in indices]
+            dirs = [dirs[i] for i in indices]
+            names = [names[i] for i in indices]
+            if self.identities:
+                self.identities = [self.identities[i] for i in indices]
+            apps = {rank:apps[i] for rank,i in enumerate(indices) if i in apps}
+            self.mobile_only = devices[0] is not None
+            check(not self.mobile_only or all(devices), "The PC must be first when it participates in compute")
+            if self.n==1:
+                self.usb_peer=None
+            self.tensor=choice["layout"] is not None
+        pins = credentials(self.repo, root, self.n)
         self.plan = stage_files(
             self.model,
             self.spec,
@@ -297,13 +405,37 @@ class Group:
             getattr(args, "ffn_blocks", None),
             getattr(args, "vocab_shards", None),
             getattr(args, "reduce_block", None),
-            getattr(args, "tensor_sync", "full"),
+            getattr(args, "tensor_sync", "full") if not choice else "full",
+            placement=choice,
         )
+        self.devices = devices
+        self.plan["generation"] = getattr(args,"generation",1)
         self.tensor = self.plan["tensor"]
         if self.usb_peer:
-            self.plan["usb_peer"] = self.usb_peer
+            paths = [self.usb_paths[serial] for serial in devices[1:]]
+            self.bridge = self.bridge or (self.mobile_only and devices[0] in self.usb_paths)
+            if self.bridge:
+                self.plan["usb_bridge"] = self.usb_paths[devices[0]]
+                self.hub = self.plan["usb_bridge"][1]
+            else:
+                self.hub = paths[0][0]
+            self.plan["usb_paths"] = paths
         activation = getattr(args, "activation", "fp32")
         check(activation in ("fp32", "auto", "fp16", "bf16", "int8"), "Invalid activation format")
+        if choice is not None:
+            self.plan["placement_id"]=choice["id"]
+            if self.tensor:
+                cut = choice["layout"]["kv_cut"]
+                kv = self.spec["kv"]
+                self.plan["layer_placement"] = [
+                    dict(kv=[cut,kv-cut] if cut else [kv]*self.n,
+                         ffn=([b-a for a,b in itertools.pairwise(choice["layout"]["ffn_spans"])]
+                              if "ffn_spans" in choice["layout"] else [width,self.spec["ffn"]-width]),
+                         reductions=2 if cut else 1)
+                    for width in choice["layout"]["ffn_cuts"]
+                ]
+            if self.n==1:
+                activation="fp32"
         if activation != "fp32":
             check(self.n > 1 and not args.hybrid, "Compact activations require a pipeline or tensor group")
             self.plan["activation"] = activation
@@ -317,10 +449,15 @@ class Group:
         if self.mobile_only:
             self.plan["hub"] = f"{self.hub}:{secrets.randbelow(15000) + 49000}"
         else:
-            with socket.socket(type=socket.SOCK_DGRAM) as s:
+            with socket.socket(type=socket.SOCK_STREAM) as s:
                 s.bind((self.hub, 0))
                 self.plan["hub"] = f"{self.hub}:{s.getsockname()[1]}"
-        self.plan["direct"] = self.n >= 3 and not getattr(args, "relay", False)
+        if self.plan.get("usb_bridge"):
+            port = int(self.plan["hub"].rsplit(":",1)[1])
+            for path in self.plan["usb_paths"]:
+                relay = TetherRelay(path,self.plan["usb_bridge"],port)
+                self.stack.callback(relay.close)
+        self.plan["direct"] = self.n >= 3 and not self.tensor and not self.usb_peer and not getattr(args, "relay", False)
         raw = json.dumps(self.plan, separators=(",", ":"), allow_nan=False).encode()
         (root / "plan.json").write_bytes(raw)
         digest = hashlib.sha256(raw).hexdigest()
@@ -346,6 +483,7 @@ class Group:
                     timeout=600,
                 )
         self.jobs = [None] * self.n
+        # Close the hub stdin before waiting for leaves to finish the protocol.
         for i in reversed(range(self.n)):
             serial, d = devices[i], dirs[i]
             if i in apps:
@@ -375,6 +513,13 @@ class Group:
             "Update workers for vocabulary sharding or incremental reduction",
         )
         for i, ready in enumerate(self.ready):
+            if self.cost_table is not None:
+                key = self.identities[i]
+                check(ready["ready"] == key["backend"] and ready.get("driver") == key["driver"],
+                      "Calibration device changed after placement")
+            if choice is not None:
+                check(ready.get("manifest") == self.digest and ready.get("weights") == self.plan["hashes"][i],
+                      "Worker did not acknowledge the prepared manifest and weights")
             check(ready.get("tensor", False) == self.tensor, "Incompatible stage mode")
             check(ready.get("rank") == i and ready.get("ready"), "Rank unavailable")
 
@@ -394,10 +539,10 @@ class Group:
             ]
         return [self.binary, *params]
 
-    def generate(self, prompt, count, batch=(), admit=None, complete=None):
+    def generate(self, prompt, count, batch=(), admit=None, complete=None, *, replay_ids=None):
         check(self.valid, "Restart the group after a failed request")
         start = time.monotonic()
-        ids = self.tokens.encode(prompt)
+        ids = self.tokens.encode(prompt) if replay_ids is None else replay_ids
         check(0 < count and len(ids) + count <= self.spec["context"], "Request exceeds context")
         check(
             len(batch) < 32
@@ -434,6 +579,11 @@ class Group:
             "Prefill chunk requires updated workers, window 2 or 4 and no hybrid or draft",
         )
         position = getattr(self.args, "trace_position", None)
+        capture = getattr(self.args, "profile_position", None)
+        if capture is not None:
+            check(position is None and not speculate and not admit and 0 <= capture < len(ids)+count-1,
+                  "Profile one valid primary position without serial trace, speculation or live admission")
+            check(all(r.get("profile_version") == 1 for r in self.ready), "Update operator profiling workers")
         if position is not None:
             check(
                 self.n <= 2
@@ -444,7 +594,8 @@ class Group:
                 and 0 <= position < len(ids) + count - 1,
                 "Trace requires one or two ranks, one sequence, window 1 and a valid zero-based position",
             )
-        window, decision = self.thermal.select(self.args.window, self.args.hybrid)
+        requested = 1 if self.plan.get("head_cut") else self.args.window
+        window, decision = self.thermal.select(requested, self.args.hybrid)
         if window == 1:
             chunk, speculate = None, False
         elif chunk is not None:
@@ -461,17 +612,32 @@ class Group:
                 for stage in self.ready
             )
         ):
-            depth = getattr(self.args, "pipeline_depth", 4)
+            depth = getattr(self.args, "pipeline_depth", None)
+            if depth is None:
+                # Give each decoder window a pair of rows to reuse K blocks.
+                # Preserve explicit depth, continuous admission and other plans.
+                depth = 4
+                if (getattr(self.args, "tensor_sync", "") in ("layers", "adaptive")
+                        and not admit and extra and all(p["gpu"] for p in self.profiles)):
+                    depth = min(4, (len(extra) + 2) // 2)
+                    if chunk is None:
+                        chunk = 1
             check(type(depth) is int and 1 <= depth <= 4, "Invalid pipeline depth")
         self.epoch += 1
         frame = dict(
             epoch=self.epoch,
             trace_position=position,
+            profile_position=capture,
             input=ids,
             count=count,
             window=window,
             pipeline_depth=depth,
             scoped=self.scoped,
+            window_ack=(
+                self.n >= 2 and window > 1 and self.scoped and not speculate
+                and position is None and not self.tensor and not self.args.hybrid
+                and all(s.get("window_ack") for s in self.ready)
+            ),
             prefill_chunk=chunk,
             paired=all(stage.get("paired", False) for stage in self.ready),
             batch=extra,
@@ -479,14 +645,17 @@ class Group:
             live=admit is not None,
         )
         raw = json.dumps(frame, separators=(",", ":")).encode() + b"\n"
+        self.journal = Journal(ids, count, extra)
         self.valid = False
         data = memoryview(raw)
         while data:
             sent = self.jobs[0].stdin.write(data)
-            check(sent, "Stage closed")
+            if not sent:
+                raise ConnectionError("Stage closed")
             data = data[sent:]
-        times, output, stage_times = [], [], []
-        others = [[] for _ in extra]
+        times, stage_times = [], []
+        output = self.journal.rows[0].confirmed
+        others = [row.confirmed for row in self.journal.rows[1:]]
         finished = {}
         last_step = 0
         while True:
@@ -531,18 +700,21 @@ class Group:
                 digest = hashlib.sha256(json.dumps(tokens, separators=(",", ":")).encode()).hexdigest()
                 check(event["receipt"] == digest, "Wrong sequence receipt")
                 finished[seq] = digest
+                self.journal.rows[seq].finished = True
                 if complete is not None:
                     complete(seq, dict(tokens=list(tokens), text=self.tokens.decode(tokens)))
                 continue
             if "admit" in event:
                 job = admit(event["admit"])
                 if job is not None:
+                    self.journal.admit(job)
                     extra.append(job)
-                    others.append([])
+                    others.append(self.journal.rows[-1].confirmed)
                 data = memoryview(json.dumps(job, separators=(",", ":")).encode() + b"\n")
                 while data:
                     sent = self.jobs[0].stdin.write(data)
-                    check(sent, "Stage closed")
+                    if not sent:
+                        raise ConnectionError("Stage closed")
                     data = data[sent:]
                 continue
             if "token" not in event:
@@ -553,13 +725,13 @@ class Group:
                 "Invalid sequence",
             )
             if seq:
-                others[seq - 1].append(event["token"])
+                self.journal.commit(seq, event["token"])
                 check(len(others[seq - 1]) <= extra[seq - 1]["count"], "Excess output")
                 continue
             times.append(time.monotonic() - start)
             stage_times.append(event.get("ns"))
-            output.append(event["token"])
-            check(len(output) <= count and 0 <= output[-1] < self.spec["vocab"], "Invalid token")
+            # The stage emits only after every required rank has acknowledged.
+            self.journal.commit(0, event["token"])
         if admit is not None and self.scoped:
             check(len(finished) == len(extra) + 1, "Missing sequence completion")
         expected = [finished[i] for i in range(len(finished))] if finished else [output, *others]
@@ -575,13 +747,33 @@ class Group:
                 and row["epoch"] == self.epoch,
                 "Stale stage or divergent output",
             )
+        if capture is not None:
+            check(all(r.get("operator_profile", {}).get("position") == capture for r in profiles),
+                  "Missing operator profile")
+            for row in profiles:
+                record = row["operator_profile"]
+                fields = record.pop("fields")
+                record["events"] = [dict(zip(fields, values, strict=True)) for values in record["events"]]
+                record["totals"] = {
+                    name: sum(e[name] for e in record["events"])
+                    for name in ("write_bytes", "readback_bytes", "copy_bytes", "host_copy_bytes",
+                                 "mapped_in", "mapped_out", "submits", "wait_ns", "poll_ns")
+                }
         self.thermal.update(profiles, decision)
         if self.thermal.mode != "off":
             decision["decode_quarters"] = self.thermal.decode_quarters(stage_times)
         wall = time.monotonic() - start
+        if capture is not None and self.cost_table is not None:
+            status = self.cost_table.record(self.identities, self.plan, profiles)
+            for row in profiles:
+                row["operator_profile"]["calibration"] = status
         intervals = sorted(b - a for a, b in itertools.pairwise(times))
         self.valid = True
         return dict(
+            slow_decode_position=(
+                len(ids) + max(range(len(times) - 1), key=lambda i: times[i+1] - times[i])
+                if len(times) > 1 and requested == 1 else None
+            ),
             stage_first_token_ns=stage_times[0] if stage_times else None,
             stage_decode_ns=(stage_times[-1] - stage_times[0])
             if len(stage_times) > 1 and None not in stage_times
@@ -590,6 +782,9 @@ class Group:
                 f"p{p}": intervals[(len(intervals) * p - 1) // 100] if intervals else None
                 for p in (50, 95, 99)
             },
+            transport="tcp-mtls" if self.n>1 else "local",
+            single_request=not (batch or admit or speculate),
+            traced=position is not None or capture is not None,
             tokens=output,
             text=self.tokens.decode(output),
             input_ids=ids,

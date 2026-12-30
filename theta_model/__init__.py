@@ -31,8 +31,8 @@ def configure(commands):
                 "--tensor", action="store_true", help="Distribute transformer projections over two ranks"
             )
             p.add_argument(
-                "--tensor-sync", choices=("auto", "full", "ffn", "layers", "adaptive"), default="auto",
-                help="Select full tensor, balanced FFN, contiguous layers, or cost-based adaptive placement",
+                "--tensor-sync", choices=("auto", "full", "ffn", "layers", "adaptive", "head"), default="auto",
+                help="Select full tensor, FFN, contiguous layers, split vocabulary head, or adaptive placement",
             )
             p.add_argument(
                 "--tensor-percent", type=int, help="Override first rank share in percent"
@@ -52,11 +52,19 @@ def configure(commands):
                 help="Wire format. Auto chooses a bounded-error encoding per activation block",
             )
             p.add_argument("--usb-tether", action="store_true",
-                           help="Require an active Linux to Android USB tether for QUIC")
+                           help="Require an active Linux to Android USB tether for TCP")
             p.add_argument("--hub", default="127.0.0.1")
             p.add_argument("--backends", default="cpu")
             p.add_argument("--memory", default="2048", help="MiB per stage, comma-separated")
+            p.add_argument("--optimize",action="store_true",help="Rank feasible placements and re-evaluate between requests")
+            p.add_argument("--pin-workers", type=lambda s: tuple(int(i) for i in s.split(",")),
+                           help="Require exactly these inventory indices, in rank order (e.g. 0,2)")
+            p.add_argument("--placement-history",type=Path,help="Store comparable decode observations locally")
             p.add_argument("--profile", type=Path)
+            p.add_argument("--cost-table", type=Path, help="Local SQLite operator calibration")
+            p.add_argument("--cost-phase", choices=("prefill","decode"), default="decode")
+            p.add_argument("--cost-context", type=int, help="Target sequence length for placement")
+            p.add_argument("--cost-rows", type=int, choices=(1,2,3,4), default=1)
             p.add_argument("--apk", action="store_true", help="Use active Android WorkerService")
             p.add_argument(
                 "--relay", action="store_true", help="Route all activations through the hub"
@@ -76,7 +84,7 @@ def configure(commands):
             )
             p.add_argument("--window", type=int, choices=(1, 2, 4), default=2)
             p.add_argument(
-                "--pipeline-depth", type=int, choices=(1, 2, 3, 4), default=4,
+                "--pipeline-depth", type=int, choices=(1, 2, 3, 4),
                 help="Maximum independent Vulkan pipeline windows in flight (1 disables overlap)",
             )
             if op == "run":
@@ -92,9 +100,14 @@ def configure(commands):
                     type=int,
                     help="Trace one zero-based position with --window 1",
                 )
+                p.add_argument("--profile-position",type=int,
+                               help="Profile the actual window containing this position of sequence zero")
                 p.add_argument("--prompt", default="Once upon a time")
                 p.add_argument("--tokens", type=int, default=24)
                 p.add_argument("--repeat", type=int, default=1)
+                p.add_argument("--transport-record", metavar="REVISION", help="Include comparable workload metadata in the result JSON")
+                p.add_argument("--prepare-pair", type=Path, help="Prepare private, standalone Android USB stage directories")
+                p.add_argument("--pair-ips", default="", help="Tether IPv4 addresses in rank order")
             else:
                 p.add_argument(
                     "--continuous",
@@ -128,6 +141,13 @@ def main(args, root, data, kit):
         if kit
         else dist.parent / "aarch64-linux-android/release/examples/stage"
     )
+    if getattr(args,"transport_record",None) is not None:
+        check(args.transport_record.strip() and not args.prepare_pair and args.groups == args.repeat == 1
+              and not args.also and not args.speculate and args.trace_position is None
+              and args.profile_position is None, "Transport record requires one untraced request")
+    if getattr(args,"prepare_pair",None):
+        from .pair import prepare
+        return prepare(root,arm,model,args)
     if not kit:
         sp.run(
             [
@@ -150,12 +170,13 @@ def main(args, root, data, kit):
         from .groups import run_groups
 
         return run_groups(root, binary, arm, model, args, data)
-    with Group(root, binary, arm, model, args) as g:
+    from .placement import session
+    with session(root, binary, arm, model, args) as g:
         print(
             json.dumps(
                 dict(
                     stages=g.ready, layers=g.plan["cuts"], ffn=g.plan["split"],
-                    tensor_layout=g.plan["tensor_layout"], profiles=g.profiles
+                    tensor_layout=g.plan["tensor_layout"], head_cut=g.plan["head_cut"], profiles=g.profiles, placement=g.placement
                 )
             ),
             flush=True,
@@ -167,10 +188,8 @@ def main(args, root, data, kit):
         else:
             check(1 <= args.repeat <= 1000, "Expected 1–1000 requests")
             for _ in range(args.repeat):
-                print(
-                    json.dumps(
-                        g.generate(args.prompt, args.tokens, [(p, args.tokens) for p in args.also]),
-                        ensure_ascii=False,
-                    ),
-                    flush=True,
-                )
+                row = g.generate(args.prompt, args.tokens, [(p, args.tokens) for p in args.also])
+                if getattr(args,"transport_record",None):
+                    from .transport_metrics import record
+                    row = record(g, row, args.transport_record)
+                print(json.dumps(row, ensure_ascii=False), flush=True)

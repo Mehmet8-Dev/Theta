@@ -1,4 +1,4 @@
-"""Provision the debug APK once. Request traffic then uses the pinned QUIC group."""
+"""Provision the debug APK once. Request traffic then uses the pinned TCP group."""
 
 import json
 import secrets
@@ -40,7 +40,7 @@ def model_allocation(plan, rank, gpu, budget):
         # Temporary packed input and a staging copy can coexist during upload.
         peak = max(peak, raw + size if gpu else raw)
     activation = 4 * (8 * dim + 4 * spec["ffn"] + spec["context"])
-    # Keep runtime and QUIC overhead separate from KV and resident weights.
+    # Keep runtime and TCP overhead separate from KV and resident weights.
     readback = 4 * 65536 * 4 if gpu else 0
     # Page ownership, generations and free lists are separate from KV payload.
     page_metadata = spec["context"] * layers * 64
@@ -84,6 +84,12 @@ class Application:
             **kwargs,
         )
 
+    def stage_digest(self):
+        value = self.run(shlex.join(["sha256sum", self.binary])).split()[0].decode("ascii")
+        check(len(value) == 64 and all(c in "0123456789abcdef" for c in value),
+              "Invalid installed stage digest")
+        return value
+
     def probe(self, backend, dim, kind):
         return probe_result(
             self.run(shlex.join([self.binary, "probe", backend, str(dim), str(kind)]))
@@ -103,7 +109,7 @@ class Application:
         try:
             ticket = json.dumps(
                 dict(
-                    version=2,
+                    version=3,
                     thermal=thermal,
                     rank=index,
                     digest=digest,
