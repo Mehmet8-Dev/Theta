@@ -61,6 +61,20 @@ Normal decode’da token kapasitesi kabul sırasında ayrılır. Attention ve FF
 
 [CUDA attention kaynağı](../../backends/cuda/src/attention.cu), NVRTC 12.4 ile `--gpu-architecture=compute_52 --std=c++17 --fmad=false` kullanılarak [PTX çıktısına](../../backends/cuda/src/attention.ptx) dönüştürüldü. Linux ve Android ARM64 stage derlenir. Fiziksel CUDA doğruluğu ve performans kabulü açıktır.
 
+### CUDA katman zinciri
+
+- [x] CUDA decoder için yerleşik embedding, norm ağırlıkları ve yeniden kullanılan çalışma alanlarını hazırla.
+- [x] Attention ve KV yolunu GPU üzerinde residual, RMSNorm, SwiGLU ve FFN çıkışına bağla.
+- [x] Tek cihazda GPU’dan token kimliğini al. Pipeline’da CPU’ya yalnız ağdan gönderilecek aktivasyonu al.
+- [x] Seri ve DAG yürütmesini bağla. KV konumu ancak GPU tamamlandıktan sonra ilerlesin.
+- [x] Linux ve Android derlemesini, CUDA PTX’i ve commit kapsamını kontrol et.
+
+Tek CUDA cihazında embedding, attention ve KV, iki residual toplamı, RMSNorm, SwiGLU, FFN ve vocab seçimi aynı GPU akışında yürür. Ara aktivasyonlar GPU çalışma tamponlarında kalır. Prefill sırasında sonuç gerekmiyorsa geri okuma yapılmaz. Tahminde CPU'ya dört baytlık token kimliği döner. Ağlı layer pipeline kendi katmanlarını GPU'da bitirir ve yalnız rank sınırında aktivasyon çıkarır. Ayrık vocab başlığı, uzaktaki adayla karşılaştırmak için yerel skorunu da döndürür. [CUDA decoder](../../backends/cuda/src/driver/decoder.rs) · [Stage yürütmesi](../../crates/inference/examples/stage/dag.rs)
+
+Bağımsız diziler pencereye gruplanır. Aynı dizinin ardışık prefill konumlarında KV sahipliği önceki decoder tamamlandıktan sonra alınır. CUDA tensor ve hibrit planların katman içi collective akışları önceki operatör yolunu kullanır. Yeni zincir bu planları kapsamaz.
+
+[CUDA çekirdek kaynağı](../../backends/cuda/src/decoder.cu), NVRTC 12.4 ile `--gpu-architecture=compute_52 --std=c++17 --fmad=false` kullanılarak [PTX'e](../../backends/cuda/src/decoder.ptx) çevrildi. Linux ve Android ARM64 stage derlemeleri ve Clippy geçti. İşlevsel doğruluk ve token/s kazanımı cihazda henüz ölçülmedi.
+
 ## T0–T10 · TCP ve USB geçişi
 
 Tek isteğin kesinleşen token/s değeri önceliklidir. [Çalıştırma ve kabul koşulları](../tcp-usb.md) bu geçişteki destek sınırlarını açıklar. Geçiş öncesi çalışma ağacı `2edf7b9329cf1af5580737972dad89505322e35a` tabanlıydı ve kaydedilmemiş değişiklikler içeriyordu. Bu kimlik tek başına bir performans referansı sağlamaz.

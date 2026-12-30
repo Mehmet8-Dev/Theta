@@ -7,6 +7,7 @@ use infer_backend::Backend;
 mod driver {
     use super::*;
     mod attention;
+    mod decoder;
     mod kernel;
     mod mapped;
     use cudarc::driver::{CudaContext, CudaStream, LaunchConfig};
@@ -44,13 +45,14 @@ mod driver {
         packed: Function,
         select: Function,
         attention: attention::Kernels,
+        decoder: Option<decoder::Decoder>,
         kv: Option<attention::Arena>,
         attention_stripes: Vec<Box<[usize]>>,
         winner: cudarc::driver::CudaSlice<f32>,
         done: CudaEvent,
         a: cudarc::driver::CudaSlice<f32>,
         b: cudarc::driver::CudaSlice<f32>,
-        weights: Vec<(usize, usize, u32, bool, cudarc::driver::CudaSlice<f32>)>,
+        weights: Vec<attention::Weight>,
     }
     pub fn open(index: usize) -> anyhow::Result<Box<dyn Backend>> {
         Ok(Box::new(open_cuda(index)?))
@@ -84,6 +86,7 @@ mod driver {
             select: select_module.function(c"select_row")?,
             attention: attention::Kernels::new(&ctx)?,
             kv: None,
+            decoder: None,
             attention_stripes: Vec::new(),
             winner: stream.alloc_zeros(2)?,
             done: ctx.new_event(Some(sys::CUevent_flags::CU_EVENT_BLOCKING_SYNC))?,
@@ -93,6 +96,26 @@ mod driver {
         })
     }
     impl Backend for Cuda {
+        fn configure_layer_chain(
+            &mut self,
+            config: infer_backend::ChainConfig<'_>,
+            budget: usize,
+        ) -> anyhow::Result<usize> {
+            self.configure_chain(config, budget)
+        }
+        fn run_layer_chain(
+            &mut self,
+            input: infer_backend::ChainInput<'_>,
+            output: infer_backend::ChainOutput<'_>,
+            pos: usize,
+            capacity: usize,
+            caches: &mut [&mut Option<infer_backend::DeviceCache>],
+        ) -> anyhow::Result<Option<u32>> {
+            self.layer_chain(input, output, pos, capacity, caches)
+        }
+        fn chain_head(&mut self, input: &[f32], score: bool) -> anyhow::Result<Option<(u32, f32)>> {
+            self.select_chain_head(input, score)
+        }
         fn attention_matrix(&mut self, slots: &[usize]) -> anyhow::Result<Option<usize>> {
             anyhow::ensure!(
                 slots.iter().all(|&slot| slot < self.weights.len()),

@@ -145,6 +145,43 @@ pub struct DecoderLayer<'a> {
     pub norms: [&'a [f32]; 2],
 }
 
+/// Per-layer handles for a device-resident chain. The FFN either uses one
+/// packed SwiGLU matrix or two independent gate and up projections.
+pub struct ChainLayer<'a> {
+    pub qkv: &'a [usize],
+    pub attention_output: usize,
+    pub gate: usize,
+    pub up: Option<usize>,
+    pub down: usize,
+    pub ffn: usize,
+    pub norms: [&'a [f32]; 2],
+}
+
+pub struct ChainHead<'a> {
+    pub matrix: usize,
+    pub norm: &'a [f32],
+    pub rows: usize,
+}
+
+pub struct ChainConfig<'a> {
+    pub layers: &'a [ChainLayer<'a>],
+    pub embedding: Option<(usize, usize)>,
+    pub head: Option<ChainHead<'a>>,
+    pub width: usize,
+    pub eps: f32,
+}
+
+pub enum ChainInput<'a> {
+    Token(usize),
+    Activation(&'a [f32]),
+}
+
+pub enum ChainOutput<'a> {
+    Discard,
+    Activation(&'a mut [f32]),
+    Token,
+}
+
 pub struct DecoderRow<'a> {
     pub input: Vec<f32>,
     pub pos: usize,
@@ -239,6 +276,24 @@ pub trait Backend: Send {
     ) -> Result<DecoderOutput> {
         anyhow::bail!("shared reduction unavailable")
     }
+    /// Device workspace consumed by the chain, charged to the stage budget.
+    fn configure_layer_chain(&mut self, _config: ChainConfig<'_>, _budget: usize) -> Result<usize> {
+        anyhow::bail!("unsupported resident layer chain")
+    }
+    fn run_layer_chain(
+        &mut self,
+        _input: ChainInput<'_>,
+        _output: ChainOutput<'_>,
+        _pos: usize,
+        _capacity: usize,
+        _caches: &mut [&mut Option<DeviceCache>],
+    ) -> Result<Option<u32>> {
+        anyhow::bail!("unsupported resident layer chain")
+    }
+    fn chain_head(&mut self, _input: &[f32], _score: bool) -> Result<Option<(u32, f32)>> {
+        Ok(None)
+    }
+
     /// Zero indicates that the original per-projection path must be used.
     fn configure_decoder(
         &mut self,

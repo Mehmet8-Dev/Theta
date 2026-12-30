@@ -48,14 +48,14 @@ impl Drop for Sequence {
     }
 }
 
-struct LayerCache {
+pub(super) struct LayerCache {
     sequence: Arc<Sequence>,
-    layer: usize,
-    written: usize,
+    pub(super) layer: usize,
+    pub(super) written: usize,
 }
 
 pub(super) struct Arena {
-    config: AttentionCacheConfig,
+    pub(super) config: AttentionCacheConfig,
     width: usize,
     storage: CudaSlice<f32>,
     tables: CudaSlice<u32>,
@@ -108,6 +108,10 @@ impl Arena {
             config,
             width,
         })
+    }
+
+    pub(super) fn workspace_bytes(&self) -> usize {
+        4 * (self.tables.len() + self.frequencies.len() + self.qkv.len() + self.scores.len())
     }
 
     pub(super) fn reserve(
@@ -168,25 +172,223 @@ impl Arena {
     }
 }
 
-struct Projection<'a> {
-    stream: &'a CudaStream,
-    dense: &'a Function,
-    packed: &'a Function,
-    weights: &'a [(usize, usize, u32, bool, CudaSlice<f32>)],
-    stripes: &'a [Box<[usize]>],
+pub(super) struct DeviceAttention<'a> {
+    pub slots: &'a [usize],
+    pub output: usize,
+    pub input: u64,
+    pub target: u64,
+    pub merged: u64,
+    pub width: usize,
+    pub pos: usize,
+    pub sample: bool,
+}
+
+pub(super) struct Timeline {
+    start: Option<CudaEvent>,
+    qkv: Option<CudaEvent>,
+    attention: Option<CudaEvent>,
+    output: Option<CudaEvent>,
+}
+
+impl Timeline {
+    fn report(&self, queries: usize, tokens: usize, width: usize) -> Result<()> {
+        elapsed(self.start.as_ref(), self.qkv.as_ref(), "qkv", queries)?;
+        elapsed(
+            self.qkv.as_ref(),
+            self.attention.as_ref(),
+            "attention",
+            tokens,
+        )?;
+        elapsed(
+            self.attention.as_ref(),
+            self.output.as_ref(),
+            "attention_output",
+            width,
+        )
+    }
+}
+
+impl Arena {
+    pub(super) fn cache<'a>(
+        &self,
+        cache: &'a mut Option<DeviceCache>,
+        pos: usize,
+        capacity: usize,
+    ) -> Result<&'a mut LayerCache> {
+        let state = cache
+            .as_mut()
+            .and_then(|c| c.downcast_mut::<LayerCache>())
+            .context("CUDA attention requires an admitted KV lease")?;
+        ensure!(
+            Arc::ptr_eq(&state.sequence.pool, &self.pool)
+                && pos <= state.written
+                && pos < state.sequence.pages.len()
+                && capacity == state.sequence.pages.len(),
+            "invalid CUDA attention lease or position"
+        );
+        Ok(state)
+    }
+
+    pub(super) fn enqueue(
+        &mut self,
+        project: &Projection<'_>,
+        kernels: &Kernels,
+        op: DeviceAttention<'_>,
+        state: &LayerCache,
+    ) -> Result<Timeline> {
+        let stream = project.stream;
+        let timing = || if op.sample { mark(stream) } else { Ok(None) };
+        let start = timing()?;
+        let config = &self.config;
+        let length = (op.pos + 1) as u32;
+        let pos = op.pos as u32;
+        let heads = config.heads as u32;
+        let dim = config.dim as u32;
+        let queries = (config.heads * config.dim) as u32;
+        let width = self.width as u32;
+        let fanout = (config.heads / config.kv_heads) as u32;
+        let scale = (config.dim as f32).sqrt();
+        let (qkv, _qkv) = self.qkv.device_ptr_mut(stream);
+        let (scores, _scores) = self.scores.device_ptr_mut(stream);
+        let (kv, _kv) = self.storage.device_ptr_mut(stream);
+        let (pages, _pages) = self.tables.device_ptr(stream);
+        let (frequency, _frequency) = self.frequencies.device_ptr(stream);
+        let kv = kv + (state.layer * 2 * self.width * config.context * 4) as u64;
+        let pages = pages + (state.sequence.table * config.context * 4) as u64;
+        match op.slots {
+            [fused] => project.write(
+                *fused,
+                op.input,
+                qkv,
+                op.width,
+                (queries + 2 * width) as usize,
+            )?,
+            [q, k, v] => {
+                project.write(*q, op.input, qkv, op.width, queries as usize)?;
+                project.write(
+                    *k,
+                    op.input,
+                    qkv + 4 * u64::from(queries),
+                    op.width,
+                    width as usize,
+                )?;
+                project.write(
+                    *v,
+                    op.input,
+                    qkv + 4 * u64::from(queries + width),
+                    op.width,
+                    width as usize,
+                )?;
+            }
+            _ => anyhow::bail!("invalid CUDA QKV plan"),
+        }
+        let qkv_end = timing()?;
+        macro_rules! launch {
+            ($kernel:expr, $grid:expr, $($param:expr),+ $(,)?) => {{
+                let mut arguments = [$(parameter($param)),+];
+                // SAFETY: model dimensions and the validated sequence lease bound
+                // every address. All storage is retained on this stream.
+                unsafe {
+                    ($kernel).launch(stream, LaunchConfig { grid_dim: $grid, block_dim: (128, 1, 1), shared_mem_bytes: 0 }, &mut arguments)?;
+                }
+                profile::count(|s| s.submits += 1);
+            }};
+        }
+        launch!(
+            &kernels.rotate,
+            ((queries + width).div_ceil(256), 1, 1),
+            &qkv,
+            &kv,
+            &pages,
+            &frequency,
+            &pos,
+            &queries,
+            &width,
+            &dim
+        );
+        launch!(
+            &kernels.score,
+            (length.div_ceil(4), heads, 1),
+            &qkv,
+            &kv,
+            &pages,
+            &scores,
+            &length,
+            &width,
+            &dim,
+            &fanout,
+            &scale
+        );
+        launch!(&kernels.softmax, (heads, 1, 1), &scores, &length);
+        launch!(
+            &kernels.mix,
+            (dim.div_ceil(128), heads, 1),
+            &scores,
+            &kv,
+            &pages,
+            &op.merged,
+            &length,
+            &width,
+            &dim,
+            &fanout
+        );
+        let attention = timing()?;
+        project.write(op.output, op.merged, op.target, queries as usize, op.width)?;
+        Ok(Timeline {
+            start,
+            qkv: qkv_end,
+            attention,
+            output: timing()?,
+        })
+    }
+}
+
+pub(super) type Weight = (usize, usize, u32, bool, CudaSlice<f32>);
+
+pub(super) struct Projection<'a> {
+    pub stream: &'a CudaStream,
+    pub dense: &'a Function,
+    pub packed: &'a Function,
+    pub weights: &'a [Weight],
+    pub stripes: &'a [Box<[usize]>],
 }
 
 impl Projection<'_> {
-    fn write(&self, id: usize, source: u64, target: u64, width: usize, rows: usize) -> Result<()> {
-        let ids = if id < self.weights.len() {
-            std::slice::from_ref(&id)
+    pub(super) fn ids<'a>(&'a self, id: &'a usize) -> Result<&'a [usize]> {
+        if *id < self.weights.len() {
+            Ok(std::slice::from_ref(id))
         } else {
             self.stripes
-                .get(usize::MAX - id)
-                .context("invalid CUDA matrix")?
-        };
+                .get(usize::MAX - *id)
+                .map(|slots| &**slots)
+                .context("invalid CUDA matrix")
+        }
+    }
+
+    pub(super) fn validate(&self, id: usize, width: usize, rows: usize, gated: bool) -> Result<()> {
         let mut written = 0;
-        for &id in ids {
+        for &id in self.ids(&id)? {
+            let (k, n, kind, pair, _) = self.weights.get(id).context("invalid CUDA stripe")?;
+            ensure!(
+                *k == width && *pair == gated && (!gated || *kind != 0),
+                "invalid CUDA stripe shape"
+            );
+            written += n;
+        }
+        ensure!(written == rows, "incomplete CUDA matrix");
+        Ok(())
+    }
+
+    pub(super) fn write(
+        &self,
+        id: usize,
+        source: u64,
+        target: u64,
+        width: usize,
+        rows: usize,
+    ) -> Result<()> {
+        let mut written = 0;
+        for &id in self.ids(&id)? {
             let (input, n, kind, gated, weights) = self
                 .weights
                 .get(id)
@@ -195,10 +397,7 @@ impl Projection<'_> {
                 *input == width && !gated && *n <= rows - written,
                 "CUDA attention projection shape"
             );
-            let (weights, _lease) = weights.device_ptr(self.stream);
-            Cuda::mapped_launch(
-                self.stream,
-                if *kind == 0 { self.dense } else { self.packed },
+            self.launch(
                 source,
                 weights,
                 target + 4 * written as u64,
@@ -214,6 +413,41 @@ impl Projection<'_> {
         ensure!(written == rows, "incomplete CUDA attention projection");
         Ok(())
     }
+
+    pub(super) fn stripe(&self, id: usize, source: u64, target: u64) -> Result<()> {
+        let (k, n, kind, gated, weights) = self.weights.get(id).context("invalid CUDA stripe")?;
+        self.launch(
+            source,
+            weights,
+            target,
+            [
+                *n as u32,
+                if *kind == 0 {
+                    *n as u32
+                } else {
+                    u32::from(*gated)
+                },
+                *k as u32,
+                *kind,
+            ],
+        )
+    }
+
+    fn launch(
+        &self,
+        source: u64,
+        weights: &CudaSlice<f32>,
+        target: u64,
+        args: [u32; 4],
+    ) -> Result<()> {
+        let (weights, _lease) = weights.device_ptr(self.stream);
+        let kernel = if args[3] == 0 {
+            self.dense
+        } else {
+            self.packed
+        };
+        Cuda::mapped_launch(self.stream, kernel, source, weights, target, args)
+    }
 }
 
 impl Cuda {
@@ -226,17 +460,10 @@ impl Cuda {
         let Some(arena) = &mut self.kv else {
             return Ok(false);
         };
-        let state = cache
-            .as_mut()
-            .and_then(|c| c.downcast_mut::<LayerCache>())
-            .context("CUDA attention requires an admitted KV lease")?;
+        let state = arena.cache(cache, op.pos, op.capacity)?;
         let config = &arena.config;
         ensure!(
-            Arc::ptr_eq(&state.sequence.pool, &arena.pool)
-                && op.pos <= state.written
-                && op.pos < state.sequence.pages.len()
-                && op.capacity == state.sequence.pages.len()
-                && op.heads == config.heads
+            op.heads == config.heads
                 && op.kv == config.kv_heads
                 && op.dim == config.dim
                 && op.base.to_bits() == config.base.to_bits()
@@ -244,49 +471,20 @@ impl Cuda {
                 && op.input.len() <= mapped::WIDTH
                 && op.input.iter().all(|value| value.is_finite())
                 && output.len() == op.input.len(),
-            "invalid CUDA attention lease or dimensions"
+            "invalid CUDA attention dimensions"
         );
         let stream = &self.stream;
         stream.context().bind_to_thread()?;
         let wait = profile::active().map(|_| Instant::now());
         let result = (|| -> Result<()> {
-            let profile_start = mark(stream)?;
             if let Some(staging) = &mut self.staging {
                 staging.input.write(op.input);
             } else {
                 stream.memcpy_htod(op.input, &mut self.a.slice_mut(..op.input.len()))?;
             }
-            macro_rules! launch {
-                ($kernel:expr, $grid:expr, $block:expr, $($param:expr),+ $(,)?) => {{
-                    let mut arguments = [$(parameter($param)),+];
-                    // SAFETY: validated model dimensions bound every pointer and
-                    // the queue owns its scratch until the completion event.
-                    unsafe {
-                        ($kernel).launch(stream, LaunchConfig { grid_dim: $grid, block_dim: $block, shared_mem_bytes: 0 }, &mut arguments)?;
-                    }
-                    profile::count(|s| s.submits += 1);
-                }};
-            }
-            let length = (op.pos + 1) as u32;
-            let pos = op.pos as u32;
-            let heads = op.heads as u32;
-            let dim = op.dim as u32;
-            let queries = (op.heads * op.dim) as u32;
-            let width = arena.width as u32;
-            let fanout = (op.heads / op.kv) as u32;
-            let scale = (op.dim as f32).sqrt();
-            {
+            let timeline = {
                 let (a, _a) = self.a.device_ptr_mut(stream);
                 let (merged, _merged) = self.b.device_ptr_mut(stream);
-                let (qkv, _qkv) = arena.qkv.device_ptr_mut(stream);
-                let (scores, _scores) = arena.scores.device_ptr_mut(stream);
-                let (kv, _kv) = arena.storage.device_ptr_mut(stream);
-                let (pages, _pages) = arena.tables.device_ptr(stream);
-                let (frequency, _frequency) = arena.frequencies.device_ptr(stream);
-                let kv = kv + (state.layer * 2 * arena.width * config.context * 4) as u64;
-                let pages = pages + (state.sequence.table * config.context * 4) as u64;
-                let input = self.staging.as_ref().map_or(a, |s| s.input.device);
-                let target = self.staging.as_ref().map_or(a, |s| s.output.device);
                 let project = Projection {
                     stream,
                     dense: &self.kernel,
@@ -294,109 +492,28 @@ impl Cuda {
                     weights: &self.weights,
                     stripes: &self.attention_stripes,
                 };
-                match op.slots {
-                    [fused] => project.write(
-                        *fused,
-                        input,
-                        qkv,
-                        op.input.len(),
-                        (queries + 2 * width) as usize,
-                    )?,
-                    [q, k, v] => {
-                        project.write(*q, input, qkv, op.input.len(), queries as usize)?;
-                        project.write(
-                            *k,
-                            input,
-                            qkv + 4 * u64::from(queries),
-                            op.input.len(),
-                            width as usize,
-                        )?;
-                        project.write(
-                            *v,
-                            input,
-                            qkv + 4 * u64::from(queries + width),
-                            op.input.len(),
-                            width as usize,
-                        )?;
-                    }
-                    _ => anyhow::bail!("invalid CUDA QKV plan"),
-                }
-                let qkv_end = mark(stream)?;
-                launch!(
-                    &self.attention.rotate,
-                    ((queries + width).div_ceil(256), 1, 1),
-                    (128, 1, 1),
-                    &qkv,
-                    &kv,
-                    &pages,
-                    &frequency,
-                    &pos,
-                    &queries,
-                    &width,
-                    &dim
-                );
-                launch!(
-                    &self.attention.score,
-                    (length.div_ceil(4), heads, 1),
-                    (128, 1, 1),
-                    &qkv,
-                    &kv,
-                    &pages,
-                    &scores,
-                    &length,
-                    &width,
-                    &dim,
-                    &fanout,
-                    &scale
-                );
-                launch!(
-                    &self.attention.softmax,
-                    (heads, 1, 1),
-                    (128, 1, 1),
-                    &scores,
-                    &length
-                );
-                launch!(
-                    &self.attention.mix,
-                    (dim.div_ceil(128), heads, 1),
-                    (128, 1, 1),
-                    &scores,
-                    &kv,
-                    &pages,
-                    &merged,
-                    &length,
-                    &width,
-                    &dim,
-                    &fanout
-                );
-                let attention_end = mark(stream)?;
-                project.write(op.output, merged, target, queries as usize, output.len())?;
-                let projected = mark(stream)?;
-                if self.staging.is_none() {
-                    drop(_a);
-                    stream.memcpy_dtoh(&self.a.slice(..output.len()), output)?;
-                }
-                self.done.record(stream)?;
-                self.done.synchronize()?;
-                elapsed(
-                    profile_start.as_ref(),
-                    qkv_end.as_ref(),
-                    "qkv",
-                    queries as usize,
-                )?;
-                elapsed(
-                    qkv_end.as_ref(),
-                    attention_end.as_ref(),
-                    "attention",
-                    op.pos + 1,
-                )?;
-                elapsed(
-                    attention_end.as_ref(),
-                    projected.as_ref(),
-                    "attention_output",
-                    output.len(),
-                )?;
+                arena.enqueue(
+                    &project,
+                    &self.attention,
+                    DeviceAttention {
+                        slots: op.slots,
+                        output: op.output,
+                        input: self.staging.as_ref().map_or(a, |s| s.input.device),
+                        target: self.staging.as_ref().map_or(a, |s| s.output.device),
+                        merged,
+                        width: op.input.len(),
+                        pos: op.pos,
+                        sample: true,
+                    },
+                    state,
+                )?
+            };
+            if self.staging.is_none() {
+                stream.memcpy_dtoh(&self.a.slice(..output.len()), output)?;
             }
+            self.done.record(stream)?;
+            self.done.synchronize()?;
+            timeline.report(op.heads * op.dim, op.pos + 1, output.len())?;
             if let Some(staging) = &self.staging {
                 staging.output.read_into(output);
                 profile::count(|s| {
@@ -421,8 +538,6 @@ impl Cuda {
             Ok(())
         })();
         if result.is_err() {
-            // Finish possible kernel writes before the caller can release or
-            // overwrite its cache and the shared device workspace.
             let _ = stream.synchronize();
         }
         result?;

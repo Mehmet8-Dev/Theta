@@ -450,10 +450,17 @@ impl Stage {
             timing.capture.select(req.profile_position, &micro, &jobs);
             let local_start = timing.compute + timing.gpu_wait;
             let scheduled = req.paired && window > 1 && (direct || peers <= 2) && !hybrid;
-            // Adjacent prefill positions still share a KV cursor and execute
-            // on the original graph. Extra windows admit distinct sequences only.
-            let depth = req.pipeline_depth.min(micro.len());
-            let resident = self.can_schedule_resident(&micro, scheduled, req.trace_position, depth);
+            // Independent rows can share a resident batch. Adjacent CUDA
+            // prefill positions take one ordered decoder node each so TCP
+            // sends and returns can still overlap with later positions.
+            let mut depth = req.pipeline_depth.min(micro.len());
+            let mut resident =
+                self.can_schedule_resident(&micro, scheduled, req.trace_position, depth);
+            if !resident && self.cuda_chain && scheduled && req.trace_position.is_none() {
+                ensure!(micro.len() <= 4, "shared CUDA prefill exceeds window");
+                depth = micro.len();
+                resident = true;
+            }
             ensure!(
                 resident || micro.len() <= window,
                 "incompatible pipeline window"
@@ -474,7 +481,7 @@ impl Stage {
                 )
                 .await?;
                 &mut micro[..0]
-            } else if scheduled
+            } else if (scheduled && !self.cuda_chain)
                 || resident
                 || (self.gpu_reduction && req.trace_position.is_none() && micro.len() == 1)
             {
@@ -493,6 +500,7 @@ impl Stage {
                 &mut micro[..]
             };
             for (j, work) in serial.iter_mut().enumerate() {
+                let jobs_capacity = jobs[work.seq].reserved;
                 let caches = &mut jobs[work.seq].caches;
                 let id = work.token;
                 let pos = work.pos;
@@ -500,7 +508,7 @@ impl Stage {
                 let base = ((tick + j) * 16) as u32;
                 let t = Instant::now();
                 let mut x = std::mem::take(&mut timing.host_rows[j]);
-                if rank == 0 || self.plan.tensor {
+                if !self.cuda_chain && (rank == 0 || self.plan.tensor) {
                     x.resize(dim, 0.);
                     self.embed_into(id, &mut x)?;
                     self.trace.record("embedding", t, 0);
@@ -613,22 +621,37 @@ impl Stage {
                 let t = Instant::now();
                 let start = self.plan.cuts[rank].max(usize::from(hybrid));
                 let end = self.plan.cuts[rank + 1];
-                for (l, cache) in caches.iter_mut().enumerate().take(end).skip(start) {
-                    self.trace.layer = Some(l);
-                    let attn = self.trace.start();
-                    timing.capture.run("attention", Some(l), j, || {
-                        self.attention(l, &mut x, cache, pos)
+                if self.cuda_chain {
+                    work.selected = timing.capture.run("decoder", None, j, || {
+                        self.run_cuda_row(id, pos, jobs_capacity, caches, &mut x, work.predict)
                     })?;
-                    if let Some(t) = attn {
-                        self.trace.record("attention", t, 0);
+                    for cache in &mut caches[start..end] {
+                        cache.cursor += 1;
                     }
-                    let ffn_start = self.trace.start();
-                    timing
-                        .capture
-                        .run("ffn", Some(l), j, || self.ffn_into(l, &x, &mut ffn))?;
-                    add(&mut x, &ffn)?;
-                    if let Some(t) = ffn_start {
-                        self.trace.record("ffn", t, 0);
+                    timing.resident_layers += (end - start) as u64;
+                    timing.resident_nodes += 1;
+                    timing.resident_tokens += u64::from(work.selected.is_some());
+                    timing.resident_readbacks +=
+                        u64::from(work.selected.is_some() || self.cuda_handoff(work.predict));
+                    self.trace.record("cuda_decoder", t, 0);
+                } else {
+                    for (l, cache) in caches.iter_mut().enumerate().take(end).skip(start) {
+                        self.trace.layer = Some(l);
+                        let attn = self.trace.start();
+                        timing.capture.run("attention", Some(l), j, || {
+                            self.attention(l, &mut x, cache, pos)
+                        })?;
+                        if let Some(t) = attn {
+                            self.trace.record("attention", t, 0);
+                        }
+                        let ffn_start = self.trace.start();
+                        timing
+                            .capture
+                            .run("ffn", Some(l), j, || self.ffn_into(l, &x, &mut ffn))?;
+                        add(&mut x, &ffn)?;
+                        if let Some(t) = ffn_start {
+                            self.trace.record("ffn", t, 0);
+                        }
                     }
                 }
                 timing.steps += (end - start) as u64;
@@ -886,7 +909,12 @@ impl Stage {
                     // Only immutable independent logits can pass the ACK barrier.
                     // KV mutation, publication and admission stay behind it.
                     if let Some(next) = micro.peek_mut().filter(|w| {
-                        req.scoped && selects && w.seq != work.seq && w.predict && !w.draft
+                        req.scoped
+                            && selects
+                            && w.seq != work.seq
+                            && w.predict
+                            && !w.draft
+                            && w.selected.is_none()
                     }) {
                         let input = std::mem::take(&mut next.activation);
                         let mapped = next.mapped.take();

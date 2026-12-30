@@ -568,6 +568,7 @@ impl Workers {
 // contents by copy. Only successful completion publishes the new cursors.
 pub(super) struct ResidentRow {
     token: usize,
+    predict: bool,
     pub(super) pos: usize,
     pub(super) capacity: usize,
     pub(super) x: Vec<f32>,
@@ -579,10 +580,14 @@ struct Resident {
     predict: bool,
     pending: Option<infer_backend::DecoderOutput>,
     result: Option<infer_backend::DecoderResult>,
+    cuda_tokens: Option<ArrayVec<Option<u32>, 4>>,
 }
 
 impl Resident {
     fn embed(&mut self, stage: &Stage) -> Result<()> {
+        if stage.cuda_chain {
+            return Ok(());
+        }
         let dim = stage.plan.spec.dim;
         if let Some(slot) = &mut self.input {
             let mut mapping = slot.write();
@@ -645,56 +650,78 @@ impl Resident {
         use infer_backend::DecoderResult;
         let width = micro.len();
         let dim = window.dim;
-        match self.result.take().context("missing resident completion")? {
-            DecoderResult::Mapped(slot) => {
-                #[cfg(target_endian = "little")]
-                {
-                    let bytes = slot.into_bytes();
-                    let stride = dim * 4;
-                    ensure!(bytes.len() == width * stride, "invalid mapped batch");
-                    for (i, lane) in lanes.iter_mut().take(width).enumerate() {
-                        let row = bytes.slice(i * stride..(i + 1) * stride);
-                        if window.link.is_some() {
-                            lane.owned = Some(row);
-                        } else if micro[i].predict {
-                            ensure!(
-                                MatrixLink::values(&row)?.iter().all(|v| v.is_finite()),
-                                "nonfinite mapped result"
-                            );
-                            lane.mapped = Some(Box::new(ResidentView(row)));
+        let cuda = self.cuda_tokens.is_some();
+        if let Some(tokens) = self.cuda_tokens.take() {
+            ensure!(tokens.len() == width, "incomplete CUDA resident window");
+            for (((id, work), lane), row) in tokens
+                .into_iter()
+                .zip(&mut *micro)
+                .zip(&mut *lanes)
+                .zip(&mut self.rows)
+            {
+                if id.is_some() {
+                    work.selected = id;
+                    timing.resident_tokens += 1;
+                    timing.resident_readbacks += 1;
+                } else if window.link.is_some() || (window.head_only && work.predict) {
+                    lane.x = std::mem::take(&mut row.x);
+                    timing.resident_readbacks += 1;
+                }
+            }
+        } else {
+            match self.result.take().context("missing resident completion")? {
+                DecoderResult::Mapped(slot) => {
+                    #[cfg(target_endian = "little")]
+                    {
+                        let bytes = slot.into_bytes();
+                        let stride = dim * 4;
+                        ensure!(bytes.len() == width * stride, "invalid mapped batch");
+                        for (i, lane) in lanes.iter_mut().take(width).enumerate() {
+                            let row = bytes.slice(i * stride..(i + 1) * stride);
+                            if window.link.is_some() {
+                                lane.owned = Some(row);
+                            } else if micro[i].predict {
+                                ensure!(
+                                    MatrixLink::values(&row)?.iter().all(|v| v.is_finite()),
+                                    "nonfinite mapped result"
+                                );
+                                lane.mapped = Some(Box::new(ResidentView(row)));
+                            }
                         }
                     }
+                    #[cfg(target_endian = "big")]
+                    {
+                        Self::read_mapped(&*slot, dim, micro, lanes, window.link.is_some())?;
+                    }
                 }
-                #[cfg(target_endian = "big")]
-                {
-                    Self::read_mapped(&*slot, dim, micro, lanes, window.link.is_some())?;
+                DecoderResult::Activations(rows) => {
+                    ensure!(rows.len() == width, "incomplete resident window");
+                    for (lane, x) in lanes.iter_mut().zip(rows) {
+                        lane.x = x;
+                    }
+                }
+                DecoderResult::Tokens(ids) => {
+                    ensure!(
+                        window.link.is_none() && ids.len() == width,
+                        "unexpected resident tokens"
+                    );
+                    timing.resident_tokens += width as u64;
+                    for (work, id) in micro.iter_mut().zip(ids) {
+                        work.selected = Some(id);
+                    }
                 }
             }
-            DecoderResult::Activations(rows) => {
-                ensure!(rows.len() == width, "incomplete resident window");
-                for (lane, x) in lanes.iter_mut().zip(rows) {
-                    lane.x = x;
-                }
-            }
-            DecoderResult::Tokens(ids) => {
-                ensure!(
-                    window.link.is_none() && ids.len() == width,
-                    "unexpected resident tokens"
-                );
-                timing.resident_tokens += width as u64;
-                for (work, id) in micro.iter_mut().zip(ids) {
-                    work.selected = Some(id);
-                }
-            }
+            timing.resident_readbacks += 1;
         }
         let steps = (layers.len() * width) as u64;
         timing.steps += steps;
         timing.resident_layers += steps;
-        timing.resident_readbacks += 1;
         timing.peak_lanes = timing.peak_lanes.max(width);
         timing.scheduled += 2 * steps;
-        timing.deferred += 2 * steps;
-        if width > 1 {
+        if !cuda {
+            timing.deferred += 2 * steps;
+        }
+        if width > 1 && !cuda {
             timing.attention_batches += layers.len() as u64;
             timing.attention_rows += steps;
             timing.gpu_batches += layers.len() as u64;
@@ -779,12 +806,27 @@ impl Output {
                 .embed(stage)?,
             Op::Decoder => {
                 let batch = self.resident.as_mut().context("missing batch")?;
-                batch.pending = Some(stage.submit_resident(
-                    &mut batch.rows,
-                    batch.predict,
-                    batch.input.take(),
-                )?);
-                stage.gpu_ns = start.elapsed().as_nanos();
+                if stage.cuda_chain {
+                    let mut tokens = ArrayVec::new();
+                    for row in &mut batch.rows {
+                        tokens.push(stage.run_cuda_row(
+                            row.token,
+                            row.pos,
+                            row.capacity,
+                            &mut row.caches,
+                            &mut row.x,
+                            row.predict,
+                        )?);
+                    }
+                    batch.cuda_tokens = Some(tokens);
+                } else {
+                    batch.pending = Some(stage.submit_resident(
+                        &mut batch.rows,
+                        batch.predict,
+                        batch.input.take(),
+                    )?);
+                    stage.gpu_ns = start.elapsed().as_nanos();
+                }
             }
             Op::Embed => {
                 data.x.resize(stage.plan.spec.dim, 0.);
@@ -873,6 +915,8 @@ impl Output {
 struct Window<'a> {
     workers: &'a Workers,
     link: Option<&'a MatrixLink>,
+    cuda_chain: bool,
+    head_only: bool,
     rank: usize,
     peers: usize,
     direct: bool,
@@ -989,7 +1033,7 @@ impl Window<'_> {
         let index = self.tick + node.lane;
         let base = (index * 16) as u32;
         let shape = [1, self.dim];
-        if matches!(op, Op::ResidentInput) {
+        if matches!(op, Op::ResidentInput) && !self.cuda_chain {
             let admission = out.sample.as_ref().map(|_| Instant::now());
             // Backpressure is an event, not a scheduler-wide wait. In particular
             // a pending send can still release the slot that this input needs.
@@ -1427,10 +1471,11 @@ impl Stage {
                         let job = &mut jobs[work.seq];
                         ResidentRow {
                             token: work.token,
+                            predict: work.predict,
                             pos: work.pos,
                             capacity: job.reserved,
-                            caches: std::mem::take(&mut job.caches),
-                            x: if self.rank != 0 {
+                            caches: Vec::new(),
+                            x: if self.rank != 0 || self.cuda_chain {
                                 std::mem::take(&mut timing.host_rows[index * span + lane])
                             } else {
                                 Vec::new()
@@ -1444,12 +1489,15 @@ impl Stage {
                     predict: chunk.iter().all(|w| w.predict),
                     pending: None,
                     result: None,
+                    cuda_tokens: None,
                 });
             }
         }
         let window = Window {
             workers: self.workers.as_ref().unwrap(),
             link,
+            cuda_chain: self.cuda_chain,
+            head_only: self.plan.head_cut.is_some(),
             rank: self.rank,
             peers: self.plan.weights.len(),
             direct: self.plan.direct && self.plan.weights.len() >= 3,
@@ -1499,6 +1547,14 @@ impl Stage {
                             timing.pipeline_peak = timing.pipeline_peak.max(active_windows);
                         }
                         out.resident = batches[node.lane / span].take();
+                        if matches!(node.op, Op::Decoder) {
+                            let batch = out.resident.as_mut().context("missing decoder batch")?;
+                            for (row, work) in batch.rows.iter_mut().zip(&micro[node.lane..]) {
+                                // A preceding decoder node has already published its
+                                // KV cursor. Input staging and RX need no KV lease.
+                                row.caches = std::mem::take(&mut jobs[work.seq].caches);
+                            }
+                        }
                     }
                     Op::Return if out.lane.x.is_empty() => {
                         out.lane.x = std::mem::take(&mut timing.host_rows[node.lane])
@@ -1785,6 +1841,28 @@ mod tests {
             run.finish(id)?;
         }
         assert_eq!(run.left, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn later_prefill_input_cannot_acquire_kv_before_the_previous_decoder_finishes() -> Result<()> {
+        let graph = Graph::resident(0, 2, false, 2, 2);
+        let mut scratch = ScheduleScratch::default();
+        let mut run = Run::new(&graph, [false; 4], &mut scratch);
+        let input0 = run.take().unwrap();
+        run.finish(input0)?;
+        let decoder0 = run.take().unwrap();
+        let input1 = run.take().unwrap();
+        assert!(matches!(graph.nodes[decoder0].op, Op::Decoder));
+        assert!(matches!(graph.nodes[input1].op, Op::ResidentInput));
+        assert_eq!(graph.nodes[input1].lane, 1);
+        run.finish(input1)?;
+        assert!(run.take().is_none());
+        run.finish(decoder0)?;
+        assert!((0..2).filter_map(|_| run.take()).any(|id| {
+            let node = &graph.nodes[id];
+            node.lane == 1 && matches!(node.op, Op::Decoder)
+        }));
         Ok(())
     }
 

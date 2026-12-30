@@ -199,7 +199,7 @@ impl Matrix {
         let (k, n) = (t.cols, t.rows);
         let stride = packed::stride(t.kind, k)?;
         let mut tile_rows = n;
-        let w = if n == 1 || (!gpu && t.kind == 0) {
+        let w = if !gpu && (n == 1 || t.kind == 0) {
             let mut row = vec![0.; k * n];
             packed::unpack(t.kind, b, &mut row)?;
             Weights::Dense(row)
@@ -397,6 +397,9 @@ pub struct Stage {
     pub gpu: bool,
     attention_layers: std::ops::Range<usize>,
     cuda: bool,
+    pub(super) cuda_chain: bool,
+    cuda_head: bool,
+    cuda_boundary: Vec<f32>,
     pub plan: Arc<Plan>,
     pub rank: usize,
     weights: Arc<BTreeMap<String, Matrix>>,
@@ -416,7 +419,9 @@ impl Stage {
         plan.check(rank)?;
         let (mut device, _, _) = infer_device::Device::logged(backend)?.into_parts();
         let cuda = device.name().starts_with("cuda:");
-        let gpu = cuda || device.name().starts_with("vulkan:");
+        let shader_gpu = device.name().starts_with("vulkan:") || device.name().starts_with("metal:");
+        let gpu = cuda || shader_gpu;
+        let use_cuda_chain = cuda && !plan.tensor && plan.split.is_empty();
         let attention_layers = if plan.tensor {
             0..plan.spec.layers
         } else {
@@ -446,7 +451,10 @@ impl Stage {
                 .rows
                 .checked_mul(packed::stride(t.kind, t.cols)?)
                 .context("overflow")?;
-            let on_gpu = gpu && t.rows > 1 && t.name != "token_embd";
+            let chain_ffn_row =
+                use_cuda_chain && (t.name.ends_with(".ffn_gate") || t.name.ends_with(".ffn_up"));
+            let on_gpu =
+                gpu && (t.rows > 1 || chain_ffn_row) && (t.name != "token_embd" || use_cuda_chain);
             let cost = if on_gpu && !matches!(t.kind, 6 | 8 | 12 | 14) {
                 t.rows * t.cols * 4
             } else {
@@ -501,6 +509,7 @@ impl Stage {
             input.read_exact(&mut b)?;
             hash.update(&b);
             if rank == 0
+                && !use_cuda_chain
                 && plan.vocab_shards.is_none()
                 && gpu
                 && a.tied
@@ -558,7 +567,7 @@ impl Stage {
             plan.replicated_attention() && plan.reduce_block.is_none() && a.dim <= 4096;
         if (!plan.tensor || tensor_candidate)
             && plan.split.is_empty()
-            && device.name().starts_with("vulkan:")
+            && shader_gpu
         {
             let range = if tensor_candidate {
                 0..a.layers
@@ -668,6 +677,94 @@ impl Stage {
                 workspace_budget: budget.saturating_sub(used),
             })?;
         }
+        let cuda_chain = use_cuda_chain && !attention_layers.is_empty();
+        let cuda_head = use_cuda_chain && (rank == 0 || plan.head_cut.is_some());
+        if use_cuda_chain {
+            let resident = |device: &mut dyn Backend, name: &str| -> Result<(usize, usize)> {
+                let matrix = weights
+                    .get(name)
+                    .with_context(|| format!("missing CUDA weight {name}"))?;
+                let Weights::Resident(slots) = &matrix.w else {
+                    anyhow::bail!("CUDA weight {name} is not resident");
+                };
+                Ok((
+                    device
+                        .attention_matrix(slots)?
+                        .context("missing CUDA matrix handle")?,
+                    matrix.n,
+                ))
+            };
+            let norm = |name: &str| -> Result<&[f32]> {
+                match weights.get(name) {
+                    Some(Matrix {
+                        w: Weights::Dense(values),
+                        ..
+                    }) if values.len() == a.dim => Ok(values),
+                    _ => anyhow::bail!("invalid CUDA norm {name}"),
+                }
+            };
+            let mut chain = Vec::with_capacity(attention_layers.len());
+            for layer in &layer_weights[attention_layers.clone()] {
+                let (qkv, output) = layer
+                    .resident_attention
+                    .as_ref()
+                    .context("missing CUDA attention")?;
+                let (gate, up, ffn) = if weights.contains_key(&layer.swiglu) {
+                    let (gate, width) = resident(&mut *device, &layer.swiglu)?;
+                    (gate, None, width)
+                } else {
+                    let (gate, width) = resident(&mut *device, &layer.gate)?;
+                    let (up, up_width) = resident(&mut *device, &layer.up)?;
+                    ensure!(width == up_width, "invalid CUDA FFN pairing");
+                    (gate, Some(up), width)
+                };
+                chain.push(infer_backend::ChainLayer {
+                    qkv,
+                    attention_output: *output,
+                    gate,
+                    up,
+                    ffn,
+                    down: resident(&mut *device, &layer.down)?.0,
+                    norms: [norm(&layer.attn_norm)?, norm(&layer.ffn_norm)?],
+                });
+            }
+            let embedding = (rank == 0)
+                .then(|| resident(&mut *device, "token_embd"))
+                .transpose()?;
+            let head = if cuda_head {
+                let name = if a.tied && !weights.contains_key("output") {
+                    "token_embd"
+                } else {
+                    "output"
+                };
+                let (matrix, rows) = resident(&mut *device, name)?;
+                let expected = plan
+                    .head_cut
+                    .map_or(a.vocab, |cut| if rank == 0 { cut } else { a.vocab - cut });
+                ensure!(rows == expected, "invalid CUDA vocabulary shape");
+                Some(infer_backend::ChainHead {
+                    matrix,
+                    rows,
+                    norm: norm("output_norm")?,
+                })
+            } else {
+                None
+            };
+            device.configure_layer_chain(
+                infer_backend::ChainConfig {
+                    layers: &chain,
+                    head,
+                    embedding,
+                    width: a.dim,
+                    eps: a.eps,
+                },
+                budget.saturating_sub(used),
+            )?;
+            uploads += (2 * chain.len() + usize::from(cuda_head)) * a.dim * 4;
+            if cuda_chain {
+                resident_limit = 4;
+            }
+        }
         let head_dim = a.dim / a.heads;
         let rope_frequency = (0..head_dim)
             .step_by(2)
@@ -722,6 +819,9 @@ impl Stage {
             gpu,
             attention_layers,
             cuda,
+            cuda_chain,
+            cuda_head,
+            cuda_boundary: Vec::new(),
             plan: Arc::new(plan),
             rank,
             weights: Arc::new(weights),
@@ -759,6 +859,9 @@ impl Stage {
             gpu: self.gpu,
             attention_layers: self.attention_layers.clone(),
             cuda: self.cuda,
+            cuda_chain: self.cuda_chain,
+            cuda_head: self.cuda_head,
+            cuda_boundary: Vec::new(),
             plan: self.plan.clone(),
             rank: self.rank,
             weights: self.weights.clone(),
@@ -828,6 +931,60 @@ impl Stage {
         ensure!(row.iter().all(|v| v.is_finite()), "invalid embedding");
         Ok(())
     }
+    pub(super) fn cuda_handoff(&self, predict: bool) -> bool {
+        self.plan.weights.len() > 1 && (self.plan.head_cut.is_none() || predict)
+    }
+
+    /// The caller advances the host KV cursors only after this row completed.
+    pub(super) fn run_cuda_row(
+        &mut self,
+        token: usize,
+        pos: usize,
+        capacity: usize,
+        caches: &mut [Cache],
+        x: &mut Vec<f32>,
+        predict: bool,
+    ) -> Result<Option<u32>> {
+        use infer_backend::{ChainInput, ChainOutput};
+        let mut device_caches = arrayvec::ArrayVec::<_, 256>::new();
+        for cache in &mut caches[self.attention_layers.clone()] {
+            ensure!(
+                cache.cursor == pos && cache.capacity == capacity && pos < capacity,
+                "stale CUDA decoder KV cursor"
+            );
+            device_caches.push(&mut cache.device);
+        }
+        let mut boundary = std::mem::take(&mut self.cuda_boundary);
+        let handoff = self.cuda_handoff(predict);
+        let input = if self.rank == 0 {
+            ChainInput::Token(token)
+        } else {
+            ChainInput::Activation(x)
+        };
+        let output = if handoff {
+            boundary.resize(self.plan.spec.dim, 0.);
+            ChainOutput::Activation(&mut boundary)
+        } else if self.plan.weights.len() == 1 && predict {
+            ChainOutput::Token
+        } else {
+            ChainOutput::Discard
+        };
+        let start = Instant::now();
+        let result = self.device.lock().unwrap().run_layer_chain(
+            input,
+            output,
+            pos,
+            capacity,
+            &mut device_caches,
+        );
+        self.gpu_ns += start.elapsed().as_nanos();
+        if result.is_ok() && handoff {
+            std::mem::swap(x, &mut boundary);
+        }
+        self.cuda_boundary = boundary;
+        result
+    }
+
     pub(super) fn submit_resident(
         &self,
         batch: &mut [super::dag::ResidentRow],
@@ -1017,7 +1174,7 @@ impl Stage {
             "output"
         };
         let slot = match &self.matrix(name)?.w {
-            Weights::Resident(ids) if ids.len() == 1 => Some(ids[0]),
+            Weights::Resident(ids) if !self.cuda_head && ids.len() == 1 => Some(ids[0]),
             _ => None,
         };
         let mut tokens = arrayvec::ArrayVec::new();
@@ -1067,6 +1224,23 @@ impl Stage {
         Ok(tokens)
     }
     pub fn select_token(&mut self, x: &[f32]) -> Result<(u32, f32)> {
+        if self.cuda_head {
+            let start = Instant::now();
+            let (id, score) = self
+                .device
+                .lock()
+                .unwrap()
+                .chain_head(x, self.plan.head_cut.is_some())?
+                .context("missing CUDA decoder head")?;
+            let offset = if self.rank == 0 {
+                0
+            } else {
+                self.plan.head_cut.unwrap_or(0)
+            };
+            self.gpu_ns += start.elapsed().as_nanos();
+            self.trace.record("logits_argmax", start, 0);
+            return Ok((id + offset as u32, score));
+        }
         let mut normalized = std::mem::take(&mut self.head_input);
         let result = self
             .norm_into("output_norm", x, &mut normalized)
