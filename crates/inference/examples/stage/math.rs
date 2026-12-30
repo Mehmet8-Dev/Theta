@@ -233,11 +233,6 @@ impl Matrix {
         };
         Ok(Self { k, n, w, tile_rows })
     }
-    fn at(&self, i: usize) -> Result<Vec<f32>> {
-        let mut row = vec![0.; self.k];
-        self.read_row(i, &mut row)?;
-        Ok(row)
-    }
     fn read_row(&self, i: usize, row: &mut [f32]) -> Result<()> {
         ensure!(i < self.n && row.len() == self.k, "invalid matrix row");
         match &self.w {
@@ -819,11 +814,6 @@ impl Stage {
         self.weights
             .get(name)
             .with_context(|| format!("missing {name}"))
-    }
-    pub fn embedding(&self, token: usize) -> Result<Vec<f32>> {
-        let m = self.matrix("token_embd")?;
-        ensure!(m.k == self.plan.spec.dim, "bad embedding");
-        m.at(token)
     }
     fn project(&mut self, name: &str, x: &[f32], size: usize) -> Result<Vec<f32>> {
         let mut out = Vec::new();

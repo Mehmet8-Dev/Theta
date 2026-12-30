@@ -468,15 +468,13 @@ impl Stage {
                 self.select_trace(pos, begin, req.trace_position == Some(pos));
                 let base = ((tick + j) * 16) as u32;
                 let t = Instant::now();
-                let mut x = if rank == 0 || self.plan.tensor {
-                    self.embedding(id)?
-                } else {
-                    vec![]
-                };
-                timing.compute += t.elapsed().as_nanos();
+                let mut x = std::mem::take(&mut timing.host_rows[j]);
                 if rank == 0 || self.plan.tensor {
+                    x.resize(dim, 0.);
+                    self.embed_into(id, &mut x)?;
                     self.trace.record("embedding", t, 0);
                 }
+                timing.compute += t.elapsed().as_nanos();
                 if self.plan.tensor {
                     let conn = link.context("tensor parallelism requires connected ranks")?;
 
@@ -526,51 +524,36 @@ impl Stage {
                         timing.compute += t.elapsed().as_nanos();
                     }
                     let t = Instant::now();
-                    #[cfg(target_endian = "little")]
-                    let shared;
-                    let input = if rank == 0 {
-                        #[cfg(target_endian = "little")]
-                        {
-                            shared = MatrixLink::owned_f32(std::mem::take(&mut x));
-                            futures_util::future::try_join_all((1..peers).map(|peer| {
-                                conn.send_owned(peer, base + 1, shape, shared.clone())
-                            }))
-                            .await?;
-                            timing.tcp_owned_tx += (peers - 1) as u64;
-                            MatrixLink::values(&shared)?
-                        }
-                        #[cfg(target_endian = "big")]
-                        {
-                            conn.send(base + 1, shape, &x).await?;
-                            x.as_slice()
-                        }
+                    if rank == 0 {
+                        conn.send(base + 1, shape, &x).await?;
+                        timing.tcp_borrowed_tx += (peers - 1) as u64;
                     } else {
-                        x = conn.receive_from(0, base + 1, shape).await?;
-                        x.as_slice()
-                    };
+                        x.resize(dim, 0.);
+                        conn.receive_into(0, base + 1, shape, &mut x, None).await?;
+                    }
                     timing.network += t.elapsed().as_nanos();
                     let t = Instant::now();
-                    let mut part = timing
-                        .capture
-                        .run("ffn", Some(0), j, || self.ffn(0, input))?;
+                    let mut part = timing.capture.run("ffn", Some(0), j, || self.ffn(0, &x))?;
                     timing.compute += t.elapsed().as_nanos();
                     let t = Instant::now();
                     if rank == 0 {
-                        add(&mut part, input)?;
-                        x = part;
+                        add(&mut part, &x)?;
+                        std::mem::swap(&mut x, &mut part);
                         for r in 1..peers {
-                            add(&mut x, &conn.receive_from(r, base + 2, shape).await?)?;
+                            conn.receive_into(r, base + 2, shape, &mut part, None)
+                                .await?;
+                            add(&mut x, &part)?;
                         }
                     } else {
-                        conn.send_vec(0, base + 2, shape, part).await?
+                        conn.send_to(0, base + 2, shape, &part).await?;
+                        timing.tcp_borrowed_tx += 1;
                     }
                     timing.reduce += 1;
                     timing.network += t.elapsed().as_nanos();
                 }
                 if rank != 0 {
                     let t = Instant::now();
-                    let mut row = std::mem::take(&mut timing.host_rows[j]);
-                    row.resize(dim, 0.);
+                    x.resize(dim, 0.);
                     x = self
                         .trace
                         .receive_into(
@@ -578,7 +561,7 @@ impl Stage {
                             if direct { rank - 1 } else { 0 },
                             base + 3,
                             shape,
-                            row,
+                            x,
                             None,
                         )
                         .await?;
@@ -607,16 +590,13 @@ impl Stage {
                 timing.compute += t.elapsed().as_nanos();
                 if let Some(conn) = link.filter(|_| !head_only) {
                     let t = Instant::now();
-                    if rank == 0 {
-                        conn.send_vec(1, base + 3, shape, std::mem::take(&mut x))
-                            .await?
-                    } else if direct && rank + 1 < peers {
-                        conn.send_vec(rank + 1, base + 3, shape, std::mem::take(&mut x))
-                            .await?
+                    let (peer, step) = if rank == 0 || (direct && rank + 1 < peers) {
+                        (rank + 1, base + 3)
                     } else {
-                        conn.send_vec(0, base + 4, shape, std::mem::take(&mut x))
-                            .await?
-                    }
+                        (0, base + 4)
+                    };
+                    conn.send_to(peer, step, shape, &x).await?;
+                    timing.tcp_borrowed_tx += 1;
                     self.trace.layer = None;
                     self.trace.record("send", t, dim * 4);
                     timing.network += t.elapsed().as_nanos();
@@ -628,18 +608,20 @@ impl Stage {
                 let conn = link.context("missing vocabulary peer")?;
                 let start = Instant::now();
                 let step = (tick * 16 + 3) as u32;
+                let work = &mut micro[0];
                 if rank == 0 {
-                    #[cfg(target_endian = "little")]
-                    {
-                        let bytes = MatrixLink::owned_f32(std::mem::take(&mut micro[0].activation));
-                        conn.send_owned(1, step, shape, bytes.clone()).await?;
-                        micro[0].mapped = Some(Box::new(dag::ResidentView(bytes)));
-                        timing.tcp_owned_tx += 1;
+                    if let Some(slot) = &work.mapped {
+                        let row = slot.read();
+                        conn.send_to(1, step, shape, row.as_ref().as_ref()).await?;
+                    } else {
+                        conn.send_to(1, step, shape, &work.activation).await?;
                     }
-                    #[cfg(target_endian = "big")]
-                    conn.send_to(1, step, shape, &micro[0].activation).await?;
+                    timing.tcp_borrowed_tx += 1;
                 } else {
-                    micro[0].activation = conn.receive_from(0, step, shape).await?;
+                    work.activation = std::mem::take(&mut timing.host_rows[0]);
+                    work.activation.resize(dim, 0.);
+                    conn.receive_into(0, step, shape, &mut work.activation, None)
+                        .await?;
                 }
                 timing.network += start.elapsed().as_nanos();
             }
@@ -665,13 +647,9 @@ impl Stage {
                                 .receive_into(conn, r, base + 4, shape, buffer, None)
                                 .await?;
                             if r + 1 < peers {
-                                conn.send_vec(
-                                    r + 1,
-                                    base + 3,
-                                    shape,
-                                    std::mem::take(&mut work.activation),
-                                )
-                                .await?;
+                                conn.send_to(r + 1, base + 3, shape, &work.activation)
+                                    .await?;
+                                timing.tcp_borrowed_tx += 1;
                             }
                         }
                     }
@@ -757,13 +735,16 @@ impl Stage {
                         for cache in &mut job.caches {
                             cache.truncate(job.pos);
                         }
+                        if !work.activation.is_empty() {
+                            timing.host_rows[lane] = work.activation;
+                        }
                         continue;
                     }
                     accepted += 1;
                 }
                 job.pos += 1;
                 if !work.predict {
-                    if rank == 0 && link.is_some() && !self.plan.tensor {
+                    if !work.activation.is_empty() {
                         timing.host_rows[lane] = work.activation;
                     }
                     continue;
@@ -798,7 +779,7 @@ impl Stage {
                 } else {
                     None
                 };
-                if rank == 0 && link.is_some() && !self.plan.tensor && !work.activation.is_empty() {
+                if !work.activation.is_empty() {
                     timing.host_rows[lane] = work.activation;
                 }
                 let scope = [work.seq as u32, work.pos as u32];

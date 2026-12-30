@@ -1438,7 +1438,7 @@ impl Stage {
             lane.part = std::mem::take(row);
         }
         let mut active_windows = 0usize;
-        if !resident && self.rank != 0 && !self.plan.tensor {
+        if !resident {
             for (lane, buf) in lanes.iter_mut().zip(&mut timing.host_rows).take(width) {
                 lane.x = std::mem::take(buf);
             }
