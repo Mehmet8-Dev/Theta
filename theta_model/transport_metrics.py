@@ -22,6 +22,7 @@ def record(group, row, revision):
                  peers=group.plan.get("usb_paths"), bridge=group.plan.get("usb_bridge"),
                  direct=group.plan.get("direct",False))
     return dict(row, revision=revision, model_hash=model_hash, workers=workers, route=route,
+                data_transport=group.ready[0].get("data_transport", row["transport"]),
                 context=group.spec["context"], precision=group.plan.get("activation","fp32"),
                 generation_settings=dict(selection="greedy",limit=group.args.tokens))
 

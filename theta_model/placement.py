@@ -213,11 +213,16 @@ class Adaptive:
         journal = self.active.journal
         self.active.stack.close()
         last = None
+        rdma_recovery = getattr(self.args, "rdma_tcp_recovery", False)
         for attempt in range(1, 4):
             if monotonic_ns() - started > 90_000_000_000:
                 break
             cfg = copy(self.args)
             cfg.generation = self.generation + 1
+            if rdma_recovery:
+                cfg.transport = "tcp"
+                cfg.rdma_port = []
+                cfg.rdma_tcp_recovery = False
             if attempt > 1:
                 time.sleep(0.15 * attempt)
             if attempt == 3 and self.automatic and not getattr(cfg,"android_only",False):
@@ -262,8 +267,10 @@ class Adaptive:
                 self._last_profiles, self._last_decision = group.inventory, group.placement
                 self.routes = [p.get("route") for p in group.inventory]
             self.setup_ns = monotonic_ns()-started
+            if rdma_recovery:
+                row["recovery"].update(previous_transport="tb-rdma-staged", transport="tcp-mtls")
             return row
-        raise ConnectionError("USB recovery exhausted without a safe placement") from last
+        raise ConnectionError("Transport recovery exhausted without a safe placement") from last
 
     def generate(self, prompt, count, batch=(), admit=None, complete=None):
         with self.guard:
@@ -286,7 +293,9 @@ class Adaptive:
                 # A single selected phone still depends on its USB control
                 # channel even though it has no inter-rank TCP socket.
                 usb_device = getattr(self.args,"usb_tether",False) and any(self.active.devices)
-                if self.active.valid or not (self.active.usb_peer or usb_device):
+                apple_recovery = (getattr(self.args,"rdma_tcp_recovery",False)
+                                  and admit is None and complete is None)
+                if self.active.valid or not (self.active.usb_peer or usb_device or apple_recovery):
                     raise
                 row = self._recover()
                 action = "recovered"
@@ -345,5 +354,6 @@ def session(root,binary,arm,model,args):
             and not (args.hybrid or getattr(args,"vocab_shards",None) or getattr(args,"tensor_sync","auto")=="head")):
         args = copy(args)
         args.optimize = True
-    cls = Adaptive if getattr(args,"optimize",False) or getattr(args,"usb_tether",False) else Group
+    cls = Adaptive if (getattr(args,"optimize",False) or getattr(args,"usb_tether",False)
+                      or getattr(args,"rdma_tcp_recovery",False)) else Group
     return cls(root,binary,arm,model,args)

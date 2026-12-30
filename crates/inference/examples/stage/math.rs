@@ -39,6 +39,8 @@ pub struct TensorLayout {
 #[derive(Deserialize)]
 pub struct Plan {
     #[serde(default)]
+    pub rdma_ports: Vec<String>,
+    #[serde(default)]
     pub usb_bridge: Option<[std::net::Ipv4Addr; 2]>,
     #[serde(default)]
     pub usb_paths: Vec<[std::net::Ipv4Addr; 2]>,
@@ -83,6 +85,16 @@ impl Plan {
     pub fn check(&self, rank: usize) -> Result<()> {
         let a = &self.spec;
         let n = self.weights.len();
+        ensure!(
+            self.rdma_ports.is_empty()
+                || (cfg!(all(target_os = "macos", target_arch = "aarch64"))
+                    && n == 2
+                    && self.rdma_ports.len() == 2
+                    && self.usb_paths.is_empty()
+                    && self.split.is_empty()
+                    && self.activation.as_deref().unwrap_or("fp32") == "fp32"),
+            "invalid Thunderbolt topology or activation format"
+        );
         ensure!(
             (1..=4).contains(&n) && rank < n && self.hashes.len() == n && self.pins.len() == n,
             "invalid ranks"
@@ -419,7 +431,8 @@ impl Stage {
         plan.check(rank)?;
         let (mut device, _, _) = infer_device::Device::logged(backend)?.into_parts();
         let cuda = device.name().starts_with("cuda:");
-        let shader_gpu = device.name().starts_with("vulkan:") || device.name().starts_with("metal:");
+        let shader_gpu =
+            device.name().starts_with("vulkan:") || device.name().starts_with("metal:");
         let gpu = cuda || shader_gpu;
         let use_cuda_chain = cuda && !plan.tensor && plan.split.is_empty();
         let attention_layers = if plan.tensor {
@@ -565,10 +578,7 @@ impl Stage {
         let mut resident_limit = 0;
         let tensor_candidate =
             plan.replicated_attention() && plan.reduce_block.is_none() && a.dim <= 4096;
-        if (!plan.tensor || tensor_candidate)
-            && plan.split.is_empty()
-            && shader_gpu
-        {
+        if (!plan.tensor || tensor_candidate) && plan.split.is_empty() && shader_gpu {
             let range = if tensor_candidate {
                 0..a.layers
             } else {
@@ -646,7 +656,8 @@ impl Stage {
             && plan.reduce_block.is_none()
             && 40 * a.dim * 4 <= budget.saturating_sub(used)
             && device.configure_reduction(a.dim)?;
-        let tensor_chain = tensor_candidate
+        let tensor_chain = plan.rdma_ports.is_empty()
+            && tensor_candidate
             && gpu_reduction
             && resident_limit > 0
             && device.configure_tensor_chain(plan.activation.as_deref().unwrap_or("fp32"))?;

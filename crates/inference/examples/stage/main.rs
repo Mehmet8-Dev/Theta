@@ -1281,6 +1281,15 @@ async fn main() -> Result<()> {
             .context("missing reduction link")?
             .set_reduction_block(bytes)?;
     }
+    if let Some(port) = stage.plan.rdma_ports.get(rank) {
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            link.as_mut()
+                .context("missing Thunderbolt control link")?
+                .enable_thunderbolt(port),
+        )
+        .await??;
+    }
     if stage.plan.direct && n >= 3 {
         tokio::time::timeout(
             Duration::from_secs(20),
@@ -1294,7 +1303,7 @@ async fn main() -> Result<()> {
             link.as_ref(),
             rank,
             1,
-            json!({"manifest":a[3],"weights":stage.plan.hashes[rank],"thermal":1,"coord":1,"window_ack":true,"dag_window":4,"pipeline_rows":stage.resident_limit,"paired":true,"profile_version":1,"driver":stage.driver(),"ready":stage.name(),"tensor_chain":stage.tensor_chain,"usb_bound":!stage.plan.usb_paths.is_empty(),"activation":stage.plan.activation,"tensor":stage.plan.tensor,"rank":rank,"resident_bytes":stage.uploads,"direct":stage.plan.direct && n>=3}),
+            json!({"manifest":a[3],"weights":stage.plan.hashes[rank],"thermal":1,"coord":1,"window_ack":true,"dag_window":4,"pipeline_rows":stage.resident_limit,"paired":true,"profile_version":1,"driver":stage.driver(),"ready":stage.name(),"tensor_chain":stage.tensor_chain,"usb_bound":!stage.plan.usb_paths.is_empty(),"data_transport":link.as_ref().map_or("local", MatrixLink::data_transport),"activation":stage.plan.activation,"tensor":stage.plan.tensor,"rank":rank,"resident_bytes":stage.uploads,"direct":stage.plan.direct && n>=3}),
         ),
     )
     .await??;

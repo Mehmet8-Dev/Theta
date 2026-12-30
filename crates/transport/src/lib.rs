@@ -4,6 +4,7 @@ mod activation;
 pub mod collective;
 mod frame;
 mod matrix;
+mod rdma;
 use anyhow::{Context, Result, ensure};
 use futures_util::future::try_join_all;
 use infer_core::{MAX_PAYLOAD_BYTES, TransferPlan};

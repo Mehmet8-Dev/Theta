@@ -1365,6 +1365,7 @@ dependencies = [
  "anyhow",
  "bytemuck",
  "bytes",
+ "cc",
  "futures-util",
  "half",
  "infer-core",

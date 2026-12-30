@@ -205,6 +205,20 @@ class Group:
             check(len({rank.host for rank in self.macs}) == len(self.macs)
                   and not ipaddress.ip_address(self.hub).is_loopback,
                   "Use a reachable --hub IPv4 address and distinct Mac SSH hosts")
+        self.rdma_ports = list(getattr(args,"rdma_port",()))
+        if getattr(args,"transport","auto") == "tb-rdma":
+            import platform
+            import re
+            check(platform.system() == "Darwin" and platform.machine() == "arm64"
+                  and len(self.macs) == 1 and len(self.rdma_ports) == 2
+                  and all(re.fullmatch(r"rdma_en[0-9]+", p) for p in self.rdma_ports)
+                  and getattr(args,"activation","fp32") == "fp32"
+                  and not args.hybrid,
+                  "tb-rdma requires two Apple Silicon stages, two Verbs ports and FP32 activations")
+        else:
+            check(not self.rdma_ports, "--rdma-port requires explicit --transport tb-rdma")
+            check(not getattr(args,"rdma_tcp_recovery",False),
+                  "--rdma-tcp-recovery requires explicit --transport tb-rdma")
         check(all(s.strip() for s in args.android), "Empty Android serial")
         self.mobile_only = getattr(args, "android_only", False)
         self.usb_paths = {}
@@ -434,6 +448,8 @@ class Group:
         )
         self.devices = devices
         self.plan["generation"] = getattr(args,"generation",1)
+        if self.rdma_ports:
+            self.plan["rdma_ports"] = self.rdma_ports
         self.tensor = self.plan["tensor"]
         if self.usb_peer:
             paths = [self.usb_paths[serial] for serial in devices[1:]]
@@ -528,6 +544,9 @@ class Group:
             self.jobs[i] = proc
         self.ready = read(self.jobs[0])["stages"]
         check(len(self.ready) == self.n, "Incomplete group")
+        if self.rdma_ports:
+            check(all(s.get("data_transport") == "tb-rdma-staged" for s in self.ready),
+                  "Each rank must acknowledge its Thunderbolt data lane")
         if self.usb_peer:
             check(all(s.get("usb_bound") for s in self.ready), "Update all USB workers")
         if activation != "fp32":
@@ -810,7 +829,7 @@ class Group:
                 f"p{p}": intervals[(len(intervals) * p - 1) // 100] if intervals else None
                 for p in (50, 95, 99)
             },
-            transport="tcp-mtls" if self.n>1 else "local",
+            transport=self.ready[0].get("data_transport", "tcp-mtls") if self.n>1 else "local",
             single_request=not (batch or admit or speculate),
             traced=position is not None or capture is not None,
             tokens=output,

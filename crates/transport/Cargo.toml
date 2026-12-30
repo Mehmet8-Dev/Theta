@@ -23,3 +23,6 @@ half = { version = "2.4", default-features = false }
 
 [dev-dependencies]
 rcgen = "0.13"
+
+[build-dependencies]
+cc = "1"
