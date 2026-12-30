@@ -193,9 +193,27 @@ class Group:
         self.epoch = 0
         self.thermal = ThermalPolicy(getattr(args, "thermal", "off"))
         self.hub = str(ipaddress.IPv4Address(args.hub))
+        from .c2_rank import C2Ranks
         from .mac_rank import MacRank
         mac = getattr(args, "mac", ())
         self.macs = [MacRank(host, args.mac_stage or "") for host in mac]
+        c2_workers = getattr(args, "c2_worker", ())
+        c2_data, c2_ssh = getattr(args, "c2_data", None), getattr(args, "c2_ssh", None)
+        self.c2 = None
+        if c2_workers:
+            check(not (self.macs or args.android or args.apk or args.hybrid or args.ranks != 1
+                       or getattr(args, "mac_stage", None) or getattr(args, "android_only", False)
+                       or getattr(args, "usb_tether", False) or getattr(args, "groups", 1) != 1
+                       or getattr(args, "cost_table", None) or getattr(args, "prepare_pair", None)
+                       or getattr(args, "optimize", False) or args.profile
+                       or getattr(args, "mac_topology", "star") != "star"
+                       or getattr(args, "transport", "auto") not in ("auto", "tcp")),
+                  "C2 requires fixed TCP ranks and a local coordinator")
+            check(c2_data is not None or not c2_ssh, "--c2-ssh requires --c2-data on that host")
+            self.c2 = C2Ranks(c2_data or os.environ.get("C2_DATA_DIR", "var"), c2_ssh, c2_workers)
+        else:
+            check(not (c2_data or c2_ssh), "Specify --c2-worker with C2 options")
+        self.remote_ranks = self.macs or c2_workers
         if self.macs:
             check(not (args.android or args.apk or getattr(args, "android_only", False)
                        or getattr(args, "usb_tether", False) or args.ranks != 1
@@ -209,12 +227,12 @@ class Group:
                 check(args.profile or getattr(args,"pin_workers",None),
                       "Mac automatic placement needs a cost profile or pinned ranks")
         self.mac_ips = [ipaddress.IPv4Address(ip) for ip in getattr(args,"mac_ip",())]
-        if self.mac_ips:
-            check(len(self.mac_ips) == len(self.macs)
+        if self.mac_ips or self.c2:
+            check(len(self.mac_ips) == len(self.remote_ranks)
                   and len({*self.mac_ips, ipaddress.IPv4Address(self.hub)}) == len(self.mac_ips) + 1
                   and not any(ip.is_loopback or ip.is_multicast or ip.is_unspecified
                               for ip in [*self.mac_ips, ipaddress.IPv4Address(self.hub)]),
-                  "Mac TCP addresses must be distinct, non-loopback IPv4 addresses")
+                  "Specify distinct, non-loopback --hub and --mac-ip IPv4 addresses for each remote rank")
         self.mac_ring = getattr(args, "mac_topology", "star") == "ring"
         if self.mac_ring:
             check(len(self.mac_ips) >= 2 and not getattr(args, "relay", False)
@@ -226,7 +244,7 @@ class Group:
         if self.metal4_ml_bundle:
             check(platform.system() == "Darwin" and platform.machine() == "arm64"
                   and args.backends in ("metal", "metal:0")
-                  and not (self.macs or args.android or args.tensor or args.hybrid or args.ranks != 1
+                  and not (self.remote_ranks or args.android or args.tensor or args.hybrid or args.ranks != 1
                            or getattr(args, "groups", 1) != 1 or getattr(args, "prepare_pair", None)
                            or getattr(args, "optimize", False)
                            or self.ane_bundle or self.ane_mode in ("auto", "required")),
@@ -239,7 +257,7 @@ class Group:
         elif self.ane_bundle or self.ane_mode in ("auto", "required"):
             try:
                 check(platform.system() == "Darwin" and platform.machine() == "arm64"
-                      and not (self.macs or args.android or args.tensor or args.hybrid or args.ranks != 1
+                      and not (self.remote_ranks or args.android or args.tensor or args.hybrid or args.ranks != 1
                                or getattr(args,"groups",1) != 1 or getattr(args,"prepare_pair",None)
                                or getattr(args,"optimize",False))
                       and args.backends in ("metal","metal:0"),
@@ -311,7 +329,7 @@ class Group:
             not self.mobile_only or (args.android and (not args.apk or self.usb_peer)),
             "Android-only mode needs ADB and a shell rank on the first device",
         )
-        self.n = 1 + len(self.macs) if self.macs else (
+        self.n = 1 + len(self.remote_ranks) if self.remote_ranks else (
             (int(not self.mobile_only) + len(args.android)) if args.android else args.ranks
         )
         check(
@@ -354,7 +372,7 @@ class Group:
         self.placement = None
         self.root = root
         devices = (
-            args.android if self.mobile_only else [None] + (self.macs or args.android or [None] * (self.n - 1))
+            args.android if self.mobile_only else [None] + list(self.remote_ranks or args.android or [None] * (self.n - 1))
         )
         names = args.backends.split(",")
         if len(names) == 1:
@@ -390,7 +408,9 @@ class Group:
         kernels = {}
         dirs = []
         apps = {}
+        c2_inventory = self.c2.inventory() if self.c2 else None
         for i, serial in enumerate(devices):
+            c2_leaf = self.c2 is not None and i > 0
             d = root
             if getattr(args, "optimize", False) and ((overrides and overrides[i].get("unavailable")) or serial in getattr(args,"offline",())):
                 dirs.append(d)
@@ -400,7 +420,12 @@ class Group:
                                           capacity=mem[i], unavailable=True,
                                           disconnected=serial in getattr(args,"offline",())))
                 continue
-            if serial in self.macs:
+            if c2_leaf:
+                node = c2_inventory[serial]
+                mem[i] = min(mem[i], node["usable_bytes"])
+                check(mem[i] > 0, f"C2 worker {serial} has no usable budget")
+                names[i] = self.c2.backend(node, names[i])
+            elif serial in self.macs:
                 d = serial.prepare(self.stack)
             elif serial and args.apk and not (self.mobile_only and i == 0):
                 apps[i] = Application(serial)
@@ -427,7 +452,10 @@ class Group:
             apple_local = (platform.system() == "Darwin" and platform.machine() == "arm64"
                            and not args.android and self.n == 1)
             working_set = None
-            if self.macs or (apple_local and names[i] == "auto"):
+            if c2_leaf:
+                gpu = names[i] != "cpu"
+                cost = 1
+            elif self.remote_ranks or (apple_local and names[i] == "auto"):
                 # Do not invoke the timing probe for Apple group admission.
                 probe = stage_probe(self.command(serial, d, ["identity", names[i]]))
                 if self.rdma_ports or self.rdma_edges:
@@ -455,16 +483,16 @@ class Group:
                 cost = probe["ns"] * max(1, (4 * self.spec["dim"] + 3 * self.spec["ffn"]) // 256)
             # Conservative planning defaults, never reported as measured RTT.
             network = 500_000 if self.usb_peer and i else 0
-            if serial and serial not in self.macs and i and not args.profile and not self.usb_peer:
+            if serial and not self.remote_ranks and i and not args.profile and not self.usb_peer:
                 network = wireless_rtt(serial, self.hub)
 
             profile = dict(gpu=gpu, ns=cost, network_ns=network, budget=mem[i], capacity=mem[i])
             if working_set:
                 profile["recommended_working_set_bytes"] = working_set
             if self.mac_ips:
-                profile["route"] = ["mac-tcp", self.hub,
+                profile["route"] = ["c2-tcp" if self.c2 else "mac-tcp", self.hub,
                                     self.hub if i == 0 else str(self.mac_ips[i-1])]
-                if i:
+                if i and not self.c2:
                     profile["tcp_route"] = tcp_route(self.hub, serial.probe)
                     if self.mac_ring:
                         profile["tcp_ring_routes"] = {
@@ -472,7 +500,7 @@ class Group:
                             for j, ip in enumerate(self.mac_ips, 1)
                             if i != j
                         }
-                elif platform.system() == "Darwin":
+                elif i == 0 and platform.system() == "Darwin":
                     profile["tcp_routes"] = [tcp_route(str(ip), apple_command) for ip in self.mac_ips]
             if self.rdma_ports:
                 profile["rdma_port"] = self.rdma_ports[i]
@@ -560,7 +588,7 @@ class Group:
         self.devices = devices
         self.plan["generation"] = getattr(args,"generation",1)
         if self.mac_ips and self.n > 1:
-            addresses = dict(zip(self.macs, self.mac_ips, strict=True))
+            addresses = dict(zip(self.remote_ranks, self.mac_ips, strict=True))
             self.plan["mac_ips"] = [str(addresses[rank]) for rank in devices[1:]]
         if self.rdma_ports:
             self.plan["rdma_ports"] = self.rdma_ports
@@ -620,9 +648,9 @@ class Group:
                 relay = TetherRelay(path,self.plan["usb_bridge"],port)
                 self.stack.callback(relay.close)
         self.plan["direct"] = (self.n >= 3 and not self.tensor and not self.usb_peer
-                               and (not self.macs or self.mac_ring)
+                               and (not self.remote_ranks or self.mac_ring)
                                and not getattr(args,"relay",False))
-        if self.macs:
+        if self.remote_ranks:
             self.plan["tcp_topology"] = ("local" if self.n == 1 else "ring"
                                          if self.plan["direct"] else "star")
             if not (self.plan["direct"] or self.tensor):
@@ -631,32 +659,31 @@ class Group:
         (root / "plan.json").write_bytes(raw)
         digest = hashlib.sha256(raw).hexdigest()
         self.digest = digest
-        for i, (serial, d) in enumerate(zip(devices, dirs)):
-            if serial in self.macs:
-                serial.upload(d, [root / "plan.json", root / f"{i}.bin", root / f"{i}.pem"])
-            elif i in apps:
-                apps[i].prepare(root, i)
-                self.stack.callback(self.cleanup_pending, apps[i])
-            elif serial:
-                sp.run(
-                    [
-                        "adb",
-                        "-s",
-                        serial,
-                        "push",
-                        root / "plan.json",
-                        root / f"{i}.bin",
-                        *([root / f"{i}.pem"] if self.n > 1 else []),
-                        str(d) + "/",
-                    ],
-                    stdout=sp.DEVNULL,
-                    check=True,
-                    timeout=600,
-                )
+        if self.c2:
+            self.c2.stage(self.stack, root, digest, names, self.profiles)
+        else:
+            for i, (serial, d) in enumerate(zip(devices, dirs)):
+                if serial in self.macs:
+                    serial.upload(d, [root / "plan.json", root / f"{i}.bin", root / f"{i}.pem"])
+                elif i in apps:
+                    apps[i].prepare(root, i)
+                    self.stack.callback(self.cleanup_pending, apps[i])
+                elif serial:
+                    sp.run(
+                        [
+                            "adb", "-s", serial, "push", root / "plan.json", root / f"{i}.bin",
+                            *([root / f"{i}.pem"] if self.n > 1 else []), str(d) + "/",
+                        ],
+                        stdout=sp.DEVNULL,
+                        check=True,
+                        timeout=600,
+                    )
         self.jobs = [None] * self.n
         # Close the hub stdin before waiting for leaves to finish the protocol.
         for i in reversed(range(self.n)):
             serial, d = devices[i], dirs[i]
+            if self.c2 and i > 0:
+                continue
             if i in apps:
                 apps[i].launch(
                     i, digest, names[i], self.profiles[i]["allocation"], self.plan["thermal"]
@@ -683,11 +710,15 @@ class Group:
             expected = "tb-rdma-direct" if self.rdma_direct else "tb-rdma-staged"
             check(all(s.get("data_transport") == expected for s in self.ready),
                   "Each rank must acknowledge its Thunderbolt data lane")
-        if self.macs:
+        if self.remote_ranks:
             for stage in self.ready:
                 stage["tcp_topology"] = self.plan["tcp_topology"]
             if self.plan.get("pipeline_relays"):
                 self.ready[0]["pipeline_relays"] = self.plan["pipeline_relays"]
+        if self.c2:
+            self.ready[0]["c2_run"] = self.c2.run_id
+            for i, worker in enumerate(self.c2.workers, 1):
+                self.ready[i]["c2_worker"] = worker
         if self.usb_peer:
             check(all(s.get("usb_bound") for s in self.ready), "Update all USB workers")
         if activation != "fp32":
@@ -703,7 +734,7 @@ class Group:
                 key = self.identities[i]
                 check(ready["ready"] == key["backend"] and ready.get("driver") == key["driver"],
                       "Calibration device changed after placement")
-            if choice is not None:
+            if choice is not None or self.c2:
                 check(ready.get("manifest") == self.digest and ready.get("weights") == self.plan["hashes"][i],
                       "Worker did not acknowledge the prepared manifest and weights")
             check(ready.get("tensor", False) == self.tensor, "Incompatible stage mode")

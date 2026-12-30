@@ -2,6 +2,7 @@
 mod api;
 mod lease;
 mod membership;
+mod model_stage;
 mod pairing;
 mod plan;
 mod profiles;

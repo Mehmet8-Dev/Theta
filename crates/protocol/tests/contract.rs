@@ -142,6 +142,13 @@ mod loopback {
     #[tonic::async_trait]
     impl ClusterService for FakeCluster {
         type HeartbeatStream = ReceiverStream<Result<Ack, Status>>;
+        type ModelStageArtifactStream = ReceiverStream<Result<ModelStageChunk, Status>>;
+        async fn model_stage_artifact(
+            &self,
+            _: Request<ModelStageArtifactRequest>,
+        ) -> Result<Response<Self::ModelStageArtifactStream>, Status> {
+            Err(Status::unimplemented("no model stages"))
+        }
         async fn register(
             &self,
             request: Request<RegisterRequest>,

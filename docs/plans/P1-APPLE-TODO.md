@@ -7,7 +7,7 @@ Bu liste P1-APPLE planının kod durumunu ve açık kabul koşullarını izler. 
 | AP1 | Metal aileleri, çalışma kümesi önerisi, Core ML aygıtları, köprü üyeleri, IPv4 rota türü ve iki uçta Verbs port durumu | [ ] Ethernet, Thunderbolt IP ve Thunderbolt RDMA raporlarını aynı iki Mac’te kaydet |
 | AP2 | `metal:0` ile dense ve paketli projeksiyonlar. Sabit FFN dilimi için açık seçimli Metal 4 ML komut kuyruğu, giriş/çıkış tensörleri ve tamamlanma denetimi | [ ] Fiziksel Metal’de F32, F16, Q8_0, Q5_0, Q4_K ve Q6_K referans karşılaştırmalarını ve Metal 4 FFN izini doğrula |
 | AP3 | Tek GPU dilimine sığan F32, F16’dan F32’ye çevrilen ve paketli matrislerde kalıcı decoder, KV sayfaları ve uygun vocabulary head’de GPU greedy seçimi | [ ] Çok dilimli dense katmanları kalıcı yola al. Tek Mac’te EOS, iptal, eşzamanlı istekler ve bellek sınırını doğrula |
-| AP4 | SSH yaşam döngüsü, rank başına ağırlık parçası, bağlanmış IPv4 ve mTLS | [ ] İki Mac’te pipeline ve FFN/SUM çalıştır. C2 üyelik akışından model stage’i başlatmayı bağla |
+| AP4 | SSH ve C2 rank yaşam döngüsü, oturuma bağlı dosya aktarımı, rank başına bütçe ve ağırlık doğrulaması, bağlanmış IPv4 ve mTLS | [ ] İki fiziksel Mac’te C2 üzerinden Metal pipeline ve FFN/SUM çalıştır. Ethernet ve Thunderbolt IP rotalarını ayrı kaydet |
 | AP5 | `MatrixLink` içinde TCP kontrolü, FP32 yan taşıyıcı, kredi ve token onayı, taklit Verbs ile sıralı yıldız SUM ve kısa alım testleri | [ ] Aynı sınırları fiziksel Verbs sağlayıcısında doğrula |
 | AP6 | macOS Verbs, iki rank, UC SEND/RECV, cihaz sınırı ve iki yönlü açılış kontrolü | [ ] Gerçek port ve QP tamamlanmalarını, mesaj sınırını ve kısa alımı fiziksel kabloda doğrula |
 | AP7 | İki ranklı pipeline’ın ileri kenarında Metal ve Verbs ortak tahsisi, tahsis ve tamamlanma sırası denetimi, uygulama kopya sayaçları | [ ] Uygulama kayıtlarını Metal ve Verbs fiziksel iziyle eşleştir. Sürücü içi aktarımı fiziksel iz ile doğrula |
@@ -16,6 +16,20 @@ Bu liste P1-APPLE planının kod durumunu ve açık kabul koşullarını izler. 
 | AP10 | GGUF’dan sabit FFN paketi, Compute Plan kontrolü, yerel kabul kaydına bağlı ANE seçimi | [ ] Fiziksel ANE izini, doğruluk toleransını ve kazanımı aynı paket için doğrula |
 | AP11 | Ayrı seri Core ML kuyruğu, sabit girdi ve çıktı tamponları, aktarım baytları | [ ] Bağımsız Metal ve ANE işlerinin örtüşmesini fiziksel izde doğrula. Tam katman ve sıra başına MLState’i FFN kabulünden sonra değerlendir |
 | AP12 | arm64 paketleme işi, aygıt raporu ve geri dönüş seçenekleri | [ ] macOS arm64 arşivini yerel olarak kurup çalıştır. Tek Mac, çift Mac TCP, ara tamponlu ve ortak tamponlu RDMA ile ANE açık/kapalı kabul kayıtlarını ayır |
+
+## C2 üzerinden rank başlatma
+
+Apple Silicon worker’da paket içindeki `Theta.command` programını başlat. Elle başlatılan worker için `THETA_MODEL_STAGE` kurulu `model/stage` dosyasının mutlak yolunu göstermeli. `WORKER_LIMIT_MIB` ve `WORKER_RESERVE_MIB` ile ilan edilen bellek bütçesini ayarla. C2’de `nodes` çıktısında worker’ın `Ready`, `model-stage-v1` ve seçilen backend ile listelendiğini doğrula.
+
+```sh
+./theta model run MODEL.gguf --backends metal:0 --transport tcp \
+  --hub HUB_IPV4 --mac-ip WORKER_IPV4 --c2-worker NODE_ID \
+  --c2-ssh USER@C2_HOST --c2-data /ABSOLUTE/PATH/TO/C2/var
+```
+
+Koordinatör C2 ile aynı makinedeyse yerel C2 veri dizinini kullan ve `--c2-ssh` seçeneğini çıkar. SSH kullanıldığında anahtar doğrulaması C2 operatör bağlantısında zorunludur. Worker, kendi shard ve geçici rank kimliğini kayıtlı C2 oturumu üzerinden indirir. C2, tüm rank’lar hazır olduğunda stage’leri başlatır. Model trafiği, seçilen IPv4 adreslerine bağlı TCP/mTLS üzerinden akar. FFN/SUM için iki rank kullan ve `--tensor --tensor-sync ffn` ekle.
+
+Linux CPU doğrulamasında iki ranklı pipeline ve FFN/SUM aynı beklenen tokenları üretti. Hatalı plan özeti reddedildi ve geçici rank dosyaları temizlendi.
 
 ## Fiziksel kurulum
 

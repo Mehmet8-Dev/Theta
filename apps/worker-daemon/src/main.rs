@@ -5,7 +5,11 @@ use infer_identity::{Credentials, enrolled_root, random};
 use infer_protocol::cluster::v1::{Budget, Health};
 use infer_transport::{Channel as DataChannel, Pool, Route};
 use infer_worker::{Platform, Worker};
-use std::{env, fs, path::Path, time::Duration};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use tokio::time::sleep;
 use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
 struct Desktop {
@@ -13,8 +17,13 @@ struct Desktop {
     hub: Option<std::net::SocketAddr>,
     limit: u64,
     reserve: u64,
+    stage: Option<PathBuf>,
 }
 impl Platform for Desktop {
+    fn model_stage(&self) -> Option<&Path> {
+        self.stage.as_deref()
+    }
+
     fn resources(&self) -> (Budget, Health) {
         let b = infer_resource_manager::budget(self.limit, self.reserve);
         let (battery_percent, charging) = infer_resource_manager::battery();
@@ -68,6 +77,13 @@ async fn main() -> Result<()> {
             .connect_timeout(Duration::from_secs(5))
             .tls_config(tls)?;
     let limit = bytes("WORKER_LIMIT_MIB", 256)?;
+    let stage = env::var_os("THETA_MODEL_STAGE").map(PathBuf::from);
+    if let Some(path) = &stage {
+        ensure!(
+            path.is_absolute() && path.is_file(),
+            "THETA_MODEL_STAGE must name an installed stage"
+        );
+    }
     let device =
         infer_worker::Device::logged(&env::var("THETA_BACKEND").unwrap_or_else(|_| "auto".into()))?;
     anyhow::ensure!(
@@ -84,6 +100,7 @@ async fn main() -> Result<()> {
                 .transpose()?,
             limit,
             reserve: bytes("WORKER_RESERVE_MIB", 16)?,
+            stage,
         },
         pool: Pool::new(limit),
         node,

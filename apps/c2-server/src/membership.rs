@@ -1,11 +1,12 @@
 use super::{
     CHECK_WINDOW, Ready,
     lease::{Gateway, Lease},
+    model_stage::ModelStages,
     plan::Plan,
     profiles::Profiles,
 };
 use infer_cluster::{INTERVAL_MS, LEASE_MS, Registry, Sensors};
-use infer_core::{Epoch, NodeId, Registration, SessionId};
+use infer_core::{Epoch, NodeId, Registration, RunId, SessionId};
 use infer_identity::{Credentials, fingerprint, peer_fingerprint, random};
 use infer_protocol::cluster::v1::{
     cluster_service_server::{ClusterService, ClusterServiceServer},
@@ -17,6 +18,7 @@ use std::{
     collections::BTreeMap,
     env,
     path::PathBuf,
+    pin::Pin,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -35,12 +37,15 @@ struct Group {
     leases: BTreeMap<NodeId, (Gateway, Lease)>,
     plan: Option<Plan>,
     recorded: Option<String>,
+    model: ModelStages,
 }
 impl Group {
     fn reconcile(&mut self) {
+        let now = Instant::now();
         if let Some(plan) = &mut self.plan {
-            plan.reconcile(&self.registry, Instant::now())
+            plan.reconcile(&self.registry, now);
         }
+        self.model.reconcile(&self.registry, now);
     }
     async fn admin(
         &mut self,
@@ -56,11 +61,21 @@ impl Group {
             .map_or(8192, Plan::bytes);
         match input.split_whitespace().collect::<Vec<_>>().as_slice() {
             ["nodes"] => {}
+            args @ [
+                "model-prepare" | "model-start" | "model-cancel" | "model-status",
+                ..,
+            ] => {
+                return self.model.admin(
+                    args,
+                    &self.registry,
+                    self.plan.as_ref().is_some_and(|p| !p.done()),
+                );
+            }
             command @ (["plan", _, ..]
             | ["matmul", _, _, _]
             | ["reduce" | "allreduce", _, _, _, ..]) => {
                 anyhow::ensure!(
-                    self.plan.as_ref().is_none_or(Plan::done),
+                    self.plan.as_ref().is_none_or(Plan::done) && !self.model.active(),
                     "reservation active"
                 );
                 if let Some(outcome) = self.plan.as_ref().and_then(Plan::terminal) {
@@ -127,6 +142,7 @@ struct Service {
     ready: watch::Receiver<Ready>,
     group: Arc<Mutex<Group>>,
     registration: Arc<Mutex<()>>,
+    stage_root: PathBuf,
 }
 fn peer<T>(request: &Request<T>) -> Result<String, Status> {
     let certs = request.peer_certs().ok_or_else(denied)?;
@@ -205,12 +221,87 @@ impl Service {
             epoch: self.epoch,
             command,
             report_seq: p.report.map(|r| r.seq),
+            model_stage: g.model.advance(node, session, p.model_stage.as_ref()),
         })
     }
 }
 #[tonic::async_trait]
 impl ClusterService for Service {
     type HeartbeatStream = ReceiverStream<Result<Ack, Status>>;
+    type ModelStageArtifactStream =
+        Pin<Box<dyn tokio_stream::Stream<Item = Result<ModelStageChunk, Status>> + Send>>;
+    async fn model_stage_artifact(
+        &self,
+        request: Request<ModelStageArtifactRequest>,
+    ) -> Result<Response<Self::ModelStageArtifactStream>, Status> {
+        use tokio::io::AsyncReadExt;
+
+        let node = self.authorize(&peer(&request)?).await?;
+        let req = request.into_inner();
+        let session = SessionId::try_from(req.session_id.as_slice()).map_err(|_| stale())?;
+        let run = RunId::try_from(req.run_id.as_slice())
+            .map_err(|_| Status::invalid_argument("invalid model run"))?;
+        let kind = ModelStageFile::try_from(req.file)
+            .map_err(|_| Status::invalid_argument("invalid model artifact"))?;
+        let (rank, budget, permit) = {
+            let g = self.group.lock().await;
+            let stage = g
+                .model
+                .artifact(&g.registry, node, session, run)
+                .ok_or_else(denied)?;
+            let permit = stage
+                .stream
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| Status::resource_exhausted("model artifact stream active"))?;
+            (stage.command.rank, stage.command.budget_bytes, permit)
+        };
+        let (name, limit) = match kind {
+            ModelStageFile::Plan => ("plan.json".to_owned(), 4 << 20),
+            ModelStageFile::Identity => (format!("{rank}.pem"), 32 << 10),
+            ModelStageFile::Weights => (format!("{rank}.bin"), budget),
+            ModelStageFile::Unspecified => {
+                return Err(Status::invalid_argument("invalid model artifact"));
+            }
+        };
+        let path = self
+            .stage_root
+            .join(hex::encode(run.as_bytes()))
+            .join(rank.to_string())
+            .join(name);
+        let metadata = tokio::fs::symlink_metadata(&path)
+            .await
+            .map_err(|_| Status::not_found("model artifact not staged"))?;
+        if !metadata.is_file() || !(1..=limit).contains(&metadata.len()) {
+            return Err(Status::failed_precondition(
+                "invalid model artifact size or type",
+            ));
+        }
+        let mut file = tokio::fs::File::open(path)
+            .await
+            .map_err(|_| Status::not_found("model artifact not staged"))?;
+        let service = self.clone();
+        let stream = async_stream::try_stream! {
+            let _permit = permit;
+            let mut remaining = metadata.len();
+            while remaining != 0 {
+                service.check()?;
+                let admitted = {
+                    let g = service.group.lock().await;
+                    g.model.artifact(&g.registry, node, session, run).is_some()
+                };
+                if !admitted {
+                    Err(denied())?;
+                }
+                let mut data = vec![0; remaining.min(256 * 1024) as usize];
+                file.read_exact(&mut data).await
+                    .map_err(|_| Status::data_loss("model artifact read failed"))?;
+                remaining -= data.len() as u64;
+                yield ModelStageChunk { data };
+            }
+        };
+        Ok(Response::new(Box::pin(stream)))
+    }
     async fn register(
         &self,
         request: Request<RegisterRequest>,
@@ -442,11 +533,13 @@ pub async fn run(
         epoch: epoch as u64,
         ready: rx,
         registration: Default::default(),
+        stage_root: dir.join("model-runs"),
         group: Arc::new(Mutex::new(Group {
             registry: Registry::new(Epoch::new(epoch as u64)?),
             leases: BTreeMap::new(),
             plan: None,
             recorded: None,
+            model: ModelStages::default(),
         })),
     };
     let socket = dir.join("control.sock");

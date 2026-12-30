@@ -1,3 +1,5 @@
+mod model_stage;
+
 use anyhow::{Context, Result, ensure};
 use infer_coordinator::{CAPABILITY, Program, SUM_CAPABILITY, TENSOR_BUDGET};
 use infer_core::{Epoch, NodeId, PROTOCOL_MAJOR, TransferPlan};
@@ -25,6 +27,9 @@ pub trait Platform: Send + Sync {
     fn resources(&self) -> (Budget, Health);
     fn prepare(&self, plan: TransferPlan, route: Route, pool: &Pool) -> Result<DataChannel>;
     fn event(&self, _state: &str) {}
+    fn model_stage(&self) -> Option<&std::path::Path> {
+        None
+    }
 }
 struct Pending {
     lease: Option<Arc<dyn Send + Sync>>,
@@ -136,18 +141,22 @@ impl<P: Platform> Worker<P> {
         let mut client = ClusterServiceClient::new(channel);
         let backend = self.backend()?;
         self.platform.event(&format!("backend={backend}"));
+        let mut backends = vec![
+            "cpu".into(),
+            CAPABILITY.into(),
+            SUM_CAPABILITY.into(),
+            backend,
+        ];
+        if self.platform.model_stage().is_some() {
+            backends.push(infer_protocol::MODEL_STAGE_CAPABILITY.into());
+        }
         let req = RegisterRequest {
             protocol_major: PROTOCOL_MAJOR,
             node_id: self.node.as_bytes().to_vec(),
             boot_id: self.boot.clone(),
             capabilities: Some(Capabilities {
                 cpu_threads: std::thread::available_parallelism()?.get() as u32,
-                backends: vec![
-                    "cpu".into(),
-                    CAPABILITY.into(),
-                    SUM_CAPABILITY.into(),
-                    backend,
-                ],
+                backends,
                 budget: Some(self.platform.resources().0),
             }),
         };
@@ -171,6 +180,7 @@ impl<P: Platform> Worker<P> {
         let mut held: Option<Pending> = None;
         let mut transfer = tokio::task::JoinSet::<Result<(Vec<u64>, Option<GraphResult>)>>::new();
         let mut report = None;
+        let mut model = model_stage::ModelStage::default();
         for seq in 1u64.. {
             let (budget, health) = self.platform.resources();
             if let Some(job) = &held {
@@ -218,6 +228,7 @@ impl<P: Platform> Worker<P> {
                 health: Some(health),
                 report: report.take(),
                 epoch: epoch.get(),
+                model_stage: model.report(),
             };
             let ack = timeout(max_wait, async {
                 tx.send(pulse).await?;
@@ -226,11 +237,26 @@ impl<P: Platform> Worker<P> {
             .await??;
             epoch.require(ack.epoch)?;
             ensure!(ack.ack_seq == seq, "stale ack");
+            if let Some(command) = ack.model_stage {
+                ensure!(
+                    held.is_none() && ack.command.is_none(),
+                    "overlapping rank allocations"
+                );
+                model
+                    .command(
+                        command,
+                        self.platform.model_stage(),
+                        &client,
+                        &session.session_id,
+                        infer_core::Budget::from(&budget).usable_bytes(),
+                    )
+                    .await?;
+            }
             match ack.command.and_then(|c| c.action) {
                 Some(Action::Prepare(req)) => {
                     let plan =
                         infer_protocol::validate_prepare(&req, self.node, epoch, (&budget).into())?;
-                    ensure!(held.is_none(), "already reserved");
+                    ensure!(held.is_none() && !model.active(), "already reserved");
                     match self.prepare(plan.clone(), &req, &budget, &session.session_id) {
                         Ok(job) => {
                             report = Some(reply(&plan, seq + 1, Phase::Ready));

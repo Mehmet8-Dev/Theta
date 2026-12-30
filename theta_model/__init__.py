@@ -52,7 +52,13 @@ def configure(commands):
             p.add_argument("--rdma-edge", action="append", default=[], metavar="RANK:PORT,RANK:PORT",
                            help="Physical cable for a three- or four-Mac RDMA group")
             p.add_argument("--mac-ip", action="append", default=[], metavar="IPV4",
-                           help="Bind and verify a control/TCP address for each Mac SSH worker")
+                           help="Bind and verify a control/TCP address for each remote model rank")
+            p.add_argument("--c2-worker", action="append", default=[], metavar="NODE_ID",
+                           help="Launch a rank through an enrolled C2 worker (repeat in rank order)")
+            p.add_argument("--c2-data", type=Path, metavar="PATH",
+                           help="C2 data directory containing control.sock (defaults to local Theta C2 data)")
+            p.add_argument("--c2-ssh", metavar="SSH_HOST",
+                           help="Access the C2 operator host when its socket is remote")
             p.add_argument("--mac-stage", metavar="ABSOLUTE_PATH",
                            help="Installed Apple Silicon stage path on each Mac")
             p.add_argument("--mac-topology", choices=("star", "ring"), default="star",
@@ -207,6 +213,11 @@ def main(args, root, data, kit):
         check(args.transport_record.strip() and not args.prepare_pair and args.groups == args.repeat == 1
               and not args.also and not args.speculate and args.trace_position is None
               and args.profile_position is None, "Transport record requires one untraced request")
+    if getattr(args, "c2_worker", ()):
+        check(args.groups == 1 and not getattr(args, "prepare_pair", None),
+              "C2 requires one model group")
+        if not (args.c2_data or args.c2_ssh):
+            args.c2_data = data
     if getattr(args,"prepare_pair",None):
         from .pair import prepare
         return prepare(root,arm,model,args)

@@ -3,6 +3,15 @@ use infer_core::{
     BootId, Budget, Epoch, Error, NodeId, PROTOCOL_MAJOR, Registration, RunId, TransferPlan,
 };
 
+pub const MODEL_STAGE_CAPABILITY: &str = "model-stage-v1";
+
+pub fn model_stage_backend(value: &str) -> bool {
+    matches!(
+        value,
+        "cpu" | "metal:0" | "vulkan:0" | "vulkan:1" | "cuda:0"
+    )
+}
+
 pub mod inference {
     pub mod v1 {
         tonic::include_proto!("infer.inference.v1");
