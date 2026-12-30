@@ -122,7 +122,6 @@ pub(super) struct Staging {
     input: Buffer,
     extra: Buffer,
     output: Buffer,
-    done: CudaEvent,
     allow_graphs: bool,
 }
 
@@ -137,7 +136,6 @@ impl Staging {
             input: Buffer::new(ctx)?,
             extra: Buffer::new(ctx)?,
             output: Buffer::new(ctx)?,
-            done: ctx.new_event(Some(sys::CUevent_flags::CU_EVENT_BLOCKING_SYNC))?,
             allow_graphs,
         })
     }
@@ -284,7 +282,7 @@ impl Cuda {
         }
         let end = mark(s)?;
         let wait = profile::active().map(|_| std::time::Instant::now());
-        flight.finish(&slots.done)?;
+        flight.finish(&self.done)?;
         let values = slots.output.read(size);
         if let Some(t) = wait {
             profile::count(|v| {
@@ -321,7 +319,7 @@ impl Cuda {
         }
         let start = mark(s)?;
         {
-            let mut flight = Flight(Some(s));
+            let flight = Flight(Some(s));
             let (input, _input) = self.a.device_ptr(s);
             let (weights, _weights) = weights.device_ptr(s);
             let (logits, _logits) = self.b.device_ptr_mut(s);
@@ -363,7 +361,7 @@ impl Cuda {
             let selected = mark(s)?;
             let wait = profile::active().map(|_| std::time::Instant::now());
             if let Some(slots) = &self.staging {
-                flight.finish(&slots.done)?;
+                flight.finish(&self.done)?;
                 let [row, value] = slots.output.read_winner();
                 elapsed(start.as_ref(), projected.as_ref(), "logits", *n)?;
                 elapsed(projected.as_ref(), selected.as_ref(), "argmax", *n)?;
@@ -378,9 +376,9 @@ impl Cuda {
                 return Self::candidate(row, value, *n);
             }
             drop(_winner);
-            let result = s.memcpy_dtov(&self.winner)?;
-            // The pageable readback completed before copying the winner.
-            flight.disarm();
+            let mut result = [0.; 2];
+            s.memcpy_dtoh(&self.winner, &mut result[..])?;
+            flight.finish(&self.done)?;
             elapsed(start.as_ref(), projected.as_ref(), "logits", *n)?;
             elapsed(projected.as_ref(), selected.as_ref(), "argmax", *n)?;
             profile::count(|v| {
@@ -427,7 +425,7 @@ impl Cuda {
             slots.output.device,
             args,
         )?;
-        flight.finish(&slots.done)?;
+        flight.finish(&self.done)?;
         let values = slots.output.read(size);
         profile::count(|v| {
             v.mapped_in += ((x.len() + w.len()) * 4) as u64;
