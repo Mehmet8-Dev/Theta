@@ -440,7 +440,7 @@ struct Queue {
 }
 
 impl Queue {
-    fn new(stage: &Stage, name: &str, count: usize) -> Result<Self> {
+    fn new(stage: &Stage, name: &str, count: usize, priority: usize) -> Result<Self> {
         let mut queue = Self {
             slots: Arc::new(std::array::from_fn(|_| Slot {
                 state: Mutex::new(SlotState::Free),
@@ -461,7 +461,7 @@ impl Queue {
             let thread = thread::Builder::new()
                 .name(format!("theta-{name}-{i}"))
                 .spawn(move || {
-                    let mut affinity = super::affinity::worker();
+                    let mut affinity = super::affinity::worker(priority + i);
                     let mut burst = false;
                     loop {
                         let early = if spin && burst {
@@ -555,10 +555,10 @@ pub struct Workers {
 impl Workers {
     fn new(stage: &Stage) -> Result<Self> {
         Ok(Self {
-            cpu: Queue::new(stage, "cpu", 2)?,
+            cpu: Queue::new(stage, "cpu", 2, usize::from(stage.gpu))?,
             gpu: stage
                 .gpu
-                .then(|| Queue::new(stage, "submit", 1))
+                .then(|| Queue::new(stage, "submit", 1, 0))
                 .transpose()?,
         })
     }

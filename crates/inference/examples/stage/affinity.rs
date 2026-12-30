@@ -19,7 +19,7 @@ mod android {
     }
 
     impl Affinity {
-        pub fn current() -> Option<Self> {
+        pub fn current(priority: usize) -> Option<Self> {
             let mut allowed: Mask = [0; WORDS];
             // SAFETY: mask has Android's cpu_set_t size and is writable.
             if unsafe { sched_getaffinity(0, size_of_val(&allowed), allowed.as_mut_ptr().cast()) }
@@ -27,32 +27,34 @@ mod android {
             {
                 return None;
             }
-            let mut min = u32::MAX;
-            let mut max = 0;
-            let mut fast: Mask = [0; WORDS];
+            let mut cores = Vec::new();
             for cpu in 0..1024 {
                 let word = cpu / usize::BITS as usize;
                 let bit = 1 << (cpu % usize::BITS as usize);
-                if allowed[word] & bit == 0 {
-                    continue;
-                }
-                let capacity = std::fs::read_to_string(format!(
-                    "/sys/devices/system/cpu/cpu{cpu}/cpu_capacity"
-                ))
-                .ok()?
-                .trim()
-                .parse::<u32>()
-                .ok()?;
-                min = min.min(capacity);
-                if capacity > max {
-                    fast.fill(0);
-                    max = capacity;
-                }
-                if capacity == max {
-                    fast[word] |= bit;
+                if allowed[word] & bit != 0 {
+                    let capacity = std::fs::read_to_string(format!(
+                        "/sys/devices/system/cpu/cpu{cpu}/cpu_capacity"
+                    ))
+                    .ok()?
+                    .trim()
+                    .parse::<u32>()
+                    .ok()?;
+                    cores.push((capacity, cpu));
                 }
             }
-            (min < max && max > 0).then_some(Self {
+            let peak = cores.iter().map(|&(capacity, _)| capacity).max()?;
+            if cores.iter().all(|&(capacity, _)| capacity == peak) {
+                return None;
+            }
+            // A flagship device can have just one prime core, followed by
+            // several performance cores. Assign these independently. Leave
+            // extra workers to the OS when the eligible set is exhausted.
+            cores.retain(|&(capacity, _)| u64::from(capacity) * 4 >= u64::from(peak) * 3);
+            cores.sort_unstable_by_key(|&(capacity, cpu)| (std::cmp::Reverse(capacity), cpu));
+            let &(_, cpu) = cores.get(priority)?;
+            let mut fast: Mask = [0; WORDS];
+            fast[cpu / usize::BITS as usize] = 1 << (cpu % usize::BITS as usize);
+            Some(Self {
                 allowed,
                 fast,
                 pinned: false,
@@ -71,8 +73,8 @@ mod android {
     }
 }
 #[cfg(target_os = "android")]
-pub(super) fn worker() -> impl FnMut(bool) {
-    let mut affinity = android::Affinity::current();
+pub(super) fn worker(priority: usize) -> impl FnMut(bool) {
+    let mut affinity = android::Affinity::current(priority);
     move |cool| {
         if let Some(affinity) = &mut affinity {
             affinity.update(cool);
@@ -81,6 +83,6 @@ pub(super) fn worker() -> impl FnMut(bool) {
 }
 
 #[cfg(not(target_os = "android"))]
-pub(super) fn worker() -> impl FnMut(bool) {
+pub(super) fn worker(_priority: usize) -> impl FnMut(bool) {
     |_| {}
 }
