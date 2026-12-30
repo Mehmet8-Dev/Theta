@@ -8,6 +8,15 @@ private struct Contract: Decodable {
     let version: Int
     let width: Int
     let layers: [Int]
+    let context: Int?
+    let state_sequences: Int?
+    let kv_width: Int?
+}
+
+@available(macOS 15.0, *)
+private struct SequenceLayer {
+    let state: MLState
+    let nextPosition: UInt32
 }
 
 private enum RunnerError: Error {
@@ -86,9 +95,19 @@ private func writeAll(_ buffer: UnsafeRawBufferPointer) throws {
         let directory = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         let contract = try JSONDecoder().decode(
             Contract.self, from: Data(contentsOf: directory.appendingPathComponent("manifest.json")))
-        guard [1, 2].contains(contract.version), (1...16384).contains(contract.width), !contract.layers.isEmpty,
+        guard [1, 2, 3].contains(contract.version), (1...16384).contains(contract.width), !contract.layers.isEmpty,
+              contract.layers.allSatisfy({ (0..<256).contains($0) }),
               contract.layers.count <= 256, Set(contract.layers).count == contract.layers.count else {
             throw RunnerError.contract("invalid ANE contract")
+        }
+        let stateful = contract.version == 3
+        let context = contract.context ?? 0
+        let sequences = contract.state_sequences ?? 0
+        if stateful {
+            guard (1...8192).contains(context), (1...32).contains(sequences),
+                  (1...contract.width).contains(contract.kv_width ?? 0) else {
+                throw RunnerError.contract("invalid Core ML state dimensions")
+            }
         }
         let configuration = MLModelConfiguration()
         configuration.computeUnits = .cpuAndNeuralEngine
@@ -109,11 +128,11 @@ private func writeAll(_ buffer: UnsafeRawBufferPointer) throws {
             let projections = main.block.operations.filter {
                 ["linear", "matmul", "conv"].contains($0.operatorName)
             }
-            guard projections.count >= 3, projections.allSatisfy({ operation in
+            guard projections.count >= (stateful ? 7 : 3), projections.allSatisfy({ operation in
                 if case .neuralEngine? = plan.deviceUsage(for: operation)?.preferred { return true }
                 return false
             }) else {
-                throw RunnerError.contract("Core ML does not prefer ANE for every FFN projection in layer \(layer)")
+                throw RunnerError.contract("Core ML does not prefer ANE for every selected projection in layer \(layer)")
             }
             let model = try await MLModel.load(contentsOf: compiled, configuration: configuration)
             for (name, description) in [("hidden", model.modelDescription.inputDescriptionsByName),
@@ -123,6 +142,20 @@ private func writeAll(_ buffer: UnsafeRawBufferPointer) throws {
                     throw RunnerError.contract("invalid Core ML \(name) tensor in layer \(layer)")
                 }
             }
+            if stateful {
+                guard let position = model.modelDescription.inputDescriptionsByName["position"]?.multiArrayConstraint,
+                      position.dataType == .int32, position.shape.map({ $0.intValue }) == [1],
+                      Set(model.modelDescription.stateDescriptionsByName.keys) == Set(["keys", "values"]) else {
+                    throw RunnerError.contract("invalid Core ML position input or KV state")
+                }
+                for description in model.modelDescription.stateDescriptionsByName.values {
+                    guard let state = description.stateConstraint, state.dataType == .float16,
+                          state.bufferShape.count == 3, state.bufferShape[1] == context,
+                          state.bufferShape[0] * state.bufferShape[2] == contract.kv_width else {
+                        throw RunnerError.contract("invalid Core ML KV buffer geometry")
+                    }
+                }
+            }
             models[layer] = model
         }
         let shape = [NSNumber(value: 1), NSNumber(value: contract.width)]
@@ -130,20 +163,63 @@ private func writeAll(_ buffer: UnsafeRawBufferPointer) throws {
         let output = try MLMultiArray(shape: shape, dataType: .float32)
         let options = MLPredictionOptions()
         options.outputBackings = ["result": output]
-        let features = try MLDictionaryFeatureProvider(dictionary: ["hidden": input])
+        let position = try MLMultiArray(shape: [1], dataType: .int32)
+        let inputs = stateful ? ["hidden": input, "position": position] : ["hidden": input]
+        let features = try MLDictionaryFeatureProvider(dictionary: inputs)
+        var states: [Int: SequenceLayer] = [:]
         let size = contract.width * MemoryLayout<Float>.size
         let inputBuffer = UnsafeMutableRawBufferPointer(start: input.dataPointer, count: size)
         var header: UInt32 = 0
         var packed = Array(repeating: Float.zero, count: contract.width)
-        try FileHandle.standardOutput.write(contentsOf: Data("ANE2".utf8))
+        try FileHandle.standardOutput.write(contentsOf: Data((stateful ? "ANE3" : "ANE2").utf8))
         while try withUnsafeMutableBytes(of: &header, { try readExact($0, allowEOF: true) }) {
             let layer = Int(UInt32(littleEndian: header))
+            if stateful && layer == Int(UInt32.max) {
+                var rawSequence: UInt32 = 0
+                _ = try withUnsafeMutableBytes(of: &rawSequence) { try readExact($0) }
+                let sequence = Int(UInt32(littleEndian: rawSequence))
+                guard sequence < sequences else { throw RunnerError.contract("invalid state release") }
+                for layer in contract.layers {
+                    states.removeValue(forKey: sequence * 256 + layer)
+                }
+                try FileHandle.standardOutput.write(contentsOf: Data("FREE".utf8))
+                continue
+            }
             guard let model = models[layer] else {
                 throw RunnerError.contract("unexpected ANE layer")
             }
+            var coordinate: (Int, UInt32)?
+            if stateful {
+                var fields = [UInt32](repeating: 0, count: 2)
+                _ = try fields.withUnsafeMutableBytes { try readExact($0) }
+                let sequence = Int(UInt32(littleEndian: fields[0]))
+                let pos = UInt32(littleEndian: fields[1])
+                guard sequence < sequences, Int(pos) < context else {
+                    throw RunnerError.contract("invalid Core ML state cursor")
+                }
+                coordinate = (sequence * 256 + layer, pos)
+            }
             _ = try readExact(inputBuffer)
             let start = DispatchTime.now().uptimeNanoseconds
-            let prediction = try await model.prediction(from: features, options: options)
+            let prediction: any MLFeatureProvider
+            if let (key, pos) = coordinate {
+                let current: SequenceLayer
+                if let existing = states[key] {
+                    current = existing
+                } else {
+                    guard pos == 0 else { throw RunnerError.contract("Core ML state must start at position zero") }
+                    current = SequenceLayer(state: model.makeState(), nextPosition: 0)
+                }
+                guard pos == current.nextPosition else {
+                    throw RunnerError.contract("out-of-order Core ML state update")
+                }
+                position[0] = NSNumber(value: pos)
+                // The pipe loop awaits completion before reusing input, output or state.
+                prediction = try await model.prediction(from: features, using: current.state, options: options)
+                states[key] = SequenceLayer(state: current.state, nextPosition: pos + 1)
+            } else {
+                prediction = try await model.prediction(from: features, options: options)
+            }
             let duration = DispatchTime.now().uptimeNanoseconds - start
             guard let result = prediction.featureValue(for: "result")?.multiArrayValue,
                   result.count == contract.width, result.dataType == .float32 else {

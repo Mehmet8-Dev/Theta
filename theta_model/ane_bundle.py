@@ -48,7 +48,7 @@ def accepted_bundle(bundle, evidence):
     check(isinstance(trace, dict) and isinstance(contract, dict), "ANE acceptance requires JSON objects")
     hardware = (_run("sysctl", "-n", "hw.model") or "").strip()
     build = (_run("sw_vers", "-buildVersion") or "").strip()
-    check(contract.get("version") == 2 and hardware and build
+    check(contract.get("version") in (2, 3) and hardware and build
           and trace.get("bundle_sha256") == hashlib.sha256(manifest).hexdigest()
           and trace.get("hardware") == hardware and trace.get("os_build") == build
           and trace.get("observed_device") == "ane"
@@ -85,32 +85,39 @@ def prepare(model, args, *, metal4=False):
           "Core ML export requires Apple Silicon macOS")
     import coremltools as ct
     import numpy as np
-    import torch
+    full_layer = getattr(args, "full_layer", False)
+    if full_layer:
+        from .ane_layer import convert_layer
+    else:
+        import torch
 
     with model.path.open("rb") as source:
         gguf_sha256 = hashlib.file_digest(source, "sha256").hexdigest()
     spec = model.spec(args.context)
     selected = sorted(set(args.layer))
     check(selected and all(0 <= layer < spec["layers"] for layer in selected),
-          "Select one or more existing FFN layers")
+          "Select one or more existing layers")
     memory = args.memory << 20
     check(0 < memory <= 1 << 40, "Invalid standalone rank memory budget")
     target = args.output.resolve()
     check(not target.exists(), "ANE bundle output already exists")
     with tempfile.TemporaryDirectory(prefix=".theta-ane-", dir=target.parent) as stage_tmp:
         root = Path(stage_tmp)
-        plan = stage_files(model, spec, [dict(gpu=True,budget=memory,ns=1)], False, root, [""])
+        plan = stage_files(model, spec, [dict(gpu=True,budget=memory,ns=1,network_ns=0)], False, root, [""])
         out = root / "bundle"
         out.mkdir(mode=0o700)
         known = set(selected)
         matrices = {}
+        parts = {"ffn_gate", "ffn_up", "ffn_down", "ffn_swiglu"}
+        if full_layer:
+            parts.update({"attn_q", "attn_k", "attn_v", "attn_qkv", "attn_output", "attn_norm", "ffn_norm"})
         with (root / "0.bin").open("rb") as source:
             for tensor in plan["weights"][0]:
                 name = tensor["name"].split(".")
                 rows, cols, kind = tensor["rows"], tensor["cols"], tensor["kind"]
                 size = rows * stride(kind,cols)
                 if (len(name) != 3 or name[0] != "blk" or int(name[1]) not in known
-                        or name[-1] not in ("ffn_gate","ffn_up","ffn_down","ffn_swiglu")):
+                        or name[-1] not in parts):
                     source.seek(size, 1)
                     continue
                 raw = source.read(size)
@@ -126,35 +133,41 @@ def prepare(model, args, *, metal4=False):
                 check(np.isfinite(dense).all(), "Invalid FFN weights")
                 matrices.setdefault(int(name[1]), {})[name[-1]] = dense.reshape(rows,cols)
 
-        class Ffn(torch.nn.Module):
-            def __init__(self, gate, up, down):
-                super().__init__()
-                for name, mat in zip(("gate", "up", "down"), (gate, up, down), strict=True):
-                    self.register_buffer(name, torch.from_numpy(mat))
+        if not full_layer:
+            class Ffn(torch.nn.Module):
+                def __init__(self, gate, up, down):
+                    super().__init__()
+                    for name, mat in zip(("gate", "up", "down"), (gate, up, down), strict=True):
+                        self.register_buffer(name, torch.from_numpy(mat))
 
-            def forward(self, hidden):
-                return torch.nn.functional.linear(
-                    torch.nn.functional.silu(torch.nn.functional.linear(hidden, self.gate))
-                    * torch.nn.functional.linear(hidden, self.up), self.down)
+                def forward(self, hidden):
+                    return torch.nn.functional.linear(
+                        torch.nn.functional.silu(torch.nn.functional.linear(hidden, self.gate))
+                        * torch.nn.functional.linear(hidden, self.up), self.down)
 
         pinned_bytes = 0
         for layer in selected:
             group = matrices[layer]
-            if "ffn_swiglu" in group:
-                gate, up = np.split(group["ffn_swiglu"], 2)
+            if full_layer:
+                freq_bytes = 2 * spec["context"] * (spec["dim"] // spec["heads"])
+                pinned_bytes += sum(weights.nbytes for weights in group.values()) + freq_bytes
+                converted = convert_layer(spec, group)
             else:
-                gate, up = group["ffn_gate"], group["ffn_up"]
-            down = group["ffn_down"]
-            check(gate.shape == up.shape == (spec["ffn"], spec["dim"])
-                  and down.shape == (spec["dim"],spec["ffn"]), "Invalid static ANE FFN shape")
-            pinned_bytes += gate.nbytes + up.nbytes + down.nbytes
-            graph = torch.jit.trace(Ffn(gate, up, down).eval(), torch.zeros(1, spec["dim"]))
-            converted = ct.convert(
-                graph, convert_to="mlprogram", minimum_deployment_target=ct.target.macOS15,
-                inputs=[ct.TensorType(name="hidden", shape=(1,spec["dim"]),dtype=np.float32)],
-                outputs=[ct.TensorType(name="result",dtype=np.float32)],
-                compute_precision=ct.precision.FLOAT16,
-            )
+                if "ffn_swiglu" in group:
+                    gate, up = np.split(group["ffn_swiglu"], 2)
+                else:
+                    gate, up = group["ffn_gate"], group["ffn_up"]
+                down = group["ffn_down"]
+                check(gate.shape == up.shape == (spec["ffn"], spec["dim"])
+                      and down.shape == (spec["dim"],spec["ffn"]), "Invalid static ANE FFN shape")
+                pinned_bytes += gate.nbytes + up.nbytes + down.nbytes
+                graph = torch.jit.trace(Ffn(gate, up, down).eval(), torch.zeros(1, spec["dim"]))
+                converted = ct.convert(
+                    graph, convert_to="mlprogram", minimum_deployment_target=ct.target.macOS15,
+                    inputs=[ct.TensorType(name="hidden", shape=(1,spec["dim"]),dtype=np.float32)],
+                    outputs=[ct.TensorType(name="result",dtype=np.float32)],
+                    compute_precision=ct.precision.FLOAT16,
+                )
             source = (root if metal4 else out) / f"{layer}.mlpackage"
             converted.save(str(source))
             if metal4:
@@ -168,6 +181,9 @@ def prepare(model, args, *, metal4=False):
             compute_precision="fp16", converter=ct.__version__,
             layers=selected, bytes=pinned_bytes, context=args.context, packages=packages,
         )
+        if full_layer:
+            manifest.update(version=3, state_sequences=args.state_sequences,
+                            kv_width=spec["kv"] * (spec["dim"] // spec["heads"]))
         if metal4:
             manifest["engine"] = "metal4"
         (out / "manifest.json").write_text(json.dumps(manifest))

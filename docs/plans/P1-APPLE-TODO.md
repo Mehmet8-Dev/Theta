@@ -14,8 +14,21 @@ Bu liste P1-APPLE planının kod durumunu ve açık kabul koşullarını izler. 
 | AP8 | TCP ve ara tamponlu RDMA üzerinden yıldız FFN ve halka veya rank 0 aktarmalı yıldız pipeline. Sabit rank 0, manuel rank sırası ve prefill/decode maliyet seçimi | [ ] 3–4 Mac’te her kablo ve aktarım hop’unu fiziksel olarak doğrula |
 | AP9 | İsteğe bağlı TCP/mTLS kurtarması, yeni nesil ve kesinleşen token önekinden KV kurulumu | [ ] Yük aktarılırken kabloyu çıkar, eski tamamlanmaları ve güvenli yeniden başlatmayı gözle |
 | AP10 | GGUF’dan sabit FFN paketi, Compute Plan kontrolü, yerel kabul kaydına bağlı ANE seçimi | [ ] Fiziksel ANE izini, doğruluk toleransını ve kazanımı aynı paket için doğrula |
-| AP11 | Ayrı seri Core ML kuyruğu, sabit girdi ve çıktı tamponları, aktarım baytları | [ ] Bağımsız Metal ve ANE işlerinin örtüşmesini fiziksel izde doğrula. Tam katman ve sıra başına MLState’i FFN kabulünden sonra değerlendir |
+| AP11 | Bağımsız Metal ve ANE işleri için ayrı kuyruklar, tam Llama katmanı paketi, sıra ve katman başına Core ML KV durumu, sabit girdi/çıktı tamponları ve aktarım sayaçları | [ ] Fiziksel Core ML’de tam katmanın CPU toleransını ve durum yalıtımını doğrula. Instruments’ta Metal–ANE örtüşmesini, yerleşimi ve iptal sonrası durum temizliğini kaydet |
 | AP12 | arm64 paketleme işi, aygıt raporu ve geri dönüş seçenekleri | [ ] macOS arm64 arşivini yerel olarak kurup çalıştır. Tek Mac, çift Mac TCP, ara tamponlu ve ortak tamponlu RDMA ile ANE açık/kapalı kabul kayıtlarını ayır |
+
+## AP11 tam katman doğrulaması
+
+Tam katman paketi seçilen katmanların RMSNorm, RoPE, gruplu attention, residual ve SwiGLU işlemlerini içerir. KV durumu katman ve sıra başına ayrılır. Durum aynı sıra için konum sırasıyla güncellenir ve sıra EOS veya token sınırına ulaştığında serbest bırakılır. Bütçe, paketin `--state-sequences` ile ilan ettiği tüm KV durumlarını hesaba katar. Tam katman modu kesinleşmiş konumları kullanır. [Core ML durumlu modeller](https://apple.github.io/coremltools/docs-guides/source/stateful-models.html)
+
+```sh
+./theta model prepare-ane MODEL.gguf BUNDLE --full-layer --layer 1 --context 512 --state-sequences 4
+./theta model run MODEL.gguf --backends metal:0 --context 512 --ane-bundle BUNDLE --window 4 --also "Bağımsız ikinci istek"
+```
+
+Karma iz için en az bir diğer katmanı Metal’de bırak. `metal_ane_host_overlap_windows` host tarafında kesişen işlem aralıklarını sayar. `ane_bridge` giriş, çıkış ve yardımcıdaki yeniden paketleme baytlarını raporlar. Fiziksel örtüşmenin ve ANE yerleşiminin kabulü Instruments izine bağlıdır. Zorunlu ANE seçimi için AP10’daki kabul kaydını bu tam katman paketiyle eşleştir.
+
+Linux’ta Core ML paket sözleşmesi, sıralı durum bağımlılıkları ve Metal kuyruğunun bağımsız ilerleyişi doğrulandı. Native Core ML sayısal testi ve fiziksel Instruments kaydı Apple Silicon’da çalıştırılacak.
 
 ## AP3 doğrulaması
 

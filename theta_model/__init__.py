@@ -19,7 +19,7 @@ def configure(commands):
     apple.add_argument("--helper", type=Path, help="Path to the packaged theta-ane inventory helper")
     apple.add_argument("--trace-digest", type=Path, metavar="INSTRUMENTS_TRACE",
                        help="Print the content digest for an ANE acceptance trace")
-    for command, help_text in (("prepare-ane", "Export a local Core ML FFN bundle"),
+    for command, help_text in (("prepare-ane", "Export a local Core ML bundle"),
                                ("prepare-metal4-ml", "Export a Metal 4 ML FFN bundle")):
         export = sub.add_parser(command, help=help_text)
         export.add_argument("path", type=Path)
@@ -27,6 +27,11 @@ def configure(commands):
         export.add_argument("--context", type=int, default=512)
         export.add_argument("--memory", type=int, default=2048, help="Standalone Metal stage budget in MiB")
         export.add_argument("--layer", action="append", type=int, required=True)
+        if command == "prepare-ane":
+            export.add_argument("--full-layer", action="store_true",
+                                help="Export a complete Llama layer with Core ML KV state")
+            export.add_argument("--state-sequences", type=int, choices=range(1, 33), default=4,
+                                metavar="N", help="Parallel sequence limit for full-layer state")
     for op in ("inspect", "quantize", "run", "serve"):
         p = sub.add_parser(op)
         p.add_argument("path", type=Path)
@@ -93,7 +98,7 @@ def configure(commands):
             p.add_argument("--hub", default="127.0.0.1")
             p.add_argument("--backends", default="cpu")
             p.add_argument("--ane-bundle", type=Path,
-                           help="Use a locally exported Core ML FFN bundle with one Metal stage")
+                           help="Use a locally exported Core ML bundle with one Metal stage")
             p.add_argument("--metal4-ml-bundle", type=Path,
                            help="Dispatch selected FFNs using the Metal 4 ML command encoder")
             p.add_argument("--ane", choices=("auto", "required", "off"),

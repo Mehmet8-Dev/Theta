@@ -519,6 +519,7 @@ pub(super) enum Activation {
 pub struct Stage {
     pub(super) ane: Option<Arc<Mutex<super::ane::AppleFfn>>>,
     pub(super) ane_layers: [bool; 256],
+    pub(super) ane_state_sequences: usize,
     pub(super) ane_admission_error: Option<String>,
     pub host_pool: super::pages::Pool,
     pub resident_limit: usize,
@@ -764,10 +765,47 @@ impl Stage {
         if plan.rdma_direct {
             device.require_shared_decoder()?;
         }
+        let ane = plan
+            .ane_bundle
+            .as_ref()
+            .or(plan.metal4_ml_bundle.as_ref())
+            .map(|bundle| {
+                super::ane::AppleFfn::open(
+                    bundle,
+                    &plan.hashes[rank],
+                    a,
+                    attention_layers.clone(),
+                    budget.saturating_sub(used),
+                    plan.metal4_ml_bundle.is_some(),
+                )
+                .map(|engine| Arc::new(Mutex::new(engine)))
+            })
+            .transpose();
+        let (ane, ane_admission_error) = match ane {
+            Ok(engine) => (engine, None),
+            Err(error) if plan.ane_auto && plan.metal4_ml_bundle.is_none() => {
+                (None, Some(format!("{error:#}")))
+            }
+            Err(error) => return Err(error),
+        };
+        let mut ane_layers = [false; 256];
+        let mut ane_state_sequences = 0;
+        if let Some(engine) = &ane {
+            let engine = engine.lock().unwrap();
+            ane_state_sequences = engine.state_sequences();
+            for &layer in engine.layers() {
+                ane_layers[layer] = true;
+            }
+        }
         let mut resident_limit = 0;
         let tensor_candidate =
             plan.replicated_attention() && plan.reduce_block.is_none() && a.dim <= 4096;
-        if (!plan.tensor || tensor_candidate) && plan.split.is_empty() && shader_gpu {
+        // The fused Metal graph would bypass a layer delegated to an Apple helper.
+        if ane.is_none()
+            && (!plan.tensor || tensor_candidate)
+            && plan.split.is_empty()
+            && shader_gpu
+        {
             let range = if tensor_candidate {
                 0..a.layers
             } else {
@@ -839,7 +877,6 @@ impl Stage {
         if plan.tensor {
             resident_limit = 0;
         }
-        let graphs = Arc::new(std::array::from_fn(|i| Graph::compile(&plan, rank, i + 1)));
         if cuda && !attention_layers.is_empty() {
             ensure!(
                 attention_layers
@@ -952,40 +989,18 @@ impl Stage {
             .step_by(2)
             .map(|j| a.base.powf(-(j as f32) / head_dim as f32))
             .collect();
-        let ane = plan
-            .ane_bundle
-            .as_ref()
-            .or(plan.metal4_ml_bundle.as_ref())
-            .map(|bundle| {
-                super::ane::AppleFfn::open(
-                    bundle,
-                    &plan.hashes[rank],
-                    a.dim,
-                    attention_layers.clone(),
-                    budget.saturating_sub(used),
-                    plan.metal4_ml_bundle.is_some(),
-                )
-                .map(|engine| Arc::new(Mutex::new(engine)))
-            })
-            .transpose();
-        let (ane, ane_admission_error) = match ane {
-            Ok(engine) => (engine, None),
-            Err(error) if plan.ane_auto && plan.metal4_ml_bundle.is_none() => {
-                (None, Some(format!("{error:#}")))
-            }
-            Err(error) => return Err(error),
+        let full_layers = if ane_state_sequences == 0 {
+            [false; 256]
+        } else {
+            ane_layers
         };
-        let mut ane_layers = [false; 256];
-        if let Some(engine) = &ane {
-            for &layer in engine.lock().unwrap().layers() {
-                ane_layers[layer] = true;
-            }
-            // A fused Metal graph contains its own FFN and would bypass the selected helper.
-            resident_limit = 0;
-        }
+        let graphs = Arc::new(std::array::from_fn(|i| {
+            Graph::compile(&plan, rank, i + 1, &full_layers)
+        }));
         Ok(Self {
             ane,
             ane_layers,
+            ane_state_sequences,
             ane_admission_error,
             host_pool,
             resident_limit,
@@ -1051,6 +1066,7 @@ impl Stage {
         Self {
             ane: self.ane.clone(),
             ane_layers: self.ane_layers,
+            ane_state_sequences: self.ane_state_sequences,
             ane_admission_error: None,
             host_pool: self.host_pool.clone(),
             resident_limit: self.resident_limit,

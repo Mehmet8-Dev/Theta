@@ -139,6 +139,7 @@ struct Profile {
     batched_rows: u64,
     cpu_jobs: u64,
     ane_jobs: u64,
+    ane_overlap_windows: u64,
     peak_lanes: usize,
     deferred: u64,
     gpu_wait: u128,
@@ -293,6 +294,14 @@ impl Stage {
                     .sum::<usize>()
         };
         monitor.begin(thermal_bound);
+        let state_sequences = self.ane_state_sequences;
+        ensure!(
+            state_sequences == 0
+                || (!req.speculate
+                    && req.trace_position.is_none()
+                    && req.batch.len() < state_sequences),
+            "Core ML full layers require untraced, committed positions within the bundle sequence limit"
+        );
         self.prepare_compute()?;
         self.workers
             .as_ref()
@@ -383,7 +392,12 @@ impl Stage {
             while req.live
                 && queue.len() < admission
                 && (req.scoped || window == 4 || tick % 4 == 0)
-                && jobs.len() < 32
+                && jobs.len()
+                    < if state_sequences == 0 {
+                        32
+                    } else {
+                        state_sequences
+                    }
                 && capacity >= 2
             {
                 let raw = if rank == 0 {
@@ -515,7 +529,8 @@ impl Stage {
                 )
                 .await?;
                 &mut micro[..0]
-            } else if (scheduled && !self.cuda_chain)
+            } else if state_sequences > 0
+                || (scheduled && !self.cuda_chain)
                 || resident
                 || (self.gpu_reduction && req.trace_position.is_none() && micro.len() == 1)
             {
@@ -997,6 +1012,14 @@ impl Stage {
                 job.done = id == self.plan.spec.eos || job.output.len() == job.limit;
                 if job.done {
                     job.caches.clear();
+                    if state_sequences > 0 {
+                        self.ane
+                            .as_ref()
+                            .context("missing Core ML engine")?
+                            .lock()
+                            .unwrap()
+                            .release_sequence(work.seq)?;
+                    }
                     if req.live && req.scoped {
                         capacity += std::mem::take(&mut job.reserved);
                         // A live epoch may recycle its context many times. Keep the
@@ -1116,6 +1139,10 @@ impl Stage {
         }
         let metal4 = self.plan.metal4_ml_bundle.is_some();
         report["ane_jobs"] = json!(if metal4 { 0 } else { timing.ane_jobs });
+        if !metal4 && self.ane.is_some() {
+            report["metal_ane_host_overlap_windows"] = json!(timing.ane_overlap_windows);
+            report["ane_state_sequences"] = json!(self.ane_state_sequences);
+        }
         if metal4 {
             report["metal4_ml_jobs"] = json!(timing.ane_jobs);
         }

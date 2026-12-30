@@ -48,6 +48,7 @@ enum Op {
     Receive,
     Norm(Phase),
     Project(Phase),
+    AneLayer(usize),
     Residual,
     Exchange(usize),
     Send,
@@ -103,7 +104,7 @@ impl Graph {
         graph
     }
 
-    pub fn compile(plan: &Plan, rank: usize, width: usize) -> Self {
+    pub fn compile(plan: &Plan, rank: usize, width: usize, full_layers: &[bool; 256]) -> Self {
         let mut graph = Self::default();
         let pipeline = !plan.tensor && plan.weights.len() > 1;
         let mut tail = vec![None; width];
@@ -122,28 +123,43 @@ impl Graph {
         } else {
             plan.cuts[rank]..plan.cuts[rank + 1]
         };
-        for phase in layers.flat_map(|l| [Phase::Attention(l), Phase::Ffn(l)]) {
-            let exchange =
-                plan.tensor && (!plan.replicated_attention() || matches!(phase, Phase::Ffn(_)));
-            let mut previous: Option<usize> = None;
-            for (lane, last) in tail.iter_mut().enumerate() {
-                let norm = graph.push(lane, Op::Norm(phase), &[*last]);
-                let project = graph.push(lane, Op::Project(phase), &[Some(norm)]);
-                if matches!(phase, Phase::Attention(_)) {
+        for layer in layers {
+            if full_layers[layer] {
+                let mut previous: Option<usize> = None;
+                for (lane, last) in tail.iter_mut().enumerate() {
+                    let id = graph.push(lane, Op::AneLayer(layer), &[*last]);
                     if let Some(prev) = previous {
-                        graph.nodes[prev].kv_next = Some(project);
+                        graph.nodes[prev].kv_next = Some(id);
                     }
-                    previous = Some(project);
+                    previous = Some(id);
+                    *last = Some(id);
                 }
-                *last = Some(if exchange {
-                    let id = graph.push(lane, Op::Exchange(graph.phases), &[Some(project), wire]);
-                    wire = Some(id);
-                    id
-                } else {
-                    graph.push(lane, Op::Residual, &[Some(project)])
-                });
+                continue;
             }
-            graph.phases += usize::from(exchange);
+            for phase in [Phase::Attention(layer), Phase::Ffn(layer)] {
+                let exchange =
+                    plan.tensor && (!plan.replicated_attention() || matches!(phase, Phase::Ffn(_)));
+                let mut previous: Option<usize> = None;
+                for (lane, last) in tail.iter_mut().enumerate() {
+                    let norm = graph.push(lane, Op::Norm(phase), &[*last]);
+                    let project = graph.push(lane, Op::Project(phase), &[Some(norm)]);
+                    if matches!(phase, Phase::Attention(_)) {
+                        if let Some(prev) = previous {
+                            graph.nodes[prev].kv_next = Some(project);
+                        }
+                        previous = Some(project);
+                    }
+                    *last = Some(if exchange {
+                        let id =
+                            graph.push(lane, Op::Exchange(graph.phases), &[Some(project), wire]);
+                        wire = Some(id);
+                        id
+                    } else {
+                        graph.push(lane, Op::Residual, &[Some(project)])
+                    });
+                }
+                graph.phases += usize::from(exchange);
+            }
         }
         if pipeline {
             for (lane, last) in tail.into_iter().enumerate() {
@@ -295,6 +311,7 @@ enum Job {
         op: Op,
         token: usize,
         pos: usize,
+        sequence: usize,
     },
 }
 
@@ -364,9 +381,13 @@ impl Job {
                 op,
                 token,
                 pos,
+                sequence,
             } => {
                 let sample = out.sample.clone();
-                scope(sample.as_ref(), || out.compute(stage, op, token, pos)).map(Reply::Compute)
+                scope(sample.as_ref(), || {
+                    out.compute(stage, op, token, pos, sequence)
+                })
+                .map(Reply::Compute)
             }
         }
     }
@@ -831,9 +852,18 @@ struct Output {
     projection: Option<Pending>,
     timing: Profile,
     gpu_ns: u128,
+    execution: Option<(Instant, Instant, bool)>,
+    started: Option<Instant>,
 }
 impl Output {
-    fn compute(mut self, stage: &mut Stage, op: Op, token: usize, pos: usize) -> Result<Self> {
+    fn compute(
+        mut self,
+        stage: &mut Stage,
+        op: Op,
+        token: usize,
+        pos: usize,
+        sequence: usize,
+    ) -> Result<Self> {
         let start = Instant::now();
         let data = &mut self.lane;
         stage.gpu_ns = 0;
@@ -870,6 +900,17 @@ impl Output {
             Op::Embed => {
                 data.x.resize(stage.plan.spec.dim, 0.);
                 stage.embed_into(token, &mut data.x)?;
+            }
+            Op::AneLayer(layer) => {
+                let engine = stage.ane.as_ref().context("missing Core ML layer engine")?;
+                data.projected.resize(stage.plan.spec.dim, 0.);
+                engine
+                    .lock()
+                    .unwrap()
+                    .layer(layer, sequence, pos, &data.x, &mut data.projected)?;
+                std::mem::swap(&mut data.x, &mut data.projected);
+                self.timing.steps = 1;
+                self.timing.scheduled = 1;
             }
             Op::Norm(phase) => {
                 if let Some(slot) = &data.mapped {
@@ -947,6 +988,7 @@ impl Output {
         }
         self.gpu_ns = stage.gpu_ns;
         self.timing.compute = start.elapsed().as_nanos();
+        self.started = Some(start);
         Ok(self)
     }
 }
@@ -1066,8 +1108,7 @@ impl Window<'_> {
         id: usize,
         node: &Node,
         mut out: Output,
-        token: usize,
-        pos: usize,
+        (token, pos, sequence): (usize, usize, usize),
     ) -> Result<(usize, Output)> {
         let op = node.op;
         let index = self.tick + node.lane;
@@ -1189,8 +1230,8 @@ impl Window<'_> {
                 }
             }
             _ => {
-                let ane = matches!(op, Op::Project(Phase::Ffn(layer))
-                    if self.workers.ane_layers[layer]);
+                let ane = matches!(op, Op::AneLayer(_))
+                    || matches!(op, Op::Project(Phase::Ffn(layer)) if self.workers.ane_layers[layer]);
                 let gpu = !ane
                     && matches!(op, Op::Project(_) | Op::Decoder)
                     && self.workers.gpu.is_some();
@@ -1207,6 +1248,7 @@ impl Window<'_> {
                         op,
                         token,
                         pos,
+                        sequence,
                     })?
                     .complete()
                     .await?
@@ -1298,6 +1340,9 @@ impl Window<'_> {
                         }
                     }
                 }
+                if self.workers.ane.is_some() && (ane || gpu) {
+                    out.execution = out.started.map(|start| (start, Instant::now(), ane));
+                }
             }
         }
         Ok((id, out))
@@ -1330,6 +1375,10 @@ impl Workers {
         };
         Ok((value, gpu, elapsed, input))
     }
+}
+
+fn overlaps_engines(a: (Instant, Instant, bool), b: (Instant, Instant, bool)) -> bool {
+    a.2 != b.2 && a.0 < b.1 && b.0 < a.1
 }
 
 impl Stage {
@@ -1581,6 +1630,8 @@ impl Stage {
         let independent = !shared.iter().any(|&v| v);
         let mut waiting = ArrayVec::<_, 3>::new();
         let mut waiting_layer = None;
+        let mut spans = Vec::new();
+        let mut overlaps = false;
         while run.left != 0 {
             while let Some(id) = run.take() {
                 let node = &graph.nodes[id];
@@ -1622,7 +1673,7 @@ impl Stage {
                             }
                             Phase::Ffn(l) => self.batch_limits[l].1,
                         };
-                        if width > 1 && limit >= width {
+                        if window.workers.ane.is_none() && width > 1 && limit >= width {
                             ensure!(
                                 *waiting_layer.get_or_insert(phase) == phase,
                                 "incompatible projection phases"
@@ -1638,14 +1689,16 @@ impl Stage {
                     Op::Exchange(_) => out.timing.rx = timing.rx.take(),
                     _ => {}
                 }
-                if matches!(node.op, Op::ResidentInput | Op::Decoder | Op::Project(_))
-                    || (matches!(node.op, Op::Exchange(_)) && out.lane.local.is_some())
+                if matches!(
+                    node.op,
+                    Op::ResidentInput | Op::Decoder | Op::Project(_) | Op::AneLayer(_)
+                ) || (matches!(node.op, Op::Exchange(_)) && out.lane.local.is_some())
                 {
                     out.sample = timing.capture.sample();
                 }
                 events.as_mut().push(
                     node.lane,
-                    window.execute(id, node, out, work.token, work.pos),
+                    window.execute(id, node, out, (work.token, work.pos, work.seq)),
                 )?;
             }
             timing.peak_lanes = timing.peak_lanes.max(events.live);
@@ -1671,6 +1724,7 @@ impl Stage {
                     Op::Decoder => ("decoder", None),
                     Op::Project(Phase::Attention(l)) => ("attention", Some(l)),
                     Op::Project(Phase::Ffn(l)) => ("ffn", Some(l)),
+                    Op::AneLayer(l) => ("ane_layer", Some(l)),
                     Op::Exchange(i) => (
                         "reduce",
                         Some(if self.plan.replicated_attention() {
@@ -1747,6 +1801,10 @@ impl Stage {
                 run.finish(other)?;
             }
             lanes[node.lane] = out.lane;
+            if let Some(span) = out.execution.take().filter(|_| !overlaps) {
+                overlaps = spans.iter().any(|other| overlaps_engines(span, *other));
+                spans.push(span);
+            }
             let t = out.timing;
             if t.rx.is_some() {
                 timing.rx = t.rx;
@@ -1777,6 +1835,7 @@ impl Stage {
             self.gpu_ns += out.gpu_ns;
             run.finish(id)?;
         }
+        timing.ane_overlap_windows += u64::from(overlaps);
         for (i, (work, lane)) in micro.iter_mut().zip(lanes).enumerate() {
             self.norm_rows[i] = std::mem::take(&mut lane.part);
             self.projection_rows[i] = std::mem::take(&mut lane.projected);
@@ -1802,6 +1861,76 @@ mod tests {
             armed: true,
         });
         assert!(matches!(*slot.state.lock().unwrap(), SlotState::Abandoned));
+    }
+
+    #[test]
+    fn stateful_layers_serialize_a_sequence_without_blocking_an_independent_lane() -> Result<()> {
+        let plan: Plan = serde_json::from_value(serde_json::json!({
+            "hub": "127.0.0.1:9000",
+            "spec": {"dim":64, "heads":4, "kv":2, "ffn":96, "vocab":5, "layers":2,
+                     "context":8, "eps":0.00001, "base":10000.0, "eos":2, "tied":true},
+            "cuts":[0,2], "split":[], "weights":[[]], "hashes":[], "pins":[]
+        }))?;
+        let mut layers = [false; 256];
+        layers[0] = true;
+        let graph = Graph::compile(&plan, 0, 3, &layers);
+        let mut scratch = ScheduleScratch::default();
+        // Lanes 0 and 1 are successive positions, lane 2 belongs to another sequence.
+        let mut run = Run::new(&graph, [true, false, false, false], &mut scratch);
+        for id in 0..3 {
+            assert_eq!(run.take(), Some(id));
+            run.finish(id)?;
+        }
+        let first = run.take().context("missing first state update")?;
+        let independent = run.take().context("independent state update was blocked")?;
+        assert!(matches!(graph.nodes[first].op, Op::AneLayer(0)));
+        assert_eq!(graph.nodes[first].lane, 0);
+        assert_eq!(graph.nodes[independent].lane, 2);
+        assert_eq!(run.take(), None);
+        run.finish(independent)?;
+        let metal = run.take().context("independent Metal layer was blocked")?;
+        assert!(matches!(
+            graph.nodes[metal].op,
+            Op::Norm(Phase::Attention(1))
+        ));
+        assert_eq!(graph.nodes[metal].lane, 2);
+        run.finish(metal)?;
+        let projection = run
+            .take()
+            .context("independent Metal projection was blocked")?;
+        assert!(matches!(
+            graph.nodes[projection].op,
+            Op::Project(Phase::Attention(1))
+        ));
+        assert_eq!(graph.nodes[projection].lane, 2);
+        assert_eq!(run.take(), None);
+        run.finish(first)?;
+        let ready = [run.take().unwrap(), run.take().unwrap()];
+        assert!(
+            ready
+                .iter()
+                .any(|&id| graph.nodes[id].lane == 1
+                    && matches!(graph.nodes[id].op, Op::AneLayer(0)))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn overlap_requires_two_different_engines_with_intersecting_spans() {
+        let t = Instant::now();
+        let at = |n| t + std::time::Duration::from_nanos(n);
+        assert!(overlaps_engines(
+            (at(1), at(4), true),
+            (at(2), at(5), false)
+        ));
+        assert!(!overlaps_engines(
+            (at(1), at(4), true),
+            (at(2), at(5), true)
+        ));
+        assert!(!overlaps_engines(
+            (at(1), at(4), true),
+            (at(4), at(5), false)
+        ));
     }
 
     #[tokio::test]
