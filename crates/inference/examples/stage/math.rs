@@ -359,6 +359,8 @@ pub struct Stage {
     attention_output: Vec<f32>,
     swiglu: Vec<f32>,
     head_input: Vec<f32>,
+    head_pair: Vec<f32>,
+    serial_norm: Vec<f32>,
     pub gpu: bool,
     pub plan: Arc<Plan>,
     pub rank: usize,
@@ -651,6 +653,8 @@ impl Stage {
             attention_output: Vec::new(),
             swiglu: Vec::new(),
             head_input: Vec::new(),
+            head_pair: Vec::new(),
+            serial_norm: Vec::new(),
             gpu,
             plan: Arc::new(plan),
             rank,
@@ -681,6 +685,8 @@ impl Stage {
             attention_output: Vec::with_capacity(self.plan.spec.dim),
             swiglu: Vec::with_capacity(if self.gpu { 0 } else { self.plan.spec.ffn }),
             head_input: Vec::with_capacity(self.plan.spec.dim),
+            head_pair: Vec::new(),
+            serial_norm: Vec::new(),
             gpu: self.gpu,
             plan: self.plan.clone(),
             rank: self.rank,
@@ -788,10 +794,18 @@ impl Stage {
         self.norm_into(name, x, out)
     }
 
-    pub fn normalize(&self, phase: Phase, x: &[f32]) -> Result<Vec<f32>> {
-        let mut out = Vec::new();
-        self.normalize_into(phase, x, &mut out)?;
-        Ok(out)
+    fn with_normalized<T>(
+        &mut self,
+        phase: Phase,
+        x: &[f32],
+        run: impl FnOnce(&mut Self, &[f32]) -> Result<T>,
+    ) -> Result<T> {
+        let mut normalized = std::mem::take(&mut self.serial_norm);
+        let result = self
+            .normalize_into(phase, x, &mut normalized)
+            .and_then(|()| run(self, &normalized));
+        self.serial_norm = normalized;
+        result
     }
     pub fn page_stats(&self) -> infer_backend::PageStats {
         self.device.lock().unwrap().page_stats()
@@ -875,12 +889,12 @@ impl Stage {
         );
         Ok(())
     }
-    fn norm(&self, name: &str, x: &[f32]) -> Result<Vec<f32>> {
-        let mut out = Vec::new();
-        self.norm_into(name, x, &mut out)?;
-        Ok(out)
-    }
     fn norm_into(&self, name: &str, x: &[f32], out: &mut Vec<f32>) -> Result<()> {
+        out.clear();
+        self.append_norm(name, x, out)
+    }
+
+    fn append_norm(&self, name: &str, x: &[f32], out: &mut Vec<f32>) -> Result<()> {
         let Weights::Dense(w) = &self.matrix(name)?.w else {
             anyhow::bail!("invalid norm storage")
         };
@@ -888,7 +902,6 @@ impl Stage {
         let a = (infer_cpu::dot(x, x) / x.len() as f32 + self.plan.spec.eps)
             .sqrt()
             .recip();
-        out.clear();
         out.extend(w.iter().zip(x).map(|(v, u)| v * (u * a)));
         Ok(())
     }
@@ -905,18 +918,45 @@ impl Stage {
         let mut tokens = Vec::with_capacity(work.len());
         for pair in work.chunks(2) {
             if let (Some(slot), [a, b]) = (slot, pair) {
-                let mut inputs = self.norm("output_norm", &a.activation)?;
-                inputs.extend(self.norm("output_norm", &b.activation)?);
-                let start = Instant::now();
-                let greedy = self.device.lock().unwrap().greedy_pair(slot, &inputs)?;
-                if let Some(ids) = greedy {
-                    self.gpu_ns += start.elapsed().as_nanos();
-                    tokens.extend(ids);
+                let dim = self.plan.spec.dim;
+                if a.activation.len() == dim
+                    && b.activation.len() == dim
+                    && a.mapped.is_none()
+                    && b.mapped.is_none()
+                    && a.selected.is_none()
+                    && b.selected.is_none()
+                {
+                    let mut inputs = std::mem::take(&mut self.head_pair);
+                    let result = (|| -> Result<()> {
+                        self.norm_into("output_norm", &a.activation, &mut inputs)?;
+                        self.append_norm("output_norm", &b.activation, &mut inputs)?;
+                        let start = Instant::now();
+                        let greedy = self.device.lock().unwrap().greedy_pair(slot, &inputs)?;
+                        if let Some(ids) = greedy {
+                            self.gpu_ns += start.elapsed().as_nanos();
+                            tokens.extend(ids);
+                        } else {
+                            for row in inputs.chunks_exact(dim) {
+                                tokens.push(self.select_normalized(row)?.0);
+                            }
+                        }
+                        Ok(())
+                    })();
+                    self.head_pair = inputs;
+                    result?;
                     continue;
                 }
             }
             for w in pair {
-                tokens.push(self.select_token(&w.activation)?.0);
+                let id = if let Some(id) = w.selected {
+                    id
+                } else if let Some(mapped) = &w.mapped {
+                    let view = mapped.read();
+                    self.select_token(view.as_ref().as_ref())?.0
+                } else {
+                    self.select_token(&w.activation)?.0
+                };
+                tokens.push(id);
             }
         }
         Ok(tokens)
@@ -1006,8 +1046,9 @@ impl Stage {
         Ok(((id + offset) as u32, score))
     }
     pub fn ffn(&mut self, l: usize, x: &[f32]) -> Result<Vec<f32>> {
-        let normalized = self.normalize(Phase::Ffn(l), x)?;
-        self.ffn_projection(l, &normalized, false)?.immediate()
+        self.with_normalized(Phase::Ffn(l), x, |stage, normalized| {
+            stage.ffn_projection(l, normalized, false)?.immediate()
+        })
     }
     pub fn ffn_projection(&mut self, l: usize, x: &[f32], defer: bool) -> Result<Pending> {
         self.ffn_rows(l, &[x], defer)
@@ -1171,9 +1212,11 @@ impl Stage {
         cache: &mut Cache,
         pos: usize,
     ) -> Result<Vec<f32>> {
-        let normalized = self.normalize(Phase::Attention(l), x)?;
-        self.attention_projection(l, &normalized, cache, pos, false)?
-            .immediate()
+        self.with_normalized(Phase::Attention(l), x, |stage, normalized| {
+            stage
+                .attention_projection(l, normalized, cache, pos, false)?
+                .immediate()
+        })
     }
     pub fn attention_batch(
         &mut self,
