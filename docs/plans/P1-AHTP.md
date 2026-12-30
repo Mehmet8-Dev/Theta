@@ -40,18 +40,26 @@ Bu tur, kalıcı hesaplama ve bellek yollarının kalan maliyetlerini kapatır. 
 - [x] Pipeline’ın seri yolunda CPU satırını son TCP yazımına kadar elde tut ve sonraki konumda yeniden kullan.
 - [x] Uygulama durumunu ve kalan fiziksel kabul koşullarını kaydet. Değişiklikleri commit’le.
 
-**Uygulama kaydı** — CPU başlığı ve GPU dilimleri kazananı [stage](../../crates/inference/examples/stage/math.rs) içinde aynı kimlik sırasıyla seçer. [CUDA PTX](../../backends/cuda/src/select.ptx) normal ve paketli projeksiyonlar için sekiz baytlık aday döndürür. CUDA attention hâlâ host yolunu kullanabilir. Vulkan dense başlık dilimlerinde aygıt içi seçim yoksa bir seferde tek dilim okunur. [Android işçi maskeleri](../../crates/inference/examples/stage/affinity.rs) soğuk durumda çekirdek başına bir öncelik kullanır. Seri pipeline [aynı aktivasyon satırını](../../crates/inference/examples/stage/main.rs) alım ve gönderimde kullanır.
+**Uygulama kaydı** — CPU başlığı ve GPU dilimleri kazananı [stage](../../crates/inference/examples/stage/math.rs) içinde aynı kimlik sırasıyla seçer. [CUDA PTX](../../backends/cuda/src/select.ptx) normal ve paketli projeksiyonlar için sekiz baytlık aday döndürür. CUDA attention için GPU yerleşimi aşağıdaki aşamada uygulandı. Vulkan dense başlık dilimlerinde aygıt içi seçim yoksa bir seferde tek dilim okunur. [Android işçi maskeleri](../../crates/inference/examples/stage/affinity.rs) soğuk durumda çekirdek başına bir öncelik kullanır. Seri pipeline [aynı aktivasyon satırını](../../crates/inference/examples/stage/main.rs) alım ve gönderimde kullanır.
 
 Bu turda işlevsel test ve benchmark çalıştırılmadı. Yeni CUDA seçiminin ve Android çekirdek dağılımının fiziksel kabulü ile tüm decode yolunun tahsissiz olması genel kabul tablosunda açık kalır.
 
 ### CUDA attention, KV ve decode belleği
 
-- [ ] CUDA Q/K/V projeksiyonlarını, RoPE, attention skoru, softmax, V toplamı ve çıkış projeksiyonunu aynı aygıt akışında çalıştır.
-- [ ] CUDA KV ve sayfa tablolarını model yüklemesinde ayır. Dizileri kabul sırasında rezerve et ve iptal veya bitişte iade et.
-- [ ] Tek parça ve dilimlenmiş dense/packed ağırlıkları aynı CUDA attention yolunda işle.
-- [ ] CUDA attention sonucunu çağıranın tekrar kullanılan tamponuna yaz. CPU’ya çıkan sınırı ve sayfa sahipliğini açıkça tanımla.
-- [ ] Decode sırasında token dizisi büyümesini, pencere ve hazır iş tamponlarını, seri hesaplama çıktılarını ve ağ için geçici matris tahsislerini azalt.
-- [ ] Linux ve Android derlemelerini yap. Uygulama kapsamını kaydet ve değişiklikleri commit’le.
+- [x] CUDA Q/K/V projeksiyonlarını, RoPE, attention skoru, softmax, V toplamı ve çıkış projeksiyonunu aynı aygıt akışında çalıştır.
+- [x] CUDA KV ve sayfa tablolarını model yüklemesinde ayır. Dizileri kabul sırasında rezerve et ve iptal veya bitişte iade et.
+- [x] Tek parça ve dilimlenmiş dense/packed ağırlıkları aynı CUDA attention yolunda işle.
+- [x] CUDA attention sonucunu çağıranın tekrar kullanılan tamponuna yaz. CPU’ya çıkan sınırı ve sayfa sahipliğini açıkça tanımla.
+- [x] Decode sırasında token dizisi büyümesini, pencere ve hazır iş tamponlarını, seri hesaplama çıktılarını ve ağ için geçici matris tahsislerini normal CPU ve CUDA yolundan kaldır.
+- [x] Linux ve Android derlemelerini yap. Uygulama kapsamını kaydet ve değişiklikleri commit’le.
+
+[CUDA attention](../../backends/cuda/src/driver/attention.rs) yerel rank katmanları için KV arena, skor belleği ve sıra tablolarını model yüklerken ayırır. Fiziksel sayfalar dizi kabulünde rezerve edilir. Her katman aynı sayfa kimliklerini kendi KV bölgesinde kullanır. Bir dizi tamamlanınca veya iptal edilince sayfa kimlikleri geri verilir. Spekülatif geri almada konum denetimi korunur ve sonraki geçerli token aynı konumu üzerine yazar.
+
+Q/K/V, RoPE, çoklu sorgu başlıkları, softmax, V karışımı ve çıkış projeksiyonu GPU üzerinde kalır. Stage’e yalnız tamamlanmış çıkış satırı gelir. Host artık değer ekleme, FFN girdisi veya TCP aktarımı bu sınırı kullanabilir. CUDA attention, KV rezervasyonu veya yerleşik ağırlık bağları hazırlanamıyorsa hata verir. Canlı KV host yoluna geçmez.
+
+Normal decode’da token kapasitesi kabul sırasında ayrılır. Attention ve FFN sonuçları, CUDA kernel parametreleri, CPU KV sayfaları, pencere onayları, tensor toplamı ve termal gözlemler sınırları belirli tamponları kullanır. İşlevsel doğrulama bu turda çalıştırılmadı. Vulkan sürücüsünün asenkron teslim nesneleri, TLS iç tahsisleri ve isteğe bağlı izleme günlükleri proje çapında sıfır tahsis kabulünün dışında kalmaya devam eder.
+
+[CUDA attention kaynağı](../../backends/cuda/src/attention.cu), NVRTC 12.4 ile `--gpu-architecture=compute_52 --std=c++17 --fmad=false` kullanılarak [PTX çıktısına](../../backends/cuda/src/attention.ptx) dönüştürüldü. Linux ve Android ARM64 stage derlenir. Fiziksel CUDA doğruluğu ve performans kabulü açıktır.
 
 ## T0–T10 · TCP ve USB geçişi
 
