@@ -388,6 +388,7 @@ pub struct Stage {
     attention_scores: Vec<f32>,
     attention_output: Vec<f32>,
     swiglu: Vec<f32>,
+    ffn_up: Vec<f32>,
     head_input: Vec<f32>,
     head_pair: Vec<f32>,
     serial_norm: Vec<f32>,
@@ -712,6 +713,7 @@ impl Stage {
             attention_scores: Vec::new(),
             attention_output: Vec::new(),
             swiglu: Vec::new(),
+            ffn_up: Vec::new(),
             head_input: Vec::new(),
             head_pair: Vec::new(),
             serial_norm: Vec::new(),
@@ -748,6 +750,7 @@ impl Stage {
             attention_scores: Vec::with_capacity(self.plan.spec.context),
             attention_output: Vec::with_capacity(self.plan.spec.dim),
             swiglu: Vec::with_capacity(if self.gpu { 0 } else { self.plan.spec.ffn }),
+            ffn_up: Vec::new(),
             head_input: Vec::with_capacity(self.plan.spec.dim),
             head_pair: Vec::new(),
             serial_norm: Vec::new(),
@@ -875,7 +878,20 @@ impl Stage {
         self.serial_norm = normalized;
         result
     }
+    pub(super) fn prepare_cpu_kv(&self, tokens: usize) -> Result<()> {
+        if !self.gpu {
+            self.host_pool
+                .prepare(tokens * self.attention_layers.len())?;
+        }
+        Ok(())
+    }
+
     pub(super) fn admit_attention(&self, caches: &mut [Cache], capacity: usize) -> Result<()> {
+        if !self.gpu {
+            for cache in &mut caches[self.attention_layers.clone()] {
+                cache.pages.try_reserve_exact(capacity)?;
+            }
+        }
         if self.cuda && !self.attention_layers.is_empty() {
             let leases = self
                 .device
@@ -916,12 +932,6 @@ impl Stage {
             .get(name)
             .with_context(|| format!("missing {name}"))
     }
-    fn project(&mut self, name: &str, x: &[f32], size: usize) -> Result<Vec<f32>> {
-        let mut out = Vec::new();
-        self.project_into(name, x, size, &mut out)?;
-        Ok(out)
-    }
-
     fn project_into(
         &mut self,
         name: &str,
@@ -960,8 +970,13 @@ impl Stage {
                 Weights::Resident(slots) => {
                     let start = Instant::now();
                     let mut device = self.device.lock().unwrap();
-                    for &slot in slots {
-                        out.extend(device.matvec(slot, x)?);
+                    ensure!(
+                        m.tile_rows > 0 && slots.len() == size.div_ceil(m.tile_rows),
+                        "invalid resident projection stripes"
+                    );
+                    out.resize(size, 0.);
+                    for (&slot, stripe) in slots.iter().zip(out.chunks_mut(m.tile_rows)) {
+                        device.matvec_into(slot, x, stripe)?;
                     }
                     self.gpu_ns += start.elapsed().as_nanos();
                     self.trace
@@ -992,7 +1007,10 @@ impl Stage {
         out.extend(w.iter().zip(x).map(|(v, u)| v * (u * a)));
         Ok(())
     }
-    pub(super) fn select_window(&mut self, work: &[super::Work]) -> Result<Vec<u32>> {
+    pub(super) fn select_window(
+        &mut self,
+        work: &[super::Work],
+    ) -> Result<arrayvec::ArrayVec<u32, 16>> {
         let name = if self.plan.spec.tied && !self.weights.contains_key("output") {
             "token_embd"
         } else {
@@ -1002,7 +1020,7 @@ impl Stage {
             Weights::Resident(ids) if ids.len() == 1 => Some(ids[0]),
             _ => None,
         };
-        let mut tokens = Vec::with_capacity(work.len());
+        let mut tokens = arrayvec::ArrayVec::new();
         for pair in work.chunks(2) {
             if let (Some(slot), [a, b]) = (slot, pair) {
                 let dim = self.plan.spec.dim;
@@ -1132,15 +1150,22 @@ impl Stage {
         self.trace.record("logits_argmax", begin, 0);
         Ok(((id + offset) as u32, score))
     }
-    pub fn ffn(&mut self, l: usize, x: &[f32]) -> Result<Vec<f32>> {
+    pub fn ffn_into(&mut self, l: usize, x: &[f32], out: &mut Vec<f32>) -> Result<()> {
         self.with_normalized(Phase::Ffn(l), x, |stage, normalized| {
-            stage.ffn_projection(l, normalized, false)?.immediate()
+            if let Some(pending) = stage.ffn_rows_into(l, &[normalized], false, out)? {
+                *out = pending.immediate()?;
+            }
+            Ok(())
         })
     }
-    pub fn ffn_projection(&mut self, l: usize, x: &[f32], defer: bool) -> Result<Pending> {
-        self.ffn_rows(l, &[x], defer)
-    }
-    pub fn ffn_rows(&mut self, l: usize, inputs: &[&[f32]], defer: bool) -> Result<Pending> {
+
+    pub fn ffn_rows_into(
+        &mut self,
+        l: usize,
+        inputs: &[&[f32]],
+        defer: bool,
+        out: &mut Vec<f32>,
+    ) -> Result<Option<Pending>> {
         let rows = inputs.len();
         ensure!(
             rows > 0
@@ -1196,7 +1221,17 @@ impl Stage {
                             .unwrap()
                             .submit_ffn_rows(pair.0, pair.1, inputs)?;
                         self.gpu_ns += start.elapsed().as_nanos();
-                        return Ok(result);
+                        return Ok(Some(result));
+                    }
+                    if self.cuda {
+                        out.resize(x.len(), 0.);
+                        let mut device = self.device.lock().unwrap();
+                        device.gated_down_into(pair.0, pair.1, x, out)?;
+                        self.gpu_ns += start.elapsed().as_nanos();
+                        self.trace
+                            .gpu("gpu_gated_down_host", start, device.take_dispatch());
+                        ensure!(out.iter().all(|v| v.is_finite()), "invalid FFN result");
+                        return Ok(None);
                     }
                     if defer {
                         let result = self
@@ -1205,7 +1240,7 @@ impl Stage {
                             .unwrap()
                             .submit_gated_down(pair.0, pair.1, x)?;
                         self.gpu_ns += start.elapsed().as_nanos();
-                        return Ok(result);
+                        return Ok(Some(result));
                     }
                     let y = self.device.lock().unwrap().gated_down(pair.0, pair.1, x)?;
                     self.gpu_ns += start.elapsed().as_nanos();
@@ -1218,13 +1253,15 @@ impl Stage {
                         y.len() == x.len() && y.iter().all(|v| v.is_finite()),
                         "invalid FFN result"
                     );
-                    return Ok(Pending::Ready(y));
+                    return Ok(Some(Pending::Ready(y)));
                 }
             }
-            let gate = self.project(&names.swiglu, x, width)?;
-            return self
-                .project(&names.down, &gate, x.len())
-                .map(Pending::Ready);
+            let mut gate = std::mem::take(&mut self.swiglu);
+            let result = self
+                .project_into(&names.swiglu, x, width, &mut gate)
+                .and_then(|()| self.project_into(&names.down, &gate, x.len(), out));
+            self.swiglu = gate;
+            return result.map(|()| None);
         }
         if !self.gpu {
             let gate = self.weights.get(&names.gate).context("missing FFN gate")?;
@@ -1270,17 +1307,23 @@ impl Stage {
                 }
                 Ok(())
             });
-            let result = mixed.and_then(|()| self.project(&names.down, &work, x.len()));
+            let result = mixed.and_then(|()| self.project_into(&names.down, &work, x.len(), out));
             self.swiglu = work;
-            return result.map(Pending::Ready);
+            return result.map(|()| None);
         }
-        let mut gate = self.project(&names.gate, x, width)?;
-        let up = self.project(&names.up, x, width)?;
-        for (g, v) in gate.iter_mut().zip(up) {
-            *g = (*g / (1. + (-*g).exp())) * v;
-        }
-        self.project(&names.down, &gate, x.len())
-            .map(Pending::Ready)
+        let mut gate = std::mem::take(&mut self.swiglu);
+        let mut up = std::mem::take(&mut self.ffn_up);
+        let result = (|| -> Result<()> {
+            self.project_into(&names.gate, x, width, &mut gate)?;
+            self.project_into(&names.up, x, width, &mut up)?;
+            for (g, v) in gate.iter_mut().zip(&up) {
+                *g = (*g / (1. + (-*g).exp())) * v;
+            }
+            self.project_into(&names.down, &gate, x.len(), out)
+        })();
+        self.swiglu = gate;
+        self.ffn_up = up;
+        result.map(|()| None)
     }
     pub fn attention(
         &mut self,
@@ -1316,7 +1359,7 @@ impl Stage {
     pub fn attention_batch(
         &mut self,
         l: usize,
-        mut rows: Vec<(&[f32], &mut Cache)>,
+        rows: &mut [(&[f32], &mut Cache)],
     ) -> Result<Pending> {
         let spec = &self.plan.spec;
         let kv = self.plan.local_kv(self.rank);
@@ -1324,9 +1367,9 @@ impl Stage {
             .resident_attention
             .as_ref()
             .context("missing batch attention bindings")?;
-        let mut ops = Vec::with_capacity(rows.len());
-        let mut devices = Vec::with_capacity(rows.len());
-        for (input, cache) in &mut rows {
+        let mut ops = arrayvec::ArrayVec::<_, 4>::new();
+        let mut devices = arrayvec::ArrayVec::<_, 4>::new();
+        for (input, cache) in rows.iter_mut() {
             ensure!(
                 input.len() == spec.dim
                     && cache.cursor < cache.capacity
@@ -1353,6 +1396,8 @@ impl Stage {
             .unwrap()
             .submit_attention_rows(&ops, &mut devices)?;
         self.gpu_ns += start.elapsed().as_nanos();
+        drop(devices);
+        drop(ops);
         for (_, cache) in rows {
             cache.cursor += 1;
         }

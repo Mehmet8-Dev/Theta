@@ -434,6 +434,22 @@ impl MatrixLink {
         choices: Option<Vec<u32>>,
         vocab: u32,
     ) -> Result<Vec<u32>> {
+        let mut rows = [0; 16];
+        ensure!(scopes.len() <= rows.len(), "invalid token window");
+        let rows = &mut rows[..scopes.len()];
+        self.agree_window_into(first, scopes, choices.as_deref(), vocab, rows)
+            .await?;
+        Ok(rows.to_vec())
+    }
+
+    pub async fn agree_window_into(
+        &self,
+        first: u32,
+        scopes: &[[u32; 2]],
+        choices: Option<&[u32]>,
+        vocab: u32,
+        output: &mut [u32],
+    ) -> Result<()> {
         let p = &self.channel.plan;
         ensure!(
             (2..=4).contains(&p.peers.len())
@@ -443,6 +459,7 @@ impl MatrixLink {
                     .iter()
                     .enumerate()
                     .all(|(i, k)| scopes[..i].iter().all(|old| old[0] != k[0]))
+                && output.len() == scopes.len()
                 && (p.rank == 0) == choices.is_some(),
             "invalid token window"
         );
@@ -467,9 +484,8 @@ impl MatrixLink {
                     )?);
                 }
                 self.send_control(peer, 14, &payload[..len]).await?;
-                let ack = self.control_bytes(peer, 15).await?;
-                ensure!(ack.len() == len, "bad window acknowledgement length");
-                for (i, row) in ack.chunks_exact(112).enumerate() {
+                self.control_exact(peer, 15, &mut payload[..len]).await?;
+                for (i, row) in payload[..len].chunks_exact(112).enumerate() {
                     ensure!(
                         row == frame(peer as u32, i, ids[i], true)?,
                         "window acknowledgement mismatch"
@@ -477,26 +493,45 @@ impl MatrixLink {
                 }
                 Ok::<_, anyhow::Error>(())
             };
-            if p.peers.len() == 2 {
-                confirm(1).await?;
-            } else {
-                try_join_all((1..p.peers.len()).map(confirm)).await?;
+            match p.peers.len() {
+                2 => confirm(1).await?,
+                3 => {
+                    tokio::try_join!(confirm(1), confirm(2))?;
+                }
+                _ => {
+                    tokio::try_join!(confirm(1), confirm(2), confirm(3))?;
+                }
             }
-            Ok(ids)
+            output.copy_from_slice(ids);
         } else {
-            let data = self.control_bytes(0, 14).await?;
-            ensure!(data.len() == len, "bad window length");
-            let mut ids = Vec::with_capacity(scopes.len());
             let mut payload = [0; 112 * 16];
-            for (i, row) in data.chunks_exact(112).enumerate() {
+            self.control_exact(0, 14, &mut payload[..len]).await?;
+            for (i, row) in payload[..len].chunks_exact_mut(112).enumerate() {
                 let id = u32::from_be_bytes(row[100..104].try_into()?);
                 ensure!(row == frame(p.rank, i, id, false)?, "token window mismatch");
-                ids.push(id);
-                payload[112 * i..112 * (i + 1)].copy_from_slice(&frame(p.rank, i, id, true)?);
+                output[i] = id;
+                row.copy_from_slice(&frame(p.rank, i, id, true)?);
             }
             self.send_control(0, 15, &payload[..len]).await?;
-            Ok(ids)
         }
+        Ok(())
+    }
+
+    async fn control_exact(&self, peer: usize, tag: u32, payload: &mut [u8]) -> Result<()> {
+        let mut stream = self
+            .peers
+            .get(&peer)
+            .context("unknown peer")?
+            .recv(1)
+            .await?;
+        let mut header = [0; 68];
+        stream.read_exact(&mut header).await?;
+        ensure!(
+            header == self.control_header(peer, tag, peer != 0),
+            "unexpected stage control"
+        );
+        stream.read_exact(payload).await?;
+        stream.end().await
     }
 
     /// The hub proposes one token. Leaves echo it only at their own KV cursor.
@@ -671,12 +706,23 @@ impl MatrixLink {
     }
     pub async fn send(&self, step: u32, shape: [usize; 2], values: &[f32]) -> Result<()> {
         self.check_send(step, shape, values)?;
-        try_join_all(
-            self.peers
-                .iter()
-                .map(|(&peer, conn)| self.send_peer(peer, conn, step, shape, values)),
-        )
-        .await?;
+        let mut peers = self.peers.iter();
+        let send = |(&peer, conn)| self.send_peer(peer, conn, step, shape, values);
+        let first = peers.next();
+        let second = peers.next();
+        let third = peers.next();
+        ensure!(peers.next().is_none(), "oversize broadcast group");
+        if let Some(first) = first {
+            match (second, third) {
+                (Some(b), Some(c)) => {
+                    tokio::try_join!(send(first), send(b), send(c))?;
+                }
+                (Some(b), None) => {
+                    tokio::try_join!(send(first), send(b))?;
+                }
+                _ => send(first).await?,
+            }
+        }
         Ok(())
     }
     /// A pipeline sends one activation to exactly one stage.

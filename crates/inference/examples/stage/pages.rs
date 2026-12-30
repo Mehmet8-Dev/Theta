@@ -35,6 +35,23 @@ impl Pool {
     pub fn trim(&self) {
         self.0.lock().unwrap().free = vec![];
     }
+    pub(super) fn prepare(&self, reserved: usize) -> Result<()> {
+        let mut state = self.0.lock().unwrap();
+        ensure!(
+            reserved <= state.max,
+            "host KV budget exhausted at admission"
+        );
+        let needed = reserved.saturating_sub(state.stats.live as usize + state.free.len());
+        state.free.try_reserve_exact(needed)?;
+        let width = state.width;
+        for _ in 0..needed {
+            state.free.push(Storage {
+                generation: 0,
+                data: vec![0.; 2 * width].into_boxed_slice(),
+            });
+        }
+        Ok(())
+    }
     pub fn write(&self, key: &[f32], value: &[f32]) -> Result<Page> {
         let start = std::time::Instant::now();
         let mut state = self.0.lock().unwrap();

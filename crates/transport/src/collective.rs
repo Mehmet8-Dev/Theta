@@ -209,7 +209,7 @@ pub async fn all_reduce_sum(
     scratch: &mut [f32],
     trace: bool,
 ) -> Result<Completion> {
-    let done = duplex(link, call, &mut local, scratch, trace).await?;
+    let done = duplex(link, call, &mut local, scratch, trace, true).await?;
     let (accepted, sent, received, bytes_at) =
         (done.accepted, done.sent, done.received, done.bytes_at);
     Ok(Completion {
@@ -232,7 +232,7 @@ pub async fn sum_borrowed<'a>(
 ) -> Result<Completion<&'a [f32]>> {
     let plan = link.plan();
     if plan.peers.len() == 2 {
-        return duplex(link, call, local, scratch, trace).await;
+        return duplex(link, call, local, scratch, trace, false).await;
     }
     ensure!(
         (3..=4).contains(&plan.peers.len())
@@ -300,6 +300,7 @@ async fn duplex<'a>(
     local: &'a mut [f32],
     scratch: &mut [f32],
     trace: bool,
+    allow_incremental: bool,
 ) -> Result<Completion<&'a [f32]>> {
     let p = link.plan();
     ensure!(
@@ -313,7 +314,7 @@ async fn duplex<'a>(
     );
     let mut accepted = trace.then(Instant::now);
     let mut bytes_at = trace.then(|| [Instant::now(); 2]);
-    let incremental = link.incremental() && n <= 4096;
+    let incremental = allow_incremental && link.incremental() && n <= 4096;
     let sent = if incremental {
         link.send(call, local, accepted.as_mut()).await?;
         let at = Instant::now();

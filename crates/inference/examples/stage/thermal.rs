@@ -3,7 +3,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, VecDeque},
     fs,
     path::{Path, PathBuf},
     sync::mpsc,
@@ -173,18 +172,19 @@ impl Source {
 #[derive(Default)]
 struct Trend {
     baseline: Option<u64>,
-    recent: VecDeque<u64>,
+    recent: [u64; 5],
+    cursor: usize,
+    recorded: usize,
 }
 impl Trend {
     fn add(&mut self, ns: u64) -> Option<u64> {
-        if self.recent.len() == 5 {
-            self.recent.pop_front();
-        }
-        self.recent.push_back(ns);
-        if self.recent.len() < 5 {
+        self.recent[self.cursor] = ns;
+        self.cursor = (self.cursor + 1) % self.recent.len();
+        self.recorded = (self.recorded + 1).min(self.recent.len());
+        if self.recorded < self.recent.len() {
             return None;
         }
-        let mut sorted: Vec<_> = self.recent.iter().copied().collect();
+        let mut sorted = self.recent;
         sorted.sort_unstable();
         let median = sorted[2].max(1);
         let base = *self.baseline.get_or_insert(median);
@@ -297,7 +297,7 @@ pub struct Monitor {
     last_stamp: Option<u64>,
     latest: Option<(Instant, Reading)>,
     policy: Policy,
-    trends: HashMap<(usize, u32, bool), Trend>,
+    trends: Box<[Trend; 16 * 7 * 2]>,
     ratio: Option<u64>,
     costs: Vec<u64>,
     samples: usize,
@@ -321,7 +321,7 @@ impl Monitor {
                 reason: "normal",
                 ..Default::default()
             },
-            trends: HashMap::new(),
+            trends: Box::new(std::array::from_fn(|_| Trend::default())),
             ratio: None,
             costs: vec![],
             samples: 0,
@@ -330,8 +330,9 @@ impl Monitor {
         monitor.poll();
         monitor
     }
-    pub fn begin(&mut self) {
+    pub fn begin(&mut self, observations: usize) {
         self.costs.clear();
+        self.costs.reserve(observations);
         self.first = None;
         self.samples = 0;
         if self
@@ -376,15 +377,16 @@ impl Monitor {
     }
 
     pub fn observe(&mut self, width: usize, pos: usize, decode: bool, ns: u128) {
-        let cost = (ns / width as u128) as u64;
-        if cost > 0 {
-            let bucket = (pos / 128 + 1).ilog2();
-            self.ratio = self
-                .trends
-                .entry((width, bucket, decode))
-                .or_default()
-                .add(cost);
-            self.costs.push(cost);
+        if (1..=16).contains(&width) && pos < 8192 {
+            let cost = (ns / width as u128) as u64;
+            if cost > 0 {
+                let bucket = (pos / 128 + 1).ilog2() as usize;
+                let index = ((width - 1) * 7 + bucket) * 2 + usize::from(decode);
+                self.ratio = self.trends[index].add(cost);
+                if self.costs.len() < self.costs.capacity() {
+                    self.costs.push(cost);
+                }
+            }
         }
         self.poll();
     }
@@ -505,7 +507,7 @@ mod tests {
         assert_eq!(monitor.ratio, Some(100));
         monitor.observe(1, 200, true, 1000);
         assert_eq!(monitor.ratio, None);
-        monitor.begin();
+        monitor.begin(8);
         for n in 1..=8 {
             monitor.observe(1, 4, true, 10 * n);
         }

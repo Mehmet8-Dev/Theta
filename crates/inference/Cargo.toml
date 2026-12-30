@@ -20,6 +20,7 @@ infer-collectives = { path = "../collectives" }
 infer-transport = { path = "../transport" }
 
 [dev-dependencies]
+arrayvec = "0.7"
 bytemuck = "1"
 futures-util = "0.3"
 infer-protocol.workspace = true

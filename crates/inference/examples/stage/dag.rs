@@ -2,6 +2,7 @@
 //! and owned lane values belong to a window. Wire order is a dependency too.
 use super::{Cache, MatrixLink, Plan, Profile, Sequence, Stage, Work, math::Phase, trace::Trace};
 use anyhow::{Context, Result, ensure};
+use arrayvec::ArrayVec;
 use futures_util::task::AtomicWaker;
 use infer_backend::{
     Pending,
@@ -573,7 +574,7 @@ pub(super) struct ResidentRow {
     pub(super) caches: Vec<Cache>,
 }
 struct Resident {
-    rows: Vec<ResidentRow>,
+    rows: ArrayVec<ResidentRow, 4>,
     input: Option<Box<dyn infer_backend::DecoderInput>>,
     predict: bool,
     pending: Option<infer_backend::DecoderOutput>,
@@ -758,9 +759,9 @@ struct Lane {
 #[derive(Default)]
 struct Output {
     sample: Option<Sample>,
-    resident: Option<Box<Resident>>,
+    resident: Option<Resident>,
     lane: Lane,
-    batch: Vec<(usize, Lane)>,
+    batch: ArrayVec<(usize, Lane), 3>,
     projection: Option<Pending>,
     timing: Profile,
     gpu_ns: u128,
@@ -804,7 +805,7 @@ impl Output {
                     Phase::Attention(l) if rows > 1 => {
                         self.timing.attention_batches = 1;
                         self.timing.attention_rows = rows as u64;
-                        let inputs = std::iter::once(data)
+                        let mut inputs = std::iter::once(data)
                             .chain(self.batch.iter_mut().map(|(_, lane)| lane))
                             .map(|lane| {
                                 Ok((
@@ -812,8 +813,8 @@ impl Output {
                                     lane.cache.as_mut().context("missing batch KV")?,
                                 ))
                             })
-                            .collect::<Result<Vec<_>>>()?;
-                        Some(stage.attention_batch(l, inputs)?)
+                            .collect::<Result<ArrayVec<_, 4>>>()?;
+                        Some(stage.attention_batch(l, &mut inputs)?)
                     }
                     Phase::Attention(l) => {
                         let result = stage.attention_projection_into(
@@ -837,7 +838,10 @@ impl Output {
                         for (slot, (_, lane)) in inputs[1..].iter_mut().zip(&self.batch) {
                             *slot = &lane.part;
                         }
-                        Some(stage.ffn_rows(l, &inputs[..rows], true)?)
+                        let result =
+                            stage.ffn_rows_into(l, &inputs[..rows], true, &mut data.projected)?;
+                        data.host_projection = result.is_none();
+                        result
                     }
                 };
                 self.timing.scheduled = rows as u64;
@@ -1249,6 +1253,9 @@ impl Stage {
                 .unwrap_or(0);
             self.schedule.pending.reserve(max_nodes);
             self.schedule.ready.reserve(16);
+            self.projection_rows[..4]
+                .iter_mut()
+                .for_each(|row| row.reserve(self.plan.spec.dim));
             self.norm_rows[..4]
                 .iter_mut()
                 .for_each(|r| r.reserve(self.plan.spec.dim));
@@ -1407,7 +1414,7 @@ impl Stage {
             &self.graphs[width - 1]
         };
         let span = width.div_ceil(depth);
-        let mut batches: [Option<Box<Resident>>; 4] = Default::default();
+        let mut batches: [Option<Resident>; 4] = Default::default();
         if resident {
             if width > span {
                 timing.pipeline_rounds += 1;
@@ -1431,13 +1438,13 @@ impl Stage {
                         }
                     })
                     .collect();
-                batches[index] = Some(Box::new(Resident {
+                batches[index] = Some(Resident {
                     rows,
                     input: None,
                     predict: chunk.iter().all(|w| w.predict),
                     pending: None,
                     result: None,
-                }));
+                });
             }
         }
         let window = Window {
@@ -1475,7 +1482,7 @@ impl Stage {
         // A join spans the entire window. Never wait on a later token
         // that depends on this phase's own KV write.
         let independent = !shared.iter().any(|&v| v);
-        let mut waiting = Vec::with_capacity(width);
+        let mut waiting = ArrayVec::<_, 3>::new();
         let mut waiting_layer = None;
         while run.left != 0 {
             while let Some(id) = run.take() {
@@ -1569,7 +1576,7 @@ impl Stage {
                     ),
                     _ => unreachable!(),
                 };
-                let indices: Vec<_> = if let Some(batch) = &out.resident {
+                let indices: ArrayVec<_, 4> = if let Some(batch) = &out.resident {
                     (node.lane..node.lane + batch.rows.len()).collect()
                 } else {
                     std::iter::once(node.lane)
