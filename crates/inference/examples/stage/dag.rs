@@ -1598,7 +1598,7 @@ impl Stage {
             rank: self.rank,
             peers: self.plan.weights.len(),
             direct: self.plan.direct && self.plan.weights.len() >= 3,
-            rdma_direct: self.plan.rdma_direct,
+            rdma_direct: self.plan.rdma_direct && !self.plan.sequence_dma(),
             dim: self.plan.spec.dim,
             tick,
             phases: graph.phases,

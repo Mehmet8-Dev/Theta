@@ -1,7 +1,11 @@
 //! Two tensor ranks, contiguous token-row ownership between projections.
 use super::{Cache, MatrixLink, Profile, Stage, Work, math::Phase};
 use anyhow::{Context, Result, ensure};
-use infer_backend::{Pending, ProjectionValues, ReductionRow, SequenceResidual, SequenceState};
+use infer_backend::{
+    DecoderInput, DecoderRead, MappedProjection, Pending, ProjectionValues, ReductionRow,
+    SequenceResidual, SequenceState,
+};
+use infer_transport::EncodedSequence;
 use infer_transport::collective::{
     Call, sequence_all_gather, sequence_extent, sequence_reduce_scatter,
 };
@@ -42,6 +46,10 @@ impl Stage {
             timing.sequence_parallel_rows += work.len() as u64;
             return Ok(());
         }
+        ensure!(
+            !link.sequence_dma(),
+            "direct DMA requires a resident sequence window"
+        );
         let mut normalized = vec![0.; work.len() * width];
         let mut partial = normalized.clone();
         let mut scratch = vec![0.; owned.len()];
@@ -285,7 +293,7 @@ impl Stage {
             .sequence_int8_pack(rows, owned, residual)?;
         timing.compute += start.elapsed().as_nanos();
         let start = Instant::now();
-        let send = async {
+        let packed = async {
             let (wire, state) = packing.await?;
             let wire = wire.into_bytes();
             let tag = u32::from_le_bytes(wire[..4].try_into()?);
@@ -294,22 +302,33 @@ impl Stage {
                 7 => outgoing + 4,
                 _ => anyhow::bail!("invalid GPU sequence packet"),
             };
-            link.send_encoded(
-                peer,
-                call.sequence,
-                outgoing,
-                tag as u8,
-                wire.slice(4..4 + bytes),
-            )
-            .await?;
-            Ok::<_, anyhow::Error>(state)
+            Ok::<_, anyhow::Error>((wire.slice(4..4 + bytes), tag as u8, state))
         };
-        let receive = async {
+        let (state, tag) = {
             let mut target = remote.write();
-            link.receive_encoded(peer, call.sequence, target.as_mut().as_mut())
-                .await
+            let target = target.as_mut().as_mut();
+            if link.sequence_dma() {
+                let (wire, tag, state) = packed.await?;
+                let packet = EncodedSequence {
+                    values: outgoing,
+                    tag,
+                    bytes: &wire,
+                };
+                let tag = link
+                    .exchange_sequence_dma(peer, call.sequence, packet, target, false)
+                    .await?;
+                timing.sequence_parallel_dma_exchanges += 1;
+                (state, tag)
+            } else {
+                let send = async {
+                    let (wire, tag, state) = packed.await?;
+                    link.send_encoded(peer, call.sequence, outgoing, tag, wire)
+                        .await?;
+                    Ok::<_, anyhow::Error>(state)
+                };
+                tokio::try_join!(send, link.receive_encoded(peer, call.sequence, target))?
+            }
         };
-        let (state, tag) = tokio::try_join!(send, receive)?;
         timing.network += start.elapsed().as_nanos();
         let start = Instant::now();
         let pending = self
@@ -373,55 +392,31 @@ impl Stage {
         }
         if work.iter().any(|item| item.predict) {
             let owned = sequence_extent(call.shape, self.rank);
-            let peer = 1 - self.rank;
-            let remote = sequence_extent(call.shape, peer);
-            let mut incoming = vec![0.; remote.len()];
-            let output = self
-                .device
-                .lock()
-                .unwrap()
-                .sequence_export(residual.context("missing final residual")?)?;
-            let start = Instant::now();
-            let send = async {
-                let local = output.await?;
-                let view = local.read();
-                let values = view.as_ref().as_ref();
-                ensure!(values.len() == owned.len(), "invalid final residual");
-                link.send_encoded_borrowed(
-                    peer,
-                    call.sequence,
-                    values.len(),
-                    2,
-                    bytemuck::cast_slice(values),
-                )
+            let remote = sequence_extent(call.shape, 1 - self.rank);
+            let (output, mut incoming) = {
+                let mut device = self.device.lock().unwrap();
+                let output = device.sequence_export(residual.context("missing final residual")?)?;
+                (output, device.sequence_receive_slot(remote.len())?)
+            };
+            let local = self
+                .exchange_fp32_gather(link, call, output, incoming.as_mut(), timing)
                 .await?;
-                for (index, item) in work.iter_mut().enumerate() {
-                    let at = index * call.shape[1];
-                    if item.predict && owned.contains(&at) {
-                        item.activation.extend_from_slice(
-                            &values[at - owned.start..at - owned.start + call.shape[1]],
-                        );
-                    }
-                }
-                Ok::<_, anyhow::Error>(())
-            };
-            let receive = async {
-                let tag = link
-                    .receive_encoded(peer, call.sequence, &mut incoming)
-                    .await?;
-                ensure!(tag == 2, "final sequence gather requires FP32");
-                Ok::<_, anyhow::Error>(())
-            };
-            tokio::try_join!(send, receive)?;
+            let local_view = local.read();
+            let mut incoming_view = incoming.write();
+            let local_values = local_view.as_ref().as_ref();
+            let incoming_values = incoming_view.as_mut().as_mut();
             for (index, item) in work.iter_mut().enumerate() {
-                let at = index * call.shape[1];
-                if item.predict && remote.contains(&at) {
-                    item.activation.extend_from_slice(
-                        &incoming[at - remote.start..at - remote.start + call.shape[1]],
-                    );
+                if item.predict {
+                    let at = index * call.shape[1];
+                    let (values, start) = if owned.contains(&at) {
+                        (local_values, at - owned.start)
+                    } else {
+                        (&*incoming_values, at - remote.start)
+                    };
+                    item.activation
+                        .extend_from_slice(&values[start..start + call.shape[1]]);
                 }
             }
-            timing.network += start.elapsed().as_nanos();
         }
         Ok(())
     }
@@ -446,42 +441,72 @@ impl Stage {
             incoming,
         )?;
         timing.compute += start.elapsed().as_nanos();
-        let start = Instant::now();
-        let send = async {
-            let local = norm.await?;
-            {
-                let view = local.read();
-                let values = view.as_ref().as_ref();
-                ensure!(
-                    values.len() == initial.len(),
-                    "invalid sequence RMSNorm output"
-                );
-                link.send_encoded_borrowed(
-                    peer,
-                    call.sequence,
-                    values.len(),
-                    2,
-                    bytemuck::cast_slice(values),
-                )
-                .await?;
-            }
-            Ok::<_, anyhow::Error>(local)
-        };
-        let receive = async {
-            let mut view = remote.write();
-            let tag = link
-                .receive_encoded(peer, call.sequence, view.as_mut().as_mut())
-                .await?;
-            ensure!(tag == 2, "sequence all-gather requires FP32");
-            Ok::<_, anyhow::Error>(())
-        };
-        let (local, ()) = tokio::try_join!(send, receive)?;
-        timing.network += start.elapsed().as_nanos();
+        let local = self
+            .exchange_fp32_gather(link, call, norm, remote.as_mut(), timing)
+            .await?;
         timing.sequence_parallel_gpu_gathers += 1;
         self.device
             .lock()
             .unwrap()
             .sequence_gathered(local, remote, self.rank == 0)
+    }
+
+    async fn exchange_fp32_gather(
+        &self,
+        link: &MatrixLink,
+        call: Call,
+        outgoing: MappedProjection,
+        remote: &mut dyn DecoderInput,
+        timing: &mut Profile,
+    ) -> Result<Box<dyn DecoderRead>> {
+        let peer = 1 - self.rank;
+        let start = Instant::now();
+        let n = sequence_extent(call.shape, self.rank).len();
+        let mut target = remote.write();
+        let target = target.as_mut().as_mut();
+        let local = if link.sequence_dma() {
+            let local = outgoing.await?;
+            {
+                let view = local.read();
+                let values = view.as_ref().as_ref();
+                ensure!(values.len() == n, "invalid sequence gather extent");
+                let packet = EncodedSequence {
+                    values: n,
+                    tag: 2,
+                    bytes: bytemuck::cast_slice(values),
+                };
+                link.exchange_sequence_dma(peer, call.sequence, packet, target, true)
+                    .await?;
+            }
+            timing.sequence_parallel_dma_exchanges += 1;
+            local
+        } else {
+            let send = async {
+                let local = outgoing.await?;
+                {
+                    let view = local.read();
+                    let values = view.as_ref().as_ref();
+                    ensure!(values.len() == n, "invalid sequence gather extent");
+                    link.send_encoded_borrowed(
+                        peer,
+                        call.sequence,
+                        n,
+                        2,
+                        bytemuck::cast_slice(values),
+                    )
+                    .await?;
+                }
+                Ok::<_, anyhow::Error>(local)
+            };
+            let receive = async {
+                let tag = link.receive_encoded(peer, call.sequence, target).await?;
+                ensure!(tag == 2, "sequence all-gather requires FP32");
+                Ok::<_, anyhow::Error>(())
+            };
+            tokio::try_join!(send, receive)?.0
+        };
+        timing.network += start.elapsed().as_nanos();
+        Ok(local)
     }
 }
 

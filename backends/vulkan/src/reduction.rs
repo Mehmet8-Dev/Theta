@@ -89,6 +89,7 @@ impl Reduction {
             source: wgpu::ShaderSource::Wgsl(
                 concat!(
                     include_str!("packed.wgsl"),
+                    "\nfn activation_at(i:u32) -> f32 { return x[i]; }\n",
                     r#"
                 @group(0) @binding(4) var<storage,read_write> wire: array<f32>;
                 fn publish(i:u32,v:f32) { y[i]=v; wire[i]=v; }

@@ -277,8 +277,9 @@ class Adaptive:
             self.setup_ns = monotonic_ns()-started
             if rdma_recovery:
                 row["recovery"].update(
-                    previous_transport=("tb-rdma-direct" if rdma_direct
-                                        else "tb-rdma-staged"), transport="tcp-mtls",
+                    previous_transport=("tb-rdma-sequence" if rdma_direct and getattr(self.args, "sequence_parallel", False)
+                                        else "tb-rdma-direct" if rdma_direct else "tb-rdma-staged"),
+                    transport="tcp-mtls",
                 )
             return row
         raise ConnectionError("Transport recovery exhausted without a safe placement") from last

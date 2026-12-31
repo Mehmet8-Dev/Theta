@@ -130,6 +130,7 @@ fn open_compute(index: usize, backend: wgpu::Backends, kind: &str) -> Result<Box
         source: wgpu::ShaderSource::Wgsl(
             concat!(
                 include_str!("packed.wgsl"),
+                "\nfn activation_at(i:u32) -> f32 { return x[i]; }\n",
                 include_str!("dense_gate.wgsl"),
                 "\nfn publish(i:u32,v:f32) { y[i]=v; }"
             )
@@ -388,6 +389,15 @@ impl Backend for Vulkan {
             .context("missing sequence codec")?
             .normalize(self, host, resident, scale, eps, incoming)
     }
+    fn sequence_receive_slot(
+        &mut self,
+        incoming: usize,
+    ) -> Result<Box<dyn infer_backend::DecoderInput>> {
+        self.sequence
+            .as_ref()
+            .context("missing sequence codec")?
+            .receive_slot(self, incoming)
+    }
     fn sequence_gathered(
         &mut self,
         local: Box<dyn infer_backend::DecoderRead>,
@@ -428,7 +438,7 @@ impl Backend for Vulkan {
             (2..=self.batch_limit(gate, down)).contains(&rows),
             "invalid resident FFN row count"
         );
-        let (k, n, kind, gated, group) = &self.weights[gate];
+        let (k, n, kind, gated, _) = &self.weights[gate];
         let (width, out, _, other, _) = &self.weights[down];
         anyhow::ensure!(
             *gated && !other && k == out && n == width && *k == gathered.width,
@@ -437,13 +447,19 @@ impl Backend for Vulkan {
         let next = self.downstream[down]
             .as_ref()
             .context("missing resident FFN output")?;
+        let args = [*n as u32, 1, *k as u32, *kind];
+        let (pipeline, group, groups) = self
+            .sequence
+            .as_ref()
+            .context("missing sequence codec")?
+            .ffn_input(self, gathered, gate, args);
         self.execute_rows(
             &[],
-            group,
-            [*n as u32, 1, *k as u32, *kind],
+            &group,
+            args,
             Some(Tail::Down(next, rows as u32, down)),
             true,
-            Some(gathered),
+            Some((pipeline, groups)),
         )
     }
     fn reduction_input(&mut self) -> Result<Box<dyn infer_backend::DecoderInput>> {
@@ -867,7 +883,7 @@ impl Vulkan {
         args: [u32; 4],
         next: Option<Tail<'_>>,
         defer: bool,
-        gathered: Option<&sequence::Gathered>,
+        gathered: Option<(&wgpu::ComputePipeline, usize)>,
     ) -> Result<Pending> {
         let batch = match next {
             Some(Tail::Down(_, rows, _)) => rows,
@@ -904,12 +920,10 @@ impl Vulkan {
             }),
         };
         let mut encoder = d.create_command_encoder(&Default::default());
-        if let Some(input) = gathered {
-            input.copy_to(self, &mut encoder, 0..batch as usize)?;
-        }
         {
             let mut pass = encoder.begin_compute_pass(&pass_desc(true, next.is_none()));
-            let (pipe, groups) = self.projection_rows(args[3], batch as usize);
+            let (pipe, groups) =
+                gathered.unwrap_or_else(|| self.projection_rows(args[3], batch as usize));
             let row_kernel = args[3] >= 6 || next.is_some();
             pass.set_pipeline(if row_kernel { pipe } else { &self.pipeline });
             pass.set_bind_group(0, group, &[]);

@@ -77,7 +77,7 @@ fn packed_rows(@builtin(workgroup_id) group:vec3<u32>, @builtin(local_invocation
         let blocks=k/256u;
         for(var j=0u;j<blocks;j++) {
             let i=input_start+j*256u+lane;
-            let inputs=vec4<f32>(x[i],x[i+64u],x[i+128u],x[i+192u]);
+            let inputs=vec4<f32>(activation_at(i),activation_at(i+64u),activation_at(i+128u),activation_at(i+192u));
             total.x=accumulate(total.x,inputs,kblock(row*blocks+j,lane));
             if (shape.y&1u)!=0u {
                 total.y=accumulate(total.y,inputs,kblock((row+shape.x)*blocks+j,lane));
@@ -85,8 +85,8 @@ fn packed_rows(@builtin(workgroup_id) group:vec3<u32>, @builtin(local_invocation
         }
     } else {
     for(var i=lane;i<k;i+=64u) {
-        total.x+=x[input_start+i]*weight(row*k+i);
-        if (shape.y&1u)!=0u {total.y+=x[input_start+i]*weight((row+shape.x)*k+i);}
+        total.x+=activation_at(input_start+i)*weight(row*k+i);
+        if (shape.y&1u)!=0u {total.y+=activation_at(input_start+i)*weight((row+shape.x)*k+i);}
     }
     }
     publish_sum(group.y,row,lane,total);
@@ -96,7 +96,7 @@ fn packed_rows(@builtin(workgroup_id) group:vec3<u32>, @builtin(local_invocation
 // trees. Pair adjacent output rows in the batch, never adjacent KV positions.
 var<workgroup> paired: array<vec4<f32>,64>;
 fn row_inputs(i:u32)->vec4<f32> {
-    return vec4<f32>(x[i],x[i+64u],x[i+128u],x[i+192u]);
+    return vec4<f32>(activation_at(i),activation_at(i+64u),activation_at(i+128u),activation_at(i+192u));
 }
 fn store_pair(batch:u32,row:u32,v:vec2<f32>) {
     let gated=(shape.y&1u)!=0u;
@@ -157,7 +157,7 @@ fn packed_q4(@builtin(workgroup_id) group:vec3<u32>, @builtin(local_invocation_i
     var total=vec2<f32>(0.);
     for(var j=0u;j<blocks;j++) {
         let i=j*256u+lane*4u;
-        let a=vec4<f32>(x[i],x[i+1u],x[i+2u],x[i+3u]);
+        let a=vec4<f32>(activation_at(i),activation_at(i+1u),activation_at(i+2u),activation_at(i+3u));
         total.x+=dot(a,q4_word(row*blocks+j,lane));
         if (shape.y&1u)!=0u {
             total.y+=dot(a,q4_word((row+shape.x)*blocks+j,lane));
@@ -196,7 +196,7 @@ fn packed_q6(@builtin(workgroup_id) group:vec3<u32>, @builtin(local_invocation_i
     var total=vec2<f32>(0.);
     for(var j=0u;j<blocks;j++) {
         let i=j*256u+lane*4u;
-        let a=vec4<f32>(x[i],x[i+1u],x[i+2u],x[i+3u]);
+        let a=vec4<f32>(activation_at(i),activation_at(i+1u),activation_at(i+2u),activation_at(i+3u));
         total.x+=dot(a,q6_word(row*blocks+j,lane));
         if (shape.y&1u)!=0u {
             total.y+=dot(a,q6_word((row+shape.x)*blocks+j,lane));

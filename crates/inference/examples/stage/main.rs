@@ -173,6 +173,7 @@ struct Profile {
     sequence_parallel_ffn_batches: u64,
     sequence_parallel_int8_attention: u64,
     sequence_parallel_gpu_gathers: u64,
+    sequence_parallel_dma_exchanges: u64,
     sequence_parallel_gpu_residual_merges: u64,
     sequence_parallel_int8_ffn: u64,
     sequence_parallel_ffn_batched_rows: u64,
@@ -1197,7 +1198,7 @@ impl Stage {
             if let (Some(start), Some(end)) = (rdma_before, link.rdma_bytes()) {
                 report["rdma_bytes"] = json!([end[0] - start[0], end[1] - start[1]]);
                 report["data_transport"] = json!(link.data_transport());
-                if self.plan.rdma_direct {
+                if self.plan.rdma_direct && !self.plan.sequence_parallel {
                     let (_, directions) = link
                         .rdma_observations()
                         .next()
@@ -1267,6 +1268,7 @@ impl Stage {
         report["sequence_parallel_rows"] = json!(timing.sequence_parallel_rows);
         report["sequence_parallel_gpu_projections"] =
             json!(timing.sequence_parallel_gpu_projections);
+        report["sequence_parallel_dma_exchanges"] = json!(timing.sequence_parallel_dma_exchanges);
         report["sequence_parallel_gpu_gathers"] = json!(timing.sequence_parallel_gpu_gathers);
         report["sequence_parallel_gpu_residual_merges"] =
             json!(timing.sequence_parallel_gpu_residual_merges);
@@ -1435,7 +1437,7 @@ async fn main() -> Result<()> {
             "no Thunderbolt ports assigned to rank {rank}"
         );
         for (peer, port) in links {
-            infer_transport::admit_thunderbolt_port(port, plan.spec.dim * 4, plan.rdma_direct)
+            infer_transport::admit_thunderbolt_port(port, plan.activation_capacity())
                 .with_context(|| format!("Thunderbolt rank {rank} to rank {peer} on {port}"))?;
         }
         return Ok(());
@@ -1448,6 +1450,10 @@ async fn main() -> Result<()> {
         fs::File::open(dir.join(format!("{rank}.bin")))?,
         a[5].parse()?,
     )?;
+    ensure!(
+        !stage.plan.sequence_dma() || stage.sequence_resident_window(2),
+        "sequence DMA requires resident Metal attention and FFN on both ranks"
+    );
     stage.prepare_compute()?;
     let mut monitor = thermal::Monitor::new(&stage.name(), stage.plan.thermal);
     let pem = if n > 1 {
@@ -1465,8 +1471,7 @@ async fn main() -> Result<()> {
             peers: (1..=n)
                 .map(|i| NodeId::try_from(&[i as u8; 16][..]))
                 .collect::<Result<_, _>>()?,
-            payload_bytes: (stage.plan.spec.dim * if stage.plan.sequence_parallel { 16 } else { 4 })
-                as u64,
+            payload_bytes: stage.plan.activation_capacity() as u64,
             timeout_ms: 30000,
         };
         let pool = Pool::new(infer_transport::required(&tp)?);
@@ -1607,8 +1612,12 @@ async fn main() -> Result<()> {
         let link = link.as_mut().context("missing Thunderbolt control link")?;
         tokio::time::timeout(Duration::from_secs(30), async {
             for (peer, port) in rdma_links {
-                link.enable_thunderbolt(peer, port, stage.plan.rdma_direct)
-                    .await?;
+                if stage.plan.sequence_dma() {
+                    link.enable_sequence_dma(peer, port).await?;
+                } else {
+                    link.enable_thunderbolt(peer, port, stage.plan.rdma_direct)
+                        .await?;
+                }
             }
             Ok::<_, anyhow::Error>(())
         })
@@ -1712,6 +1721,7 @@ async fn main() -> Result<()> {
         );
         ensure!(
             !stage.plan.rdma_direct
+                || stage.plan.sequence_dma()
                 || (req.window == 1
                     && req.pipeline_depth == 1
                     && req.batch.is_empty()
@@ -1719,6 +1729,11 @@ async fn main() -> Result<()> {
                     && !req.speculate
                     && req.trace_position.is_none()),
             "direct RDMA requires one untraced sequence and window 1"
+        );
+        ensure!(
+            !stage.plan.sequence_dma()
+                || (req.window > 1 && req.prefill_chunk != Some(1) && req.input.len() > 1),
+            "sequence DMA requires a prefill window with at least two prompt tokens"
         );
         ensure!(
             stage.plan.collective.is_none() || req.window == 1,

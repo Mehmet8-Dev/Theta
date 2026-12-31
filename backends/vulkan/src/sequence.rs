@@ -19,7 +19,9 @@ pub(super) struct Codec {
     pack: ComputePipeline,
     merge: ComputePipeline,
     normalize: ComputePipeline,
+    ffn_input: [ComputePipeline; 2],
     gather: Ring,
+    dma_tx: Option<Ring>,
     slots: Ring,
 }
 
@@ -36,34 +38,20 @@ impl Gathered {
             .sum()
     }
 
-    pub fn copy_to(
-        &self,
-        gpu: &Vulkan,
-        encoder: &mut wgpu::CommandEncoder,
-        rows: Range<usize>,
-    ) -> Result<()> {
-        ensure!(
-            rows.start < rows.end && rows.end <= self.rows(),
-            "invalid gathered projection range"
-        );
+    pub fn row(&self, row: usize) -> Result<wgpu::BufferBinding<'_>> {
         let stride = (self.width * 4) as u64;
-        let mut start = 0;
-        for slot in &self.slots {
-            let end = start + slot.bytes as usize / stride as usize;
-            let first = start.max(rows.start);
-            let last = end.min(rows.end);
-            if first < last {
-                encoder.copy_buffer_to_buffer(
-                    &slot.buffer,
-                    (first - start) as u64 * stride,
-                    &gpu.x,
-                    (first - rows.start) as u64 * stride,
-                    (last - first) as u64 * stride,
-                );
-            }
-            start = end;
-        }
-        Ok(())
+        let first_rows = self.slots[0].bytes / stride;
+        ensure!(row < self.rows(), "invalid gathered projection row");
+        let (slot, index) = if (row as u64) < first_rows {
+            (&self.slots[0], row as u64)
+        } else {
+            (&self.slots[1], row as u64 - first_rows)
+        };
+        Ok(wgpu::BufferBinding {
+            buffer: &slot.buffer,
+            offset: index * stride,
+            size: wgpu::BufferSize::new(stride),
+        })
     }
 }
 
@@ -101,21 +89,102 @@ impl Codec {
         let pack = pipeline("pack");
         let merge = pipeline("merge");
         let normalize = pipeline("normalize");
-        let gather = Ring::new(device, (width * 8) as u64, true);
-        let slots = Ring::new(device, (width * 8) as u64, true);
+        let ffn = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Theta gathered FFN input"),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(
+                    include_str!("packed.wgsl"),
+                    r#"
+                @group(0) @binding(4) var<storage,read> second: array<f32>;
+                fn activation_at(i:u32) -> f32 {
+                    let split = arrayLength(&x);
+                    if i < split { return x[i]; }
+                    return second[i - split];
+                }
+                fn publish(i:u32,v:f32) { y[i]=v; }
+                "#
+                )
+                .into(),
+            ),
+        });
+        let ffn_input = ["packed_rows", "packed_pairs"].map(|entry| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: None,
+                module: &ffn,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        });
+        let rings = (|| {
+            let capacity = (width * 8) as u64;
+            if gpu.shared_rdma {
+                Ok::<_, anyhow::Error>((
+                    Ring::metal_shared(device, capacity)?,
+                    Ring::metal_shared(device, capacity)?,
+                    Some(Ring::metal_shared(device, capacity + 4)?),
+                ))
+            } else {
+                Ok((
+                    Ring::new(device, capacity, true),
+                    Ring::new(device, capacity, true),
+                    None,
+                ))
+            }
+        })();
         let validation = pollster::block_on(device.pop_error_scope());
         let memory = pollster::block_on(device.pop_error_scope());
         if let Some(error) = validation.or(memory) {
             return Err(error.into());
         }
+        let (gather, slots, dma_tx) = rings?;
         Ok(Some(Self {
             width,
             pack,
             merge,
             normalize,
+            ffn_input,
             gather,
             slots,
+            dma_tx,
         }))
+    }
+
+    pub(super) fn ffn_input<'a>(
+        &'a self,
+        gpu: &Vulkan,
+        input: &Gathered,
+        gate: usize,
+        args: [u32; 4],
+    ) -> (&'a ComputePipeline, BindGroup, usize) {
+        let rows = input.rows();
+        let paired = matches!(rows, 2 | 4) && matches!(args[3], 12 | 14);
+        let kernel = &self.ffn_input[usize::from(paired)];
+        let config = gpu
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("sequence gate parameters"),
+                contents: bytemuck::cast_slice(&args),
+                usage: Usage::UNIFORM,
+            });
+        let entries = [
+            wgpu::BindingResource::Buffer(slot_binding(&input.slots[0])),
+            gpu.resident[gate].as_entire_binding(),
+            gpu.y.as_entire_binding(),
+            config.as_entire_binding(),
+            wgpu::BindingResource::Buffer(slot_binding(&input.slots[1])),
+        ];
+        let entries = std::array::from_fn::<_, 5, _>(|binding| wgpu::BindGroupEntry {
+            binding: binding as u32,
+            resource: entries[binding].clone(),
+        });
+        let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("gathered FFN inputs"),
+            layout: &kernel.get_bind_group_layout(0),
+            entries: &entries,
+        });
+        (kernel, group, if paired { rows / 2 } else { rows })
     }
 
     pub fn normalize(
@@ -200,6 +269,16 @@ impl Codec {
         Ok(*slot)
     }
 
+    pub fn receive_slot(&self, gpu: &Vulkan, incoming: usize) -> Result<Box<dyn DecoderInput>> {
+        ensure!(
+            incoming == self.width || incoming == 2 * self.width,
+            "invalid sequence gather extent"
+        );
+        let mut slot = self.gather.reserve((incoming * 4) as u64)?;
+        slot.map_write(gpu)?;
+        Ok(Box::new(slot))
+    }
+
     pub fn gathered(
         &self,
         local: Box<dyn DecoderRead>,
@@ -269,9 +348,12 @@ impl Codec {
         } else {
             0..owned.start
         };
-        let tx = gpu
-            .completion()?
-            .output_slot(gpu, ((1 + outgoing.len()) * 4) as u64)?;
+        let wire_bytes = ((1 + outgoing.len()) * 4) as u64;
+        let tx = if let Some(ring) = &self.dma_tx {
+            ring.reserve(wire_bytes)?
+        } else {
+            gpu.completion()?.output_slot(gpu, wire_bytes)?
+        };
         let local = gpu
             .reduction
             .as_ref()
@@ -416,4 +498,12 @@ fn bind(
         layout: &pipeline.get_bind_group_layout(0),
         entries: &entries,
     })
+}
+
+fn slot_binding(slot: &Slot) -> wgpu::BufferBinding<'_> {
+    wgpu::BufferBinding {
+        buffer: &slot.buffer,
+        offset: 0,
+        size: wgpu::BufferSize::new(slot.bytes),
+    }
 }

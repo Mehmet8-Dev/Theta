@@ -21,6 +21,13 @@ pub struct MatrixLink {
     channel: Channel,
     peers: BTreeMap<usize, Connection>,
     rdma: BTreeMap<usize, super::rdma::Lane>,
+    sequence_dma: bool,
+}
+
+pub struct EncodedSequence<'a> {
+    pub values: usize,
+    pub tag: u8,
+    pub bytes: &'a [u8],
 }
 
 /// Transport observations for one directed peer connection.
@@ -57,6 +64,7 @@ impl Channel {
             }),
             relay: Default::default(),
             rdma: BTreeMap::new(),
+            sequence_dma: false,
             mode: Mode::Full,
             stats: Default::default(),
             block: CHUNK,
@@ -169,20 +177,38 @@ impl MatrixLink {
         port: &str,
         direct: bool,
     ) -> Result<()> {
+        self.enable_rdma(peer, port, direct, false).await
+    }
+
+    pub async fn enable_sequence_dma(&mut self, peer: usize, port: &str) -> Result<()> {
+        self.enable_rdma(peer, port, true, true).await
+    }
+
+    async fn enable_rdma(
+        &mut self,
+        peer: usize,
+        port: &str,
+        direct: bool,
+        sequence: bool,
+    ) -> Result<()> {
         let plan = self.transfer_plan();
         ensure!(
             (!direct || plan.peers.len() == 2)
-                && !self.compact()
+                && (if sequence {
+                    self.mode == Mode::Int8
+                } else {
+                    !self.compact()
+                })
                 && self.peers.contains_key(&peer)
                 && !self.rdma.contains_key(&peer),
-            "Thunderbolt RDMA requires an authenticated peer and FP32 activation"
+            "Thunderbolt RDMA requires an authenticated peer and matching activation mode"
         );
         let timeout = std::time::Duration::from_millis(u64::from(plan.timeout_ms));
         let capacity = super::rdma::capacity(plan.payload_bytes as usize)?;
         let (lane, local) = super::rdma::Lane::open(port, capacity, timeout, direct)?;
         let mut offer = [0; 38];
         offer[..32].copy_from_slice(&local);
-        offer[32] = u8::from(direct);
+        offer[32] = if sequence { 2 } else { u8::from(direct) };
         offer[33] = super::rdma::WIRE_VERSION;
         offer[34..].copy_from_slice(&u32::try_from(capacity)?.to_be_bytes());
         self.send_control(peer, super::rdma::HELLO_TAG, &offer)
@@ -213,11 +239,19 @@ impl MatrixLink {
             receive.receive(&mut [], &mut received),
         )?;
         ensure!(received == expected, "Thunderbolt peer probe did not match");
+        self.sequence_dma = sequence;
         self.rdma.insert(peer, lane);
         Ok(())
     }
 
+    pub fn sequence_dma(&self) -> bool {
+        self.sequence_dma
+    }
+
     pub fn data_transport(&self) -> &'static str {
+        if self.sequence_dma {
+            return "tb-rdma-sequence";
+        }
         match self.rdma.values().next() {
             Some(lane) if lane.direct => "tb-rdma-direct",
             Some(_) => "tb-rdma-staged",
@@ -249,6 +283,9 @@ impl MatrixLink {
 
     fn rdma_for(&self, peer: usize, step: u32, outgoing: bool) -> Option<&super::rdma::Lane> {
         let lane = self.rdma.get(&peer)?;
+        if self.sequence_dma {
+            return None;
+        }
         if !lane.direct || (step % 16 == 3 && (self.channel.plan.rank == 0) == outgoing) {
             Some(lane)
         } else {
@@ -405,6 +442,86 @@ impl MatrixLink {
         self.stats.record(tag, width, len);
         Ok(())
     }
+    /// Exchange both directions in the ordered control lane before posting
+    /// payload DMA. Credits attest that the peer's registered RX is posted.
+    pub async fn exchange_sequence_dma(
+        &self,
+        peer: usize,
+        step: u32,
+        packet: EncodedSequence<'_>,
+        target: &mut [f32],
+        fp32: bool,
+    ) -> Result<u8> {
+        let EncodedSequence {
+            values: outgoing,
+            tag,
+            bytes: data,
+        } = packet;
+        use super::rdma::{CREDIT_TAG, RECEIPT_TAG, SEQUENCE_OFFER_TAG};
+        use std::sync::atomic::Ordering;
+
+        let plan = self.transfer_plan();
+        let lane = self.rdma.get(&peer).context("missing sequence DMA peer")?;
+        let incoming = target.len();
+        let tx_shape = [1, outgoing];
+        let rx_shape = [1, incoming];
+        ensure!(
+            self.sequence_dma
+                && lane.direct
+                && step >= (1 << 30)
+                && outgoing <= self.block
+                && incoming <= self.block
+                && elements(plan, step, tx_shape)? == outgoing
+                && elements(plan, step, rx_shape)? == incoming
+                && (!fp32 || tag == activation::F32)
+                && self.mode.size(tag, outgoing)? == data.len(),
+            "invalid sequence DMA exchange"
+        );
+        activation::validate_wire(tag, data)?;
+        let frame = |shape, n, tag, bytes: usize, reply| {
+            let mut h = header(plan, peer, step, reply, shape, 0, n);
+            h[6] = tag;
+            h[56..64].copy_from_slice(&(bytes as u64).to_be_bytes());
+            h
+        };
+        let outgoing_frame = frame(tx_shape, outgoing, tag, data.len(), plan.rank != 0);
+        let exchange_control = |kind, outgoing: [u8; 72]| async move {
+            let mut incoming = [0; 72];
+            tokio::try_join!(
+                self.send_control(peer, kind, &outgoing),
+                self.control_exact(peer, kind, &mut incoming),
+            )?;
+            Ok::<_, anyhow::Error>(incoming)
+        };
+        let offer = exchange_control(SEQUENCE_OFFER_TAG, outgoing_frame).await?;
+        let received_tag = offer[6];
+        let bytes = self.mode.size(received_tag, incoming)?;
+        ensure!(
+            (!fp32 || received_tag == activation::F32)
+                && offer == frame(rx_shape, incoming, received_tag, bytes, peer != 0),
+            "wrong sequence DMA offer"
+        );
+        let target = &mut bytemuck::cast_slice_mut(target)[..bytes];
+        let rx = lane.begin_receive_direct(target).await?;
+        let tx = lane.begin_send().await?;
+        ensure!(
+            exchange_control(CREDIT_TAG, offer).await? == outgoing_frame,
+            "wrong sequence DMA credit"
+        );
+        tokio::try_join!(tx.send_direct(data), rx.receive_direct(bytes))?;
+        ensure!(
+            exchange_control(RECEIPT_TAG, outgoing_frame).await? == offer,
+            "wrong sequence DMA receipt"
+        );
+        activation::validate_wire(received_tag, target)?;
+        lane.observe(0, step, data)?;
+        lane.observe(1, step, target)?;
+        lane.sent.fetch_add(data.len() as u64, Ordering::Relaxed);
+        lane.received.fetch_add(bytes as u64, Ordering::Relaxed);
+        self.stats.record(tag, outgoing, data.len());
+        Ok(received_tag)
+    }
+
     // For tensor SUM both ranks must add the same two decoded values.
     // Return a sender-local reconstruction only for lossy transmission.
     pub async fn send_contribution(
@@ -1340,6 +1457,137 @@ impl MatrixLink {
 mod tests {
     use super::*;
     use crate::tests::cluster;
+
+    #[cfg(not(theta_tb_verbs))]
+    #[tokio::test]
+    async fn sequence_dma_exchanges_fp32_and_uneven_encoded_payloads() -> Result<()> {
+        use super::super::rdma::Lane;
+        use crate::SharedRegion;
+
+        let (mut channels, _pool) = crate::tests::cluster(2, 4096, 1);
+        let (mut a, mut b) = tokio::try_join!(
+            channels.remove(0).matrix_link(),
+            channels.remove(0).matrix_link(),
+        )?;
+        let [left, right] = Lane::mock_direct_pair(4096);
+        a.rdma.insert(1, left);
+        b.rdma.insert(0, right);
+        for link in [&mut a, &mut b] {
+            link.set_activation_mode("int8")?;
+            link.sequence_dma = true;
+        }
+        let tx_a_owner = SharedRegion::allocate(4096, 4096)?;
+        let tx_b_owner = SharedRegion::allocate(4096, 4096)?;
+        let rx_a_owner = SharedRegion::allocate(4096, 4096)?;
+        let rx_b_owner = SharedRegion::allocate(4096, 4096)?;
+        // SAFETY: these four allocations do not alias. The transfer tickets
+        // preserve exclusive ownership of the receive slices through completion.
+        let (tx_a, tx_b, rx_a, rx_b) = unsafe {
+            (
+                std::slice::from_raw_parts_mut(tx_a_owner.address().add(4), 32),
+                std::slice::from_raw_parts_mut(tx_b_owner.address(), 16),
+                std::slice::from_raw_parts_mut(rx_a_owner.address().cast::<f32>(), 4),
+                std::slice::from_raw_parts_mut(rx_b_owner.address().cast::<f32>(), 8),
+            )
+        };
+        let rows_a = [1., -2., 3., 4., 5., 6., -7., 8.];
+        let rows_b = [9., 10., -11., 12.];
+        tx_a.copy_from_slice(bytemuck::cast_slice(&rows_a));
+        tx_b.copy_from_slice(bytemuck::cast_slice(&rows_b));
+        let step = 1 << 30;
+        let (left, right) = tokio::try_join!(
+            a.exchange_sequence_dma(
+                1,
+                step,
+                EncodedSequence {
+                    values: 8,
+                    tag: 2,
+                    bytes: tx_a
+                },
+                rx_a,
+                true
+            ),
+            b.exchange_sequence_dma(
+                0,
+                step,
+                EncodedSequence {
+                    values: 4,
+                    tag: 2,
+                    bytes: tx_b
+                },
+                rx_b,
+                true
+            ),
+        )?;
+        assert_eq!((left, right), (2, 2));
+        assert_eq!(&*rx_b, &rows_a);
+        assert_eq!(&*rx_a, &rows_b);
+
+        let (tag, encoded) = Mode::Int8.encode(&rows_a).unwrap();
+        tx_a[..encoded.len()].copy_from_slice(&encoded);
+        let (left, right) = tokio::try_join!(
+            a.exchange_sequence_dma(
+                1,
+                step + 1,
+                EncodedSequence {
+                    values: 8,
+                    tag,
+                    bytes: &tx_a[..encoded.len()]
+                },
+                rx_a,
+                false
+            ),
+            b.exchange_sequence_dma(
+                0,
+                step + 1,
+                EncodedSequence {
+                    values: 4,
+                    tag: 2,
+                    bytes: tx_b
+                },
+                rx_b,
+                false
+            ),
+        )?;
+        assert_eq!((left, right), (2, 7));
+        assert_eq!(a.rdma_bytes(), Some([44, 32]));
+        assert_eq!(
+            &bytemuck::cast_slice::<f32, u8>(rx_b)[..encoded.len()],
+            &encoded
+        );
+        let (_, [tx, rx]) = a.rdma_observations().next().unwrap();
+        assert_eq!((tx.completions, rx.completions), (2, 2));
+        assert_eq!((tx.host_copy_bytes, rx.host_copy_bytes), (0, 0));
+        assert_eq!(tx.last_shared_span.unwrap().offset, 4);
+
+        let (left, right) = tokio::join!(
+            a.exchange_sequence_dma(
+                1,
+                step + 2,
+                EncodedSequence {
+                    values: 8,
+                    tag,
+                    bytes: &tx_a[..encoded.len()]
+                },
+                rx_a,
+                false
+            ),
+            b.exchange_sequence_dma(
+                0,
+                step + 3,
+                EncodedSequence {
+                    values: 4,
+                    tag: 2,
+                    bytes: tx_b
+                },
+                rx_b,
+                false
+            ),
+        );
+        assert!(left.is_err() && right.is_err());
+        assert_eq!(a.rdma_bytes(), Some([44, 32]));
+        Ok(())
+    }
 
     #[cfg(not(theta_tb_verbs))]
     #[tokio::test]

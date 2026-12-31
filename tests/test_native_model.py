@@ -125,6 +125,8 @@ class Native(unittest.TestCase):
         options = dict(op="run", ranks=2, android=[], apk=False, tensor=True, tensor_sync="full",
                        hub="127.0.0.1", context=48, profile=None,
                        memory=os.getenv("THETA_SP_MEMORY_MIB", "512"), hybrid=False, window=4)
+        if chunk := os.getenv("THETA_SP_PREFILL_CHUNK"):
+            options["prefill_chunk"] = int(chunk)
         expect_mapped_ffn = os.getenv("THETA_SP_EXPECT_MAPPED_FFN") == "1"
         expect_gpu_int8 = os.getenv("THETA_SP_EXPECT_GPU_INT8") == "1"
         row_bytes = model.spec(options["context"])["dim"] * 4

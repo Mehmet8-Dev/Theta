@@ -271,6 +271,9 @@ class Group:
                     raise
                 self.ane_bundle = None
                 self.ane_reason = str(error)
+        self.rdma_direct = getattr(args, "rdma_direct", False)
+        self.sequence_parallel = getattr(args, "sequence_parallel", False)
+        self.sequence_dma = self.rdma_direct and self.sequence_parallel
         self.rdma_ports = list(getattr(args,"rdma_port",()))
         rdma_edges = getattr(args, "rdma_edge", ())
         self.rdma_edges = []
@@ -280,9 +283,9 @@ class Group:
 
             check(platform.system() == "Darwin" and platform.machine() == "arm64"
                   and 1 <= len(self.remote_ranks) == len(self.mac_ips) <= 3
-                  and getattr(args,"activation","fp32") == "fp32"
+                  and getattr(args,"activation","fp32") == ("int8" if self.sequence_dma else "fp32")
                   and not args.hybrid,
-                  "tb-rdma requires Apple Silicon, explicit --mac-ip for each worker and FP32 activations")
+                  "tb-rdma requires Apple Silicon and explicit --mac-ip for each worker. Use INT8 for direct sequence TP and FP32 otherwise")
             if len(self.remote_ranks) == 1:
                 check(not rdma_edges and len(self.rdma_ports) == 2
                       and all(re.fullmatch(r"rdma_en[0-9]+", p) for p in self.rdma_ports)
@@ -302,13 +305,13 @@ class Group:
                   "--rdma-port and --rdma-edge require explicit --transport tb-rdma")
             check(not getattr(args,"rdma_tcp_recovery",False),
                   "--rdma-tcp-recovery requires explicit --transport tb-rdma")
-        self.rdma_direct = getattr(args,"rdma_direct",False)
         if self.rdma_direct:
-            check(self.rdma_ports and not args.tensor and not args.hybrid and args.window == 1
+            check(self.rdma_ports and not args.hybrid
+                  and (self.sequence_dma or (not args.tensor and args.window == 1))
                   and not getattr(args,"also",()) and not getattr(args,"speculate",False)
                   and getattr(args,"trace_position",None) is None
                   and all(backend in ("metal","metal:0") for backend in args.backends.split(",")),
-                  "--rdma-direct requires explicit Metal backends, one sequence and --window 1")
+                  "--rdma-direct requires explicit Metal backends and one sequence. Pipeline mode uses window 1")
         check(all(s.strip() for s in args.android), "Empty Android serial")
         self.mobile_only = getattr(args, "android_only", False)
         self.usb_paths = {}
@@ -353,11 +356,11 @@ class Group:
             and (self.collective == "ring" or getattr(args, "activation", "fp32") == "fp32")
             and getattr(args, "reduce_block", None) is None
         ), "Alternate collectives require TCP, tensor placement and window 1. Only ring supports compact encoding")
-        self.sequence_parallel = getattr(args, "sequence_parallel", False)
         check(not self.sequence_parallel or (
             self.n == 2 and self.tensor and args.tensor_sync == "full"
             and args.window in (2, 4)
-            and self.collective == "direct" and not (self.rdma_ports or self.rdma_edges)
+            and self.collective == "direct" and (self.sequence_dma or not (self.rdma_ports or self.rdma_edges))
+            and (not self.sequence_dma or getattr(args, "reduce_block", None) is None)
             and not getattr(args, "optimize", False) and args.op in ("run", "serve")
             and not getattr(args, "speculate", False) and not getattr(args, "continuous", False)
             and getattr(args, "trace_position", None) is None
@@ -797,7 +800,8 @@ class Group:
             check(self.ready[0].get("metal4_ml_admitted"), "Metal 4 ML plan was not admitted")
         self.ready[0]["ane_selection"] = self.ane_reason
         if self.rdma_ports or self.rdma_edges:
-            expected = "tb-rdma-direct" if self.rdma_direct else "tb-rdma-staged"
+            expected = ("tb-rdma-sequence" if self.sequence_dma else
+                        "tb-rdma-direct" if self.rdma_direct else "tb-rdma-staged")
             check(all(s.get("data_transport") == expected for s in self.ready),
                   "Each rank must acknowledge its Thunderbolt data lane")
         if self.remote_ranks:
@@ -921,6 +925,8 @@ class Group:
             chunk, speculate = None, False
         elif chunk is not None:
             chunk = min(chunk, window)
+        check(not self.sequence_dma or (window > 1 and chunk != 1 and len(ids) > 1),
+              "Sequence DMA requires a prefill window with at least two prompt tokens")
         # Every rank must agree on the data/ACK boundary. Older stages and
         # non-resident peers keep the original one-window wire order.
         depth = 1

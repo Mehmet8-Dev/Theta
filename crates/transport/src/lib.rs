@@ -9,7 +9,7 @@ mod shared;
 use anyhow::{Context, Result, ensure};
 use futures_util::future::try_join_all;
 use infer_core::{MAX_PAYLOAD_BYTES, TransferPlan};
-pub use matrix::{MatrixLink, PeerPath};
+pub use matrix::{EncodedSequence, MatrixLink, PeerPath};
 pub use rdma::{Observation as RdmaObservation, SharedSpan, admit_thunderbolt_port};
 pub use shared::SharedRegion;
 

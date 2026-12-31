@@ -66,6 +66,25 @@ impl Vulkan {
         scratch: [&Buffer; 2],
         shape: [u32; 4],
     ) -> BindGroup {
+        self.bind_stripe_input(
+            pipe,
+            slot,
+            up,
+            scratch[0].as_entire_binding(),
+            scratch[1],
+            shape,
+        )
+    }
+
+    pub(super) fn bind_stripe_input(
+        &self,
+        pipe: &ComputePipeline,
+        slot: usize,
+        up: Option<usize>,
+        input: wgpu::BindingResource<'_>,
+        output: &Buffer,
+        shape: [u32; 4],
+    ) -> BindGroup {
         let uniform = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -73,14 +92,13 @@ impl Vulkan {
                 contents: bytemuck::cast_slice(&shape),
                 usage: BufferUsages::UNIFORM,
             });
-        let buffers = [scratch[0], &self.resident[slot], scratch[1], &uniform];
-        let entries: Vec<_> = buffers
-            .into_iter()
-            .chain(up.map(|u| &self.resident[u]))
+        let entries: Vec<_> = std::iter::once(input)
+            .chain([&self.resident[slot], output, &uniform].map(Buffer::as_entire_binding))
+            .chain(up.map(|u| self.resident[u].as_entire_binding()))
             .enumerate()
-            .map(|(i, buffer)| wgpu::BindGroupEntry {
+            .map(|(i, resource)| wgpu::BindGroupEntry {
                 binding: i as u32,
-                resource: buffer.as_entire_binding(),
+                resource,
             })
             .collect();
         self.device.create_bind_group(&wgpu::BindGroupDescriptor {

@@ -329,6 +329,9 @@ pub trait Backend: Send {
     ) -> Result<(Box<dyn DecoderInput>, MappedProjection)> {
         anyhow::bail!("resident sequence normalization unavailable")
     }
+    fn sequence_receive_slot(&mut self, _incoming: usize) -> Result<Box<dyn DecoderInput>> {
+        anyhow::bail!("resident sequence receive unavailable")
+    }
     fn sequence_gathered(
         &mut self,
         _local: Box<dyn DecoderRead>,

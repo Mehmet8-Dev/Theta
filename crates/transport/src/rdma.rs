@@ -55,6 +55,7 @@ pub(super) const CREDIT_TAG: u32 = 32;
 pub(super) const HELLO_TAG: u32 = 33;
 pub(super) const RECEIPT_TAG: u32 = 34;
 pub(super) const PROBE_TAG: u32 = 35;
+pub(super) const SEQUENCE_OFFER_TAG: u32 = 36;
 pub(super) const WIRE_VERSION: u8 = 1;
 
 struct State {
@@ -115,12 +116,12 @@ pub(super) fn capacity(payload_bytes: usize) -> Result<usize> {
 }
 
 /// Check that the assigned local Verbs port can allocate a lane for this stage.
-pub fn admit_thunderbolt_port(port: &str, payload_bytes: usize, direct: bool) -> Result<()> {
+pub fn admit_thunderbolt_port(port: &str, payload_bytes: usize) -> Result<()> {
     Lane::open(
         port,
         capacity(payload_bytes)?,
         Duration::from_secs(30),
-        direct,
+        false, // GPU allocations are registered at stage startup, after probing.
     )?;
     Ok(())
 }
@@ -166,6 +167,11 @@ impl Lane {
     pub fn mock_pair(capacity: usize) -> [Self; 2] {
         native::Engine::pair(capacity)
             .map(|engine| Self::new(engine, Duration::from_secs(2), false))
+    }
+
+    #[cfg(all(test, not(theta_tb_verbs)))]
+    pub fn mock_direct_pair(capacity: usize) -> [Self; 2] {
+        native::Engine::pair(capacity).map(|engine| Self::new(engine, Duration::from_secs(2), true))
     }
 
     pub fn connect(&self, peer: &[u8; 32]) -> Result<()> {

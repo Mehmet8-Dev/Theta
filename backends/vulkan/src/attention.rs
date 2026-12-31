@@ -41,11 +41,18 @@ struct State {
     header: [u32; 24],
     single_rotate: wgpu::BindGroup,
     single_attend: wgpu::BindGroup,
-    projections: Vec<(&'static str, super::stripes::Projection)>,
+    projections: Vec<QkvStripe>,
     output: Vec<super::stripes::Projection>,
     rotate: wgpu::BindGroup,
     attend: wgpu::BindGroup,
     kv: Arc<super::pages::Table>,
+}
+
+struct QkvStripe {
+    label: &'static str,
+    projection: super::stripes::Projection,
+    slot: usize,
+    shape: [u32; 4],
 }
 
 impl Vulkan {
@@ -92,21 +99,18 @@ impl Vulkan {
             for &slot in self.matrix_slots(id) {
                 let (k, rows, kind, _, _) = self.weights[slot];
                 let stride = op.heads * op.dim + 2 * width;
-                let binding = self.bind_stripe(
-                    &self.packed,
-                    slot,
-                    None,
-                    [&self.x, &self.y],
-                    [stride as u32, offset << 1, k as u32, kind],
-                );
-                projections.push((
+                let shape = [stride as u32, offset << 1, k as u32, kind];
+                let binding = self.bind_stripe(&self.packed, slot, None, [&self.x, &self.y], shape);
+                projections.push(QkvStripe {
                     label,
-                    super::stripes::Projection {
+                    projection: super::stripes::Projection {
                         binding,
                         rows,
                         kind,
                     },
-                ));
+                    slot,
+                    shape,
+                });
                 offset += rows as u32;
             }
         }
@@ -275,9 +279,15 @@ impl Vulkan {
         source: Option<(&super::sequence::Gathered, usize)>,
     ) -> Result<Option<Pending>> {
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        if let Some((input, row)) = source {
-            input.copy_to(self, &mut encoder, row..row + ops.len())?;
-        }
+        let resident = if let Some((input, row)) = source {
+            ensure!(
+                ops.len() == 1,
+                "resident sequence attention uses a single KV position"
+            );
+            Some((input.row(row)?, input.width))
+        } else {
+            None
+        };
         let direct = if defer && self.stats.get().is_none() {
             self.direct_projection(
                 ops.first().context("empty attention")?.output,
@@ -292,7 +302,7 @@ impl Vulkan {
             caches,
             &mut encoder,
             source.is_none(),
-            source.map(|(input, _)| input.width),
+            resident,
             direct.as_ref(),
         )?
         else {
@@ -326,7 +336,7 @@ impl Vulkan {
         caches: &mut [&mut Option<DeviceCache>],
         encoder: &mut wgpu::CommandEncoder,
         upload: bool,
-        resident_width: Option<usize>,
+        resident: Option<(wgpu::BufferBinding<'_>, usize)>,
         direct: Option<&super::reduction::Projection<'_>>,
     ) -> Result<Option<Vec<Arc<super::pages::Table>>>> {
         let rows = ops.len();
@@ -338,7 +348,9 @@ impl Vulkan {
         let len = if upload {
             op.input.len()
         } else {
-            resident_width.unwrap_or(op.heads * op.dim)
+            resident
+                .as_ref()
+                .map_or(op.heads * op.dim, |(_, width)| *width)
         };
         ensure!(
             (1..=65536 / rows).contains(&len)
@@ -420,13 +432,27 @@ impl Vulkan {
             pass.dispatch_workgroups(count, batch as u32, 1);
             self.mark(&mut pass, None);
         };
-        for (label, stripe) in &state.projections {
-            let (projection, batch) = self.projection_rows(stripe.kind, rows);
+        for stripe in &state.projections {
+            let (projection, batch) = self.projection_rows(stripe.projection.kind, rows);
+            let direct;
+            let binding = if let Some((input, _)) = &resident {
+                direct = self.bind_stripe_input(
+                    projection,
+                    stripe.slot,
+                    None,
+                    wgpu::BindingResource::Buffer(input.clone()),
+                    &self.y,
+                    stripe.shape,
+                );
+                &direct
+            } else {
+                &stripe.projection.binding
+            };
             dispatch(
-                label,
+                stripe.label,
                 projection,
-                &stripe.binding,
-                stripe.rows as u32,
+                binding,
+                stripe.projection.rows as u32,
                 batch,
             );
         }

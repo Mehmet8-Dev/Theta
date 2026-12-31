@@ -95,6 +95,14 @@ impl Plan {
         }
     }
 
+    pub fn sequence_dma(&self) -> bool {
+        self.sequence_parallel && self.rdma_direct
+    }
+
+    pub fn activation_capacity(&self) -> usize {
+        self.spec.dim * if self.sequence_parallel { 16 } else { 4 }
+    }
+
     pub fn uses_rdma(&self) -> bool {
         !self.rdma_ports.is_empty() || !self.rdma_edges.is_empty()
     }
@@ -177,12 +185,15 @@ impl Plan {
         ensure!(
             !self.rdma_direct
                 || (!self.rdma_ports.is_empty()
-                    && !self.tensor
+                    && (!self.tensor
+                        || (self.sequence_dma()
+                            && self.activation.as_deref() == Some("int8")
+                            && self.reduce_block.is_none()))
                     && self.head_cut.is_none()
                     && self.ane_bundle.is_none()
                     && self.ane_tensor_bundles.is_none()
                     && self.metal4_ml_bundle.is_none()),
-            "direct RDMA requires a two-rank resident Metal pipeline"
+            "direct RDMA requires a two-rank resident Metal pipeline or INT8 sequence TP"
         );
         ensure!(
             !self.uses_rdma()
@@ -191,7 +202,8 @@ impl Plan {
                     && self.mac_ips.len() == n - 1
                     && self.usb_paths.is_empty()
                     && self.split.is_empty()
-                    && self.activation.as_deref().unwrap_or("fp32") == "fp32"),
+                    && (self.sequence_dma()
+                        || self.activation.as_deref().unwrap_or("fp32") == "fp32")),
             "invalid Thunderbolt topology or activation format"
         );
         ensure!(
@@ -650,7 +662,7 @@ impl Stage {
                     && plan.head_cut.is_none()
                     && plan.collective.is_none()
                     && plan.handoff.is_none()
-                    && !plan.uses_rdma()),
+                    && (!plan.uses_rdma() || plan.sequence_dma())),
             "sequence parallel prefill requires two tensor ranks with split attention"
         );
         if let Some(handoff) = &plan.handoff {
@@ -956,7 +968,7 @@ impl Stage {
         // Charge four batched TX and four local projection buffers plus eight
         // extra shared RX rows only on full-vector tensor plans.
         ensure!(
-            !plan.rdma_direct || resident_limit > 0,
+            !plan.rdma_direct || plan.sequence_dma() || resident_limit > 0,
             "the model could not be configured with shared Metal decoder slots"
         );
         let gpu_reduction = !matches!(plan.activation.as_deref(), Some("int4" | "q4"))
