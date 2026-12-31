@@ -1,7 +1,7 @@
 //! Two tensor ranks, contiguous token-row ownership between projections.
 use super::{Cache, MatrixLink, Profile, Stage, Work, math::Phase};
-use anyhow::{Context, Result};
-use infer_backend::{Pending, ProjectionValues};
+use anyhow::{Context, Result, ensure};
+use infer_backend::{DecoderResult, Pending, ProjectionValues, ReductionRow};
 use infer_transport::collective::{
     Call, sequence_all_gather, sequence_extent, sequence_reduce_scatter,
 };
@@ -70,12 +70,21 @@ impl Stage {
                     timing.sequence_parallel_ffn_batches += 1;
                     timing.sequence_parallel_ffn_batched_rows += work.len() as u64;
                     let wait = Instant::now();
-                    let batch = match pending {
-                        Pending::Mapped(output) => ProjectionValues::Mapped(output.await?),
-                        Pending::Tensor(output) => output.await?.0,
-                        other => ProjectionValues::Host(other.complete().await?),
+                    let (batch, rows) = match pending {
+                        Pending::Mapped(output) => {
+                            (ProjectionValues::Mapped(output.await?), Vec::new())
+                        }
+                        Pending::Tensor(output) => output.await?,
+                        other => (ProjectionValues::Host(other.complete().await?), Vec::new()),
                     };
                     timing.gpu_wait += wait.elapsed().as_nanos();
+                    if self.sequence_int8 && rows.len() == work.len() {
+                        drop(batch);
+                        self.sequence_gpu_reduce(link, call(step + 1), rows, &mut residual, timing)
+                            .await?;
+                        timing.sequence_parallel_int8_ffn += 1;
+                        continue;
+                    }
                     let start = Instant::now();
                     // Hold the read lease until the collective finishes sending this batch.
                     let view;
@@ -99,6 +108,66 @@ impl Stage {
                     .await?;
                     timing.network += start.elapsed().as_nanos();
                     timing.all_reduce += 1;
+                    continue;
+                }
+                if self.sequence_int8 && matches!(phase, Phase::Attention(_)) {
+                    let mut projected = arrayvec::ArrayVec::<_, 4>::new();
+                    let mut rows = Vec::with_capacity(work.len());
+                    for (item, input) in work.iter().zip(normalized.chunks_exact(width)) {
+                        let submitted = Instant::now();
+                        let gpu_before = self.gpu_ns;
+                        let pending = self.attention_projection_into(
+                            layer,
+                            input,
+                            cache,
+                            item.pos,
+                            true,
+                            &mut projection,
+                        )?;
+                        timing.sequence_parallel_gpu_projections +=
+                            u64::from(self.gpu_ns > gpu_before);
+                        timing.compute += submitted.elapsed().as_nanos();
+                        let wait = Instant::now();
+                        let (values, mut resident) = match pending {
+                            Some(Pending::Tensor(output)) => output.await?,
+                            Some(Pending::Mapped(output)) => {
+                                (ProjectionValues::Mapped(output.await?), Vec::new())
+                            }
+                            Some(other) => {
+                                (ProjectionValues::Host(other.complete().await?), Vec::new())
+                            }
+                            None => (
+                                ProjectionValues::Host(std::mem::take(&mut projection)),
+                                Vec::new(),
+                            ),
+                        };
+                        timing.gpu_wait += wait.elapsed().as_nanos();
+                        projected.push(values);
+                        rows.append(&mut resident);
+                    }
+                    if rows.len() == work.len() {
+                        drop(projected);
+                        self.sequence_gpu_reduce(link, call(step + 1), rows, &mut residual, timing)
+                            .await?;
+                        timing.sequence_parallel_int8_attention += 1;
+                    } else {
+                        for (values, output) in
+                            projected.into_iter().zip(partial.chunks_exact_mut(width))
+                        {
+                            output.copy_from_slice(&values.into_host());
+                        }
+                        let start = Instant::now();
+                        sequence_reduce_scatter(
+                            link,
+                            call(step + 1),
+                            &partial,
+                            &mut residual,
+                            &mut scratch,
+                        )
+                        .await?;
+                        timing.network += start.elapsed().as_nanos();
+                        timing.all_reduce += 1;
+                    }
                     continue;
                 }
                 for ((item, input), out) in work
@@ -158,6 +227,72 @@ impl Stage {
         }
         timing.steps += (work.len() * layers) as u64;
         timing.sequence_parallel_rows += work.len() as u64;
+        Ok(())
+    }
+
+    async fn sequence_gpu_reduce(
+        &self,
+        link: &MatrixLink,
+        call: Call,
+        rows: Vec<ReductionRow>,
+        residual: &mut [f32],
+        timing: &mut Profile,
+    ) -> Result<()> {
+        let start = Instant::now();
+        let peer = 1 - self.rank;
+        let outgoing = call.shape.iter().product::<usize>() - residual.len();
+        let owned = sequence_extent(call.shape, self.rank);
+        let (mut remote, packing) = self
+            .device
+            .lock()
+            .unwrap()
+            .sequence_int8_pack(rows, owned, residual)?;
+        timing.compute += start.elapsed().as_nanos();
+        let start = Instant::now();
+        let send = async {
+            let (wire, state) = packing.await?;
+            let wire = wire.into_bytes();
+            let tag = u32::from_le_bytes(wire[..4].try_into()?);
+            let bytes = match tag {
+                2 => outgoing * 4,
+                7 => outgoing + 4,
+                _ => anyhow::bail!("invalid GPU sequence packet"),
+            };
+            link.send_encoded(
+                peer,
+                call.sequence,
+                outgoing,
+                tag as u8,
+                wire.slice(4..4 + bytes),
+            )
+            .await?;
+            Ok::<_, anyhow::Error>(state)
+        };
+        let receive = async {
+            let mut target = remote.write();
+            link.receive_encoded(peer, call.sequence, target.as_mut().as_mut())
+                .await
+        };
+        let (state, tag) = tokio::try_join!(send, receive)?;
+        timing.network += start.elapsed().as_nanos();
+        let start = Instant::now();
+        let pending = self
+            .device
+            .lock()
+            .unwrap()
+            .sequence_int8_merge(state, remote, tag)?;
+        let DecoderResult::Mapped(output) = pending.await? else {
+            anyhow::bail!("missing mapped GPU sequence residual")
+        };
+        let view = output.read();
+        let values = view.as_ref().as_ref();
+        ensure!(
+            values.len() == residual.len() && values.iter().all(|v| v.is_finite()),
+            "invalid GPU sequence residual"
+        );
+        residual.copy_from_slice(values);
+        timing.gpu_wait += start.elapsed().as_nanos();
+        timing.all_reduce += 1;
         Ok(())
     }
 }

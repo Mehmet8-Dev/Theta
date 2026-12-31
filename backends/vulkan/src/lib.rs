@@ -10,6 +10,7 @@ mod pool;
 mod profile;
 mod reduction;
 mod ring;
+mod sequence;
 mod stripes;
 use anyhow::{Context, Result};
 use infer_backend::Pending;
@@ -28,6 +29,7 @@ struct Vulkan {
     decoder: Option<activation::Decoder>,
     shared_rdma: bool,
     reduction: Option<reduction::Reduction>,
+    sequence: Option<sequence::Codec>,
     completion: std::cell::OnceCell<pool::Completion>,
     kv_pool: pool::Pool,
     banks: pages::Banks,
@@ -95,6 +97,13 @@ fn open_compute(index: usize, backend: wgpu::Backends, kind: &str) -> Result<Box
         .with_context(|| format!("no matching {kind} GPU"))?;
     let limits = adapter.limits();
     let mut required_limits = wgpu::Limits::downlevel_defaults().using_alignment(limits.clone());
+    // The sequence codec binds four projection rows plus RX and residual.
+    required_limits.max_storage_buffers_per_shader_stage =
+        required_limits.max_storage_buffers_per_shader_stage.max(
+            limits
+                .max_storage_buffers_per_shader_stage
+                .min(sequence::STORAGE_BINDINGS),
+        );
     if backend == wgpu::Backends::METAL {
         // Apple Silicon shares memory with the CPU. Use the device's binding
         // limits while the stage applies its separate resident memory budget.
@@ -262,6 +271,7 @@ fn open_compute(index: usize, backend: wgpu::Backends, kind: &str) -> Result<Box
         decoder: None,
         shared_rdma: false,
         reduction: None,
+        sequence: None,
         completion: Default::default(),
         banks: Default::default(),
         batch_params,
@@ -323,6 +333,35 @@ impl Backend for Vulkan {
     fn configure_reduction(&mut self, width: usize) -> Result<bool> {
         self.reduction = reduction::Reduction::new(self, width)?;
         Ok(self.reduction.is_some())
+    }
+    fn configure_sequence_int8(&mut self, width: usize) -> Result<bool> {
+        self.sequence = sequence::Codec::new(self, width)?;
+        Ok(self.sequence.is_some())
+    }
+    fn sequence_int8_pack(
+        &mut self,
+        rows: Vec<infer_backend::ReductionRow>,
+        owned: std::ops::Range<usize>,
+        residual: &[f32],
+    ) -> Result<(
+        Box<dyn infer_backend::DecoderInput>,
+        infer_backend::SequencePack,
+    )> {
+        self.sequence
+            .as_ref()
+            .context("missing sequence codec")?
+            .pack(self, rows, owned, residual)
+    }
+    fn sequence_int8_merge(
+        &mut self,
+        state: infer_backend::SequenceState,
+        remote: Box<dyn infer_backend::DecoderInput>,
+        tag: u8,
+    ) -> Result<infer_backend::DecoderOutput> {
+        self.sequence
+            .as_ref()
+            .context("missing sequence codec")?
+            .merge(self, state, remote, tag)
     }
     fn reduction_input(&mut self) -> Result<Box<dyn infer_backend::DecoderInput>> {
         self.reduction

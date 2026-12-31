@@ -40,7 +40,7 @@ pub(super) struct Decoder {
     limit: usize,
 }
 
-fn timed_dispatch(
+pub(super) fn timed_dispatch(
     gpu: &Vulkan,
     label: &'static str,
     encoder: &mut wgpu::CommandEncoder,

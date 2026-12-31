@@ -19,11 +19,21 @@ pub(super) struct Reduction {
     pipeline: wgpu::ComputePipeline,
 }
 
-struct Row {
+pub(super) struct Row {
     owner: Arc<()>,
     lease: Arc<Lease>,
     offset: u64,
     bytes: u64,
+}
+
+impl Row {
+    pub(super) fn binding(&self) -> wgpu::BindingResource<'_> {
+        wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            buffer: &self.lease.buffer,
+            offset: self.offset,
+            size: wgpu::BufferSize::new(self.bytes),
+        })
+    }
 }
 
 pub(super) fn rows(
@@ -113,6 +123,21 @@ impl Reduction {
         }))
     }
 
+    pub fn sequence_rows(&self, rows: Vec<ReductionRow>) -> Result<Vec<Row>> {
+        rows.into_iter()
+            .map(|row| {
+                let row = row
+                    .downcast::<Row>()
+                    .map_err(|_| anyhow::anyhow!("foreign sequence projection"))?;
+                ensure!(
+                    Arc::ptr_eq(&self.owner, &row.owner) && row.bytes == (self.width * 4) as u64,
+                    "invalid sequence projection"
+                );
+                Ok(*row)
+            })
+            .collect()
+    }
+
     pub fn owns(&self, slot: &Slot) -> bool {
         self.rings.iter().any(|r| r.owns(slot))
     }
@@ -190,11 +215,7 @@ impl Reduction {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &local.lease.buffer,
-                        offset: local.offset,
-                        size: wgpu::BufferSize::new(local.bytes),
-                    }),
+                    resource: local.binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,

@@ -571,6 +571,7 @@ pub struct Stage {
     pub(super) prefix: Option<super::Prefix>,
     pub resident_limit: usize,
     pub gpu_reduction: bool,
+    pub(super) sequence_int8: bool,
     pub tensor_chain: bool,
     pub batch_limits: Arc<Vec<(usize, usize)>>,
     pub graphs: Arc<[Graph; 4]>,
@@ -600,7 +601,7 @@ pub struct Stage {
     pub plan: Arc<Plan>,
     pub rank: usize,
     weights: Arc<BTreeMap<String, Matrix>>,
-    device: Arc<Mutex<Box<dyn Backend>>>,
+    pub(super) device: Arc<Mutex<Box<dyn Backend>>>,
     pub trace: super::trace::Trace,
     pub gpu_ns: u128,
     pub uploads: usize,
@@ -965,6 +966,11 @@ impl Stage {
             && plan.reduce_block.is_none()
             && 40 * a.dim * 4 <= budget.saturating_sub(used)
             && device.configure_reduction(a.dim)?;
+        let sequence_int8 = plan.sequence_parallel
+            && plan.activation.as_deref() == Some("int8")
+            && gpu_reduction
+            && 56 * a.dim * 4 <= budget.saturating_sub(used)
+            && device.configure_sequence_int8(a.dim)?;
         let tensor_chain = !plan.uses_rdma()
             && tensor_candidate
             && gpu_reduction
@@ -1102,6 +1108,7 @@ impl Stage {
             prefix: None,
             resident_limit,
             gpu_reduction,
+            sequence_int8,
             tensor_chain,
             batch_limits,
             graphs,
@@ -1169,6 +1176,7 @@ impl Stage {
             prefix: None,
             resident_limit: self.resident_limit,
             gpu_reduction: self.gpu_reduction,
+            sequence_int8: self.sequence_int8,
             tensor_chain: self.tensor_chain,
             batch_limits: self.batch_limits.clone(),
             graphs: self.graphs.clone(),

@@ -102,6 +102,10 @@ pub type TensorProjection = std::pin::Pin<
 
 pub type MappedProjection =
     std::pin::Pin<Box<dyn Future<Output = Result<Box<dyn DecoderRead>>> + Send>>;
+pub type SequenceState = Box<dyn std::any::Any + Send>;
+pub type SequencePack =
+    std::pin::Pin<Box<dyn Future<Output = Result<(Box<dyn DecoderRead>, SequenceState)>> + Send>>;
+
 pub enum Pending {
     Mapped(MappedProjection),
     Tensor(TensorProjection),
@@ -286,6 +290,25 @@ pub trait Backend: Send {
         _mirror: Option<&[f32]>,
     ) -> Result<DecoderOutput> {
         anyhow::bail!("shared reduction unavailable")
+    }
+    fn configure_sequence_int8(&mut self, _width: usize) -> Result<bool> {
+        Ok(false)
+    }
+    fn sequence_int8_pack(
+        &mut self,
+        _rows: Vec<ReductionRow>,
+        _owned: std::ops::Range<usize>,
+        _residual: &[f32],
+    ) -> Result<(Box<dyn DecoderInput>, SequencePack)> {
+        anyhow::bail!("GPU sequence packing unavailable")
+    }
+    fn sequence_int8_merge(
+        &mut self,
+        _state: SequenceState,
+        _remote: Box<dyn DecoderInput>,
+        _tag: u8,
+    ) -> Result<DecoderOutput> {
+        anyhow::bail!("GPU sequence reduction unavailable")
     }
     /// Device workspace consumed by the chain, charged to the stage budget.
     fn configure_layer_chain(&mut self, _config: ChainConfig<'_>, _budget: usize) -> Result<usize> {

@@ -171,6 +171,8 @@ struct Profile {
     sequence_parallel_rows: u64,
     sequence_parallel_gpu_projections: u64,
     sequence_parallel_ffn_batches: u64,
+    sequence_parallel_int8_attention: u64,
+    sequence_parallel_int8_ffn: u64,
     sequence_parallel_ffn_batched_rows: u64,
     sequence_parallel_ffn_mapped_bytes: u64,
     sequence_parallel_ane_rows: u64,
@@ -1263,6 +1265,8 @@ impl Stage {
         report["sequence_parallel_rows"] = json!(timing.sequence_parallel_rows);
         report["sequence_parallel_gpu_projections"] =
             json!(timing.sequence_parallel_gpu_projections);
+        report["sequence_parallel_int8_attention"] = json!(timing.sequence_parallel_int8_attention);
+        report["sequence_parallel_int8_ffn"] = json!(timing.sequence_parallel_int8_ffn);
         report["sequence_parallel_ffn_batches"] = json!(timing.sequence_parallel_ffn_batches);
         report["sequence_parallel_ffn_batched_rows"] =
             json!(timing.sequence_parallel_ffn_batched_rows);
