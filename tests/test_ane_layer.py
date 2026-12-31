@@ -13,6 +13,7 @@ from tests.test_native_model import fixture
 from theta_model.ane_bundle import package_digest, prepare
 from theta_model.ane_layer import convert_layer
 from theta_model.gguf import Model
+from theta_model.plan import stage_files
 
 
 @unittest.skipUnless(importlib.util.find_spec("coremltools"), "requires coremltools")
@@ -47,6 +48,39 @@ class StatefulLayer(unittest.TestCase):
             self.assertEqual(features["position"].dataType, features["position"].INT32)
             self.assertEqual(features["hidden"].dataType, features["hidden"].FLOAT32)
             self.assertEqual([f.name for f in desc.output], ["result"])
+
+    def test_tensor_bundles_match_distinct_staged_rank_weights(self):
+        import coremltools as ct
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "model.gguf"
+            fixture(path, dim=64, ffn=96, context=8, heads=4, layers=2)
+            model = Model(path)
+            profiles = [dict(gpu=True, budget=128 << 20, ns=1, network_ns=0)] * 2
+            plan = stage_files(model, model.spec(8), profiles, False, root, ["", ""],
+                               tensor=True, tensor_percent=25)
+            self.assertNotEqual(*plan["hashes"])
+            for rank, shard in enumerate((24, 72)):
+                output = root / f"rank{rank}"
+                args = argparse.Namespace(context=8, memory=128, layer=[0], output=output,
+                                          tensor_rank=rank, tensor_percent=25)
+                # Conversion and package inspection do not require a native Core ML runtime.
+                with patch("theta_model.ane_bundle.platform") as host:
+                    host.system.return_value = "Darwin"
+                    host.machine.return_value = "arm64"
+                    prepare(model, args)
+                manifest = json.loads((output / "manifest.json").read_bytes())
+                self.assertEqual((manifest["version"], manifest["tensor"], manifest["rank"]),
+                                 (2, True, rank))
+                self.assertEqual(manifest["weights"], plan["hashes"][rank])
+                self.assertEqual(manifest["bytes"], shard * 64 * 3 * 4)
+                package = output / "0.mlpackage"
+                self.assertEqual(manifest["packages"]["0"], package_digest(package))
+                desc = ct.models.MLModel(str(package), skip_model_load=True).get_spec().description
+                self.assertEqual(list(desc.input[0].type.multiArrayType.shape), [1, 64])
+                self.assertEqual(list(desc.output[0].type.multiArrayType.shape), [1, 64])
+                self.assertEqual(len(desc.state), 0)
 
     @unittest.skipUnless(platform.system() == "Darwin" and platform.machine() == "arm64",
                          "requires native Core ML on Apple Silicon")

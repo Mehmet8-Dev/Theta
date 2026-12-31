@@ -38,6 +38,8 @@ pub struct TensorLayout {
 }
 #[derive(Deserialize)]
 pub struct Plan {
+    #[serde(default)]
+    pub sequence_parallel: bool,
     pub(super) handoff: Option<super::kv_handoff::Config>,
     #[serde(default)]
     pub prefix_cache: bool,
@@ -45,6 +47,8 @@ pub struct Plan {
     pub collective: Option<String>,
     #[serde(default)]
     pub ane_bundle: Option<std::path::PathBuf>,
+    #[serde(default)]
+    pub ane_tensor_bundles: Option<[std::path::PathBuf; 2]>,
     #[serde(default)]
     pub metal4_ml_bundle: Option<std::path::PathBuf>,
     #[serde(default)]
@@ -143,11 +147,12 @@ impl Plan {
                     && self.tensor
                     && (2..=4).contains(&n)
                     && a.dim >= n
-                    && self.activation.as_deref().unwrap_or("fp32") == "fp32"
+                    && (self.collective.as_deref() == Some("ring")
+                        || self.activation.as_deref().unwrap_or("fp32") == "fp32")
                     && !self.uses_rdma()
                     && self.usb_paths.is_empty()
                     && self.reduce_block.is_none()),
-            "alternate collective requires a two- to four-rank FP32 TCP tensor plan"
+            "alternate collective requires two to four TCP tensor ranks and allows compact encoding on ring only"
         );
         if !self.mac_ips.is_empty() {
             ensure!(
@@ -175,6 +180,7 @@ impl Plan {
                     && !self.tensor
                     && self.head_cut.is_none()
                     && self.ane_bundle.is_none()
+                    && self.ane_tensor_bundles.is_none()
                     && self.metal4_ml_bundle.is_none()),
             "direct RDMA requires a two-rank resident Metal pipeline"
         );
@@ -618,11 +624,34 @@ impl Stage {
                         && plan.split.is_empty())),
             "Apple FFN selection requires one engine and a single Metal stage"
         );
+        ensure!(
+            plan.ane_tensor_bundles.is_none()
+                || (matches!(backend, "metal" | "metal:0")
+                    && plan.sequence_parallel
+                    && plan.tensor
+                    && plan.weights.len() == 2
+                    && !plan.ane_auto
+                    && !has_apple_ffn),
+            "rank-specific Core ML FFNs require a Metal TP2 sequence plan"
+        );
         let (mut device, _, _) = infer_device::Device::logged(backend)?.into_parts();
         let cuda = device.name().starts_with("cuda:");
         let shader_gpu =
             device.name().starts_with("vulkan:") || device.name().starts_with("metal:");
         let gpu = cuda || shader_gpu;
+        ensure!(
+            !plan.sequence_parallel
+                || (plan.tensor
+                    && plan.weights.len() == 2
+                    && !plan.replicated_attention()
+                    && plan.split.is_empty()
+                    && plan.vocab_shards.is_none()
+                    && plan.head_cut.is_none()
+                    && plan.collective.is_none()
+                    && plan.handoff.is_none()
+                    && !plan.uses_rdma()),
+            "sequence parallel prefill requires two tensor ranks with split attention"
+        );
         if let Some(handoff) = &plan.handoff {
             ensure!(
                 backend == "cpu"
@@ -826,9 +855,12 @@ impl Stage {
         if plan.rdma_direct {
             device.require_shared_decoder()?;
         }
-        let ane = plan
-            .ane_bundle
+        let tensor_bundle = plan
+            .ane_tensor_bundles
             .as_ref()
+            .map(|bundles| &bundles[rank]);
+        let ane = tensor_bundle
+            .or(plan.ane_bundle.as_ref())
             .or(plan.metal4_ml_bundle.as_ref())
             .map(|bundle| {
                 super::ane::AppleFfn::open(
@@ -838,6 +870,7 @@ impl Stage {
                     attention_layers.clone(),
                     budget.saturating_sub(used),
                     plan.metal4_ml_bundle.is_some(),
+                    tensor_bundle.map(|_| rank),
                 )
                 .map(|engine| Arc::new(Mutex::new(engine)))
             })
@@ -925,7 +958,8 @@ impl Stage {
             !plan.rdma_direct || resident_limit > 0,
             "the model could not be configured with shared Metal decoder slots"
         );
-        let gpu_reduction = plan.collective.is_none()
+        let gpu_reduction = !matches!(plan.activation.as_deref(), Some("int4" | "q4"))
+            && plan.collective.is_none()
             && plan.tensor
             && plan.weights.len() == 2
             && plan.reduce_block.is_none()

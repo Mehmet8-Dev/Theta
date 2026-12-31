@@ -28,6 +28,12 @@ def configure(commands):
         export.add_argument("--memory", type=int, default=2048, help="Standalone Metal stage budget in MiB")
         export.add_argument("--layer", action="append", type=int, required=True)
         if command == "prepare-ane":
+            export.add_argument("--tensor-rank", type=int, choices=(0, 1),
+                                help="Export the selected rank of a full TP2 FFN split")
+            export.add_argument("--tensor-percent", type=int,
+                                help="Match the full TP2 split used at run time")
+            export.add_argument("--ffn-blocks", type=int,
+                                help="Match the full TP2 FFN block split used at run time")
             export.add_argument("--full-layer", action="store_true",
                                 help="Export a complete Llama layer with Core ML KV state")
             export.add_argument("--state-sequences", type=int, choices=range(1, 33), default=4,
@@ -90,7 +96,7 @@ def configure(commands):
                 help="Override rank 0 FFN share in whole down-projection blocks per layer",
             )
             p.add_argument(
-                "--activation", choices=("fp32", "auto", "fp16", "bf16", "int8"), default="fp32",
+                "--activation", choices=("fp32", "auto", "fp16", "bf16", "int8", "int4", "q4"), default="fp32",
                 help="Wire format. Auto chooses a bounded-error encoding per activation block",
             )
             p.add_argument("--usb-tether", action="store_true",
@@ -99,6 +105,8 @@ def configure(commands):
             p.add_argument("--backends", default="cpu")
             p.add_argument("--ane-bundle", type=Path,
                            help="Use a locally exported Core ML bundle with one Metal stage")
+            p.add_argument("--ane-tensor-bundles", nargs=2, type=Path, metavar=("RANK0", "RANK1"),
+                           help="Use rank-specific Core ML FFNs for local Metal sequence parallelism")
             p.add_argument("--metal4-ml-bundle", type=Path,
                            help="Dispatch selected FFNs using the Metal 4 ML command encoder")
             p.add_argument("--ane", choices=("auto", "required", "off"),
@@ -126,7 +134,9 @@ def configure(commands):
                 help="Verify a prompt lookup draft during decode",
             )
             p.add_argument("--collective", choices=("direct", "ring", "recursive", "tree", "auto"), default="direct",
-                           help="FP32 TCP tensor collective (non-default algorithms require --window 1)")
+                           help="TCP tensor collective. Alternate algorithms require --window 1, and ring supports compact wire formats")
+            p.add_argument("--sequence-parallel", action="store_true",
+                           help="Shard prefill token rows across two tensor ranks")
             p.add_argument("--reduce-block", type=int, choices=(512, 1024, 2048, 4096, 8192))
             p.add_argument("--vocab-shards", choices=("rank0", "pc"))
             p.add_argument("--prefill-chunk", type=int, choices=(1, 2, 3, 4))

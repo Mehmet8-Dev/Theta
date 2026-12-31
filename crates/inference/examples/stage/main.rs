@@ -7,6 +7,7 @@ mod kv_handoff;
 mod math;
 mod pages;
 mod selection;
+mod sequence;
 mod thermal;
 mod trace;
 use anyhow::{Context, Result, ensure};
@@ -167,6 +168,9 @@ struct Profile {
     ahb_windows: u64,
     tcp_owned_tx: u64,
     tcp_borrowed_tx: u64,
+    sequence_parallel_rows: u64,
+    sequence_parallel_gpu_projections: u64,
+    sequence_parallel_ane_rows: u64,
     gpu_batches: u64,
     attention_batches: u64,
     attention_rows: u64,
@@ -588,7 +592,15 @@ impl Stage {
             );
             // A single Vulkan tensor lane also needs the deferred projection
             // handles produced by the DAG. Preserve the serial trace reference.
-            let serial = if head_only && rank == 1 {
+            let sequence_window = self.plan.sequence_parallel
+                && micro.len() > 1
+                && micro.iter().all(|work| work.pos < req.input.len());
+            let serial = if sequence_window {
+                let conn = link.context("missing sequence-parallel peer")?;
+                self.sequence_prefill(conn, tick, &mut micro, &mut jobs[0].caches, &mut timing)
+                    .await?;
+                &mut micro[..0]
+            } else if head_only && rank == 1 {
                 &mut micro[..0]
             } else if self.tensor_chain && micro.len() == 1 && req.trace_position.is_none() {
                 self.select_trace(micro[0].pos, begin, false);
@@ -1214,8 +1226,8 @@ impl Stage {
                     report["rdma_edges"] = json!(edges);
                 }
             }
-            let [fp32, fp16, bf16, int8, bytes, raw] = link.activation_stats();
-            report["activation_tx"] = json!({"fp32":fp32,"fp16":fp16,"bf16":bf16,"int8":int8,"bytes":bytes,"fp32_bytes":raw});
+            let [fp32, fp16, bf16, int8, bytes, raw, int4] = link.activation_stats();
+            report["activation_tx"] = json!({"fp32":fp32,"fp16":fp16,"bf16":bf16,"int8":int8,"int4":int4,"bytes":bytes,"fp32_bytes":raw});
         }
         if let (Some((begin, base, rounds)), Some((end, wait, count))) = (first_wait, last_wait) {
             if end > begin && wait >= base && wait - base <= end - begin {
@@ -1245,6 +1257,10 @@ impl Stage {
                 "helper_repacked_bytes":after.repacked_bytes-before.repacked_bytes
             });
         }
+        report["sequence_parallel_rows"] = json!(timing.sequence_parallel_rows);
+        report["sequence_parallel_gpu_projections"] =
+            json!(timing.sequence_parallel_gpu_projections);
+        report["sequence_parallel_ane_rows"] = json!(timing.sequence_parallel_ane_rows);
         report["tcp_borrowed_tx"] = json!(timing.tcp_borrowed_tx);
         report["replicated_attention"] = json!(self.plan.replicated_attention());
         report["ack_with_seal"] = json!(sealed);
@@ -1432,7 +1448,8 @@ async fn main() -> Result<()> {
             peers: (1..=n)
                 .map(|i| NodeId::try_from(&[i as u8; 16][..]))
                 .collect::<Result<_, _>>()?,
-            payload_bytes: (stage.plan.spec.dim * 4) as u64,
+            payload_bytes: (stage.plan.spec.dim * if stage.plan.sequence_parallel { 16 } else { 4 })
+                as u64,
             timeout_ms: 30000,
         };
         let pool = Pool::new(infer_transport::required(&tp)?);
@@ -1586,7 +1603,7 @@ async fn main() -> Result<()> {
             link.as_ref(),
             rank,
             1,
-            json!({"manifest":a[3],"weights":stage.plan.hashes[rank],"thermal":1,"coord":1,"window_ack":true,"dag_window":4,"pipeline_rows":stage.resident_limit,"paired":true,"profile_version":1,"driver":stage.driver(),"ready":stage.name(),"tensor_chain":stage.tensor_chain,"usb_bound":!stage.plan.usb_paths.is_empty(),"data_transport":link.as_ref().map_or("local", MatrixLink::data_transport),"ane_plan_admitted":stage.ane.is_some() && stage.plan.metal4_ml_bundle.is_none(),"metal4_ml_admitted":stage.ane.is_some() && stage.plan.metal4_ml_bundle.is_some(),"ane_admission_error":stage.ane_admission_error,"activation":stage.plan.activation,"tensor":stage.plan.tensor,"collective":collective,"prefix_cache":stage.plan.prefix_cache,"kv_handoff":stage.plan.handoff.is_some(),"rank":rank,"resident_bytes":stage.uploads,"direct":stage.plan.direct && n>=3}),
+            json!({"manifest":a[3],"weights":stage.plan.hashes[rank],"thermal":1,"coord":1,"window_ack":true,"dag_window":4,"pipeline_rows":stage.resident_limit,"paired":true,"profile_version":1,"driver":stage.driver(),"ready":stage.name(),"tensor_chain":stage.tensor_chain,"usb_bound":!stage.plan.usb_paths.is_empty(),"data_transport":link.as_ref().map_or("local", MatrixLink::data_transport),"ane_plan_admitted":stage.ane.is_some() && stage.plan.metal4_ml_bundle.is_none(),"metal4_ml_admitted":stage.ane.is_some() && stage.plan.metal4_ml_bundle.is_some(),"ane_admission_error":stage.ane_admission_error,"activation":stage.plan.activation,"tensor":stage.plan.tensor,"sequence_parallel":stage.plan.sequence_parallel,"collective":collective,"prefix_cache":stage.plan.prefix_cache,"kv_handoff":stage.plan.handoff.is_some(),"rank":rank,"resident_bytes":stage.uploads,"direct":stage.plan.direct && n>=3}),
         ),
     )
     .await??;
@@ -1689,6 +1706,15 @@ async fn main() -> Result<()> {
         ensure!(
             stage.plan.collective.is_none() || req.window == 1,
             "alternate collective requires window 1"
+        );
+        ensure!(
+            !stage.plan.sequence_parallel
+                || (req.batch.is_empty()
+                    && !req.live
+                    && !req.speculate
+                    && req.trace_position.is_none()
+                    && req.profile_position.is_none()),
+            "sequence parallel prefill requires one committed, untraced sequence"
         );
         epoch = req.epoch;
         if let Some(conn) = link.as_mut() {

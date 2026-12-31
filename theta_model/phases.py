@@ -77,8 +77,8 @@ def open_phases(repo, binary, arm, model, args):
     check(len(sizes) == 2 and all(1 <= n <= min(4, model.spec(args.context)["layers"]) for n in sizes),
           "Use --phase-split PREFILL_RANKS,DECODE_RANKS with one to four ranks per phase")
     unsupported = ("mac", "c2_worker", "android", "android_only", "apk", "usb_tether",
-                   "tensor", "hybrid", "optimize", "prefix_cache", "speculate", "ane_bundle",
-                   "ane", "metal4_ml_bundle", "transport_record", "prepare_pair", "rdma_port",
+                   "tensor", "sequence_parallel", "hybrid", "optimize", "prefix_cache", "speculate",
+                   "ane_bundle", "ane_tensor_bundles", "ane", "metal4_ml_bundle", "transport_record", "prepare_pair", "rdma_port",
                    "rdma_edge", "rdma_direct", "rdma_tcp_recovery", "cost_table", "profile")
     check(args.op == "run" and args.groups == args.ranks == 1 and args.backends == "cpu"
           and getattr(args, "collective", "direct") == "direct"

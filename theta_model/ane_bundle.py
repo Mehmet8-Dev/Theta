@@ -1,4 +1,4 @@
-"""Export static FFN subgraphs from a standalone Metal rank's exact GGUF weights."""
+"""Export static FFN subgraphs from staged Metal rank weights."""
 import hashlib
 import json
 import platform
@@ -80,15 +80,43 @@ def validate_metal4_bundle(bundle):
               for layer in layers), "Metal 4 ML package digest mismatch")
 
 
+def _convert_tensor_ffn(ct, np, gate, up, down):
+    from coremltools.converters.mil.mil import Builder as mb, types
+
+    with np.errstate(over="ignore"):
+        gate, up, down = (matrix.astype(np.float16) for matrix in (gate, up, down))
+    check(all(np.isfinite(matrix).all() for matrix in (gate, up, down)),
+          "ANE FFN weight exceeds FP16 storage")
+
+    @mb.program(input_specs=[mb.TensorSpec((1, gate.shape[1]), dtype=types.fp32)],
+                opset_version=ct.target.iOS18)
+    def program(hidden):
+        x = mb.cast(x=hidden, dtype="fp16")
+        gated = mb.silu(x=mb.linear(x=x, weight=gate))
+        fused = mb.mul(x=gated, y=mb.linear(x=x, weight=up))
+        return mb.cast(x=mb.linear(x=fused, weight=down), dtype="fp32", name="result")
+
+    return ct.convert(program, convert_to="mlprogram", minimum_deployment_target=ct.target.macOS15,
+                      compute_precision=ct.precision.FLOAT16)
+
+
 def prepare(model, args, *, metal4=False):
     check(platform.system() == "Darwin" and platform.machine() == "arm64",
           "Core ML export requires Apple Silicon macOS")
     import coremltools as ct
     import numpy as np
     full_layer = getattr(args, "full_layer", False)
+    tensor_rank = getattr(args, "tensor_rank", None)
+    tensor_percent = getattr(args, "tensor_percent", None)
+    ffn_blocks = getattr(args, "ffn_blocks", None)
+    check(tensor_rank is None or (not full_layer and not metal4),
+          "Tensor bundles contain only Core ML FFNs")
+    check(tensor_rank is not None or (tensor_percent is None and ffn_blocks is None),
+          "Tensor split options require --tensor-rank")
+    rank = 0 if tensor_rank is None else tensor_rank
     if full_layer:
         from .ane_layer import convert_layer
-    else:
+    elif tensor_rank is None:
         import torch
 
     with model.path.open("rb") as source:
@@ -103,7 +131,11 @@ def prepare(model, args, *, metal4=False):
     check(not target.exists(), "ANE bundle output already exists")
     with tempfile.TemporaryDirectory(prefix=".theta-ane-", dir=target.parent) as stage_tmp:
         root = Path(stage_tmp)
-        plan = stage_files(model, spec, [dict(gpu=True,budget=memory,ns=1,network_ns=0)], False, root, [""])
+        ranks = 1 if tensor_rank is None else 2
+        profiles = [dict(gpu=True, budget=memory, ns=1, network_ns=0) for _ in range(ranks)]
+        plan = stage_files(model, spec, profiles, False, root, [""] * ranks,
+                           tensor=tensor_rank is not None, tensor_percent=tensor_percent,
+                           ffn_blocks=ffn_blocks)
         out = root / "bundle"
         out.mkdir(mode=0o700)
         known = set(selected)
@@ -111,8 +143,8 @@ def prepare(model, args, *, metal4=False):
         parts = {"ffn_gate", "ffn_up", "ffn_down", "ffn_swiglu"}
         if full_layer:
             parts.update({"attn_q", "attn_k", "attn_v", "attn_qkv", "attn_output", "attn_norm", "ffn_norm"})
-        with (root / "0.bin").open("rb") as source:
-            for tensor in plan["weights"][0]:
+        with (root / f"{rank}.bin").open("rb") as source:
+            for tensor in plan["weights"][rank]:
                 name = tensor["name"].split(".")
                 rows, cols, kind = tensor["rows"], tensor["cols"], tensor["kind"]
                 size = rows * stride(kind,cols)
@@ -133,7 +165,7 @@ def prepare(model, args, *, metal4=False):
                 check(np.isfinite(dense).all(), "Invalid FFN weights")
                 matrices.setdefault(int(name[1]), {})[name[-1]] = dense.reshape(rows,cols)
 
-        if not full_layer:
+        if not full_layer and tensor_rank is None:
             class Ffn(torch.nn.Module):
                 def __init__(self, gate, up, down):
                     super().__init__()
@@ -158,16 +190,23 @@ def prepare(model, args, *, metal4=False):
                 else:
                     gate, up = group["ffn_gate"], group["ffn_up"]
                 down = group["ffn_down"]
-                check(gate.shape == up.shape == (spec["ffn"], spec["dim"])
-                      and down.shape == (spec["dim"],spec["ffn"]), "Invalid static ANE FFN shape")
+                width = spec["ffn"]
+                if tensor_rank is not None:
+                    cut = plan["tensor_layout"]["ffn_cuts"][layer]
+                    width = cut if rank == 0 else width - cut
+                check(gate.shape == up.shape == (width, spec["dim"])
+                      and down.shape == (spec["dim"], width), "Invalid static ANE FFN shape")
                 pinned_bytes += gate.nbytes + up.nbytes + down.nbytes
-                graph = torch.jit.trace(Ffn(gate, up, down).eval(), torch.zeros(1, spec["dim"]))
-                converted = ct.convert(
-                    graph, convert_to="mlprogram", minimum_deployment_target=ct.target.macOS15,
-                    inputs=[ct.TensorType(name="hidden", shape=(1,spec["dim"]),dtype=np.float32)],
-                    outputs=[ct.TensorType(name="result",dtype=np.float32)],
-                    compute_precision=ct.precision.FLOAT16,
-                )
+                if tensor_rank is not None:
+                    converted = _convert_tensor_ffn(ct, np, gate, up, down)
+                else:
+                    graph = torch.jit.trace(Ffn(gate, up, down).eval(), torch.zeros(1, spec["dim"]))
+                    converted = ct.convert(
+                        graph, convert_to="mlprogram", minimum_deployment_target=ct.target.macOS15,
+                        inputs=[ct.TensorType(name="hidden", shape=(1,spec["dim"]),dtype=np.float32)],
+                        outputs=[ct.TensorType(name="result",dtype=np.float32)],
+                        compute_precision=ct.precision.FLOAT16,
+                    )
             source = (root if metal4 else out) / f"{layer}.mlpackage"
             converted.save(str(source))
             if metal4:
@@ -176,11 +215,13 @@ def prepare(model, args, *, metal4=False):
         suffix = "mtlpackage" if metal4 else "mlpackage"
         packages = {str(layer): package_digest(out / f"{layer}.{suffix}") for layer in selected}
         manifest = dict(
-            version=2, weights=plan["hashes"][0], gguf_sha256=gguf_sha256, rank=0,
+            version=2, weights=plan["hashes"][rank], gguf_sha256=gguf_sha256, rank=rank,
             width=spec["dim"], shape=[1, spec["dim"]], input_type="fp32", output_type="fp32",
             compute_precision="fp16", converter=ct.__version__,
             layers=selected, bytes=pinned_bytes, context=args.context, packages=packages,
         )
+        if tensor_rank is not None:
+            manifest["tensor"] = True
         if full_layer:
             manifest.update(version=3, state_sequences=args.state_sequences,
                             kv_width=spec["kv"] * (spec["dim"] // spec["heads"]))

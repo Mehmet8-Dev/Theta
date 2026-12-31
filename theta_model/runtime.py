@@ -238,6 +238,7 @@ class Group:
                   and not args.hybrid and not args.tensor,
                   "Mac TCP ring requires two or three explicitly addressed remote workers and pipeline placement")
         self.ane_bundle = getattr(args, "ane_bundle", None)
+        self.ane_tensor_bundles = getattr(args, "ane_tensor_bundles", None)
         self.ane_mode = getattr(args, "ane", None)
         self.metal4_ml_bundle = getattr(args, "metal4_ml_bundle", None)
         if self.metal4_ml_bundle:
@@ -349,9 +350,27 @@ class Group:
         check(self.collective == "direct" or (
             self.tensor and args.window == 1 and not self.usb_peer
             and not (self.rdma_ports or self.rdma_edges)
-            and getattr(args, "activation", "fp32") == "fp32"
+            and (self.collective == "ring" or getattr(args, "activation", "fp32") == "fp32")
             and getattr(args, "reduce_block", None) is None
-        ), "Alternate collectives require FP32 TCP, tensor placement and window 1")
+        ), "Alternate collectives require TCP, tensor placement and window 1. Only ring supports compact encoding")
+        self.sequence_parallel = getattr(args, "sequence_parallel", False)
+        check(not self.sequence_parallel or (
+            self.n == 2 and self.tensor and args.tensor_sync == "full"
+            and args.window in (2, 4)
+            and self.collective == "direct" and not (self.rdma_ports or self.rdma_edges)
+            and not getattr(args, "optimize", False) and args.op in ("run", "serve")
+            and not getattr(args, "speculate", False) and not getattr(args, "continuous", False)
+            and getattr(args, "trace_position", None) is None
+            and getattr(args, "profile_position", None) is None
+        ), "Sequence parallel prefill requires TP2, --tensor-sync full and window 2 or 4")
+        if self.ane_tensor_bundles:
+            check(platform.system() == "Darwin" and platform.machine() == "arm64"
+                  and self.sequence_parallel and not self.remote_ranks and not args.android
+                  and getattr(args, "groups", 1) == 1 and len(self.ane_tensor_bundles) == 2
+                  and set(args.backends.split(",")) <= {"metal", "metal:0"}
+                  and not (self.ane_bundle or self.ane_mode or self.metal4_ml_bundle),
+                  "Rank-specific Core ML bundles require local Apple Silicon Metal TP2 sequence parallelism")
+            self.ane_reason = "compute_plan_only"
         self.prefix_cache = getattr(args, "prefix_cache", False)
         check(not self.prefix_cache or (
             self.n == 1 and not self.remote_ranks and not args.android
@@ -469,8 +488,14 @@ class Group:
             apple_local = (platform.system() == "Darwin" and platform.machine() == "arm64"
                            and not args.android and self.n == 1)
             working_set = None
-            if self.handoff:
-                gpu = False
+            if self.handoff or self.sequence_parallel:
+                gpu = names[i] != "cpu"
+                if self.sequence_parallel and gpu:
+                    probe = stage_probe(self.command(serial, d, ["identity", names[i]]))
+                    names[i] = probe["backend"].split()[0]
+                    working_set = probe.get("recommended_working_set_bytes")
+                    gpu = not names[i].startswith("cpu:")
+                    names[i] = names[i] if gpu else "cpu"
                 cost = 1
             elif c2_leaf:
                 gpu = names[i] != "cpu"
@@ -626,10 +651,14 @@ class Group:
             self.plan["rdma_edges"] = self.rdma_edges
         if self.ane_bundle:
             self.plan["ane_bundle"] = str(self.ane_bundle.resolve())
+        if self.ane_tensor_bundles:
+            self.plan["ane_tensor_bundles"] = [str(bundle.resolve()) for bundle in self.ane_tensor_bundles]
             self.plan["ane_auto"] = self.ane_mode == "auto"
         if self.metal4_ml_bundle:
             self.plan["metal4_ml_bundle"] = str(self.metal4_ml_bundle.resolve())
         self.tensor = self.plan["tensor"]
+        if self.sequence_parallel:
+            self.plan["sequence_parallel"] = True
         collective_estimates = None
         if self.collective == "auto":
             from .collective import select
@@ -657,7 +686,7 @@ class Group:
                 self.hub = paths[0][0]
             self.plan["usb_paths"] = paths
         activation = getattr(args, "activation", "fp32")
-        check(activation in ("fp32", "auto", "fp16", "bf16", "int8"), "Invalid activation format")
+        check(activation in ("fp32", "auto", "fp16", "bf16", "int8", "int4", "q4"), "Invalid activation format")
         if choice is not None:
             self.plan["placement_id"]=choice["id"]
             if self.tensor:
@@ -752,12 +781,18 @@ class Group:
         if self.handoff:
             check(all(stage.get("kv_handoff") is True for stage in self.ready),
                   "All phase ranks must acknowledge KV handoff")
+        if self.sequence_parallel:
+            check(all(stage.get("sequence_parallel") is True for stage in self.ready),
+                  "Every tensor rank must acknowledge sequence prefill")
         if self.prefix_cache:
             check(self.ready[0].get("prefix_cache") is True,
                   "The stage must acknowledge the private prefix cache")
         if self.ane_mode != "auto" and self.ane_bundle:
             check(self.ready[0].get("ane_plan_admitted"),
                   "Core ML plan was not admitted")
+        if self.ane_tensor_bundles:
+            check(all(stage.get("ane_plan_admitted") for stage in self.ready),
+                  "Both tensor ranks must admit their Core ML FFN bundles")
         if self.metal4_ml_bundle:
             check(self.ready[0].get("metal4_ml_admitted"), "Metal 4 ML plan was not admitted")
         self.ready[0]["ane_selection"] = self.ane_reason
@@ -821,6 +856,8 @@ class Group:
 
     def generate(self, prompt, count, batch=(), admit=None, complete=None, *, replay_ids=None, handoff=None):
         check(self.valid, "Restart the group after a failed request")
+        check(not self.sequence_parallel or (not batch and admit is None),
+              "Sequence parallel prefill accepts one sequence per request")
         check(not self.prefix_cache or (admit is None and complete is None),
               "Prefix cache is limited to private batch requests")
         check(not self.rdma_direct or (not batch and admit is None and complete is None),

@@ -326,7 +326,7 @@ impl MatrixLink {
     pub fn compact(&self) -> bool {
         self.mode != Mode::Full
     }
-    pub fn activation_stats(&self) -> [u64; 6] {
+    pub fn activation_stats(&self) -> [u64; 7] {
         self.stats.snapshot()
     }
 
@@ -445,6 +445,7 @@ impl MatrixLink {
                     chunk,
                     &mut scratch,
                     (i + 1) * self.block >= length,
+                    self.mode,
                 )
                 .await?
             {
@@ -467,8 +468,9 @@ impl MatrixLink {
         part: &[f32],
         scratch: &mut Vec<u8>,
         last: bool,
+        mode: Mode,
     ) -> Result<Option<u8>> {
-        let packed = self.mode.encode_into(part.iter().copied(), scratch);
+        let packed = mode.encode_into(part.iter().copied(), scratch);
         if let Some(tag) = packed {
             h[6] = tag;
             h[56..64].copy_from_slice(&(scratch.len() as u64).to_be_bytes());
@@ -510,7 +512,7 @@ impl MatrixLink {
         self.sum_algorithm
     }
 
-    /// Configure the FP32 collective before any model traffic starts.
+    /// Configure the TCP collective before any model traffic starts.
     pub async fn configure_sum(
         &mut self,
         requested: super::collective::Algorithm,
@@ -523,11 +525,11 @@ impl MatrixLink {
         ensure!(
             (2..=4).contains(&n)
                 && me < n
-                && !self.compact()
+                && (!self.compact() || requested == Algorithm::Ring)
                 && !self.incremental()
                 && self.rdma.is_empty()
                 && self.sum_algorithm.is_none(),
-            "alternate SUM requires a two- to four-rank FP32 TCP group"
+            "alternate SUM requires two to four TCP ranks and allows compact encoding on ring only"
         );
         let algorithm = if requested == Algorithm::Recursive && !n.is_power_of_two() {
             Algorithm::Ring
@@ -895,7 +897,7 @@ impl MatrixLink {
     pub async fn send(&self, step: u32, shape: [usize; 2], values: &[f32]) -> Result<()> {
         self.check_send(step, shape, values)?;
         let mut peers = self.peers.iter();
-        let send = |(&peer, conn)| self.send_peer(peer, conn, step, shape, values);
+        let send = |(&peer, conn)| self.send_peer(peer, conn, step, shape, values, self.mode);
         let first = peers.next();
         let second = peers.next();
         let third = peers.next();
@@ -923,8 +925,22 @@ impl MatrixLink {
     ) -> Result<()> {
         self.check_send(step, shape, values)?;
         let conn = self.peers.get(&peer).context("unknown stage")?;
-        self.send_peer(peer, conn, step, shape, values).await
+        self.send_peer(peer, conn, step, shape, values, self.mode)
+            .await
     }
+    pub(super) async fn send_fp32(
+        &self,
+        peer: usize,
+        step: u32,
+        shape: [usize; 2],
+        values: &[f32],
+    ) -> Result<()> {
+        self.check_send(step, shape, values)?;
+        let conn = self.peers.get(&peer).context("unknown collective peer")?;
+        self.send_peer(peer, conn, step, shape, values, Mode::Full)
+            .await
+    }
+
     pub async fn send_vec(
         &self,
         peer: usize,
@@ -1046,6 +1062,7 @@ impl MatrixLink {
         step: u32,
         shape: [usize; 2],
         values: &[f32],
+        mode: Mode,
     ) -> Result<()> {
         if let Some(lane) = self.rdma_for(peer, step, true) {
             return self
@@ -1063,6 +1080,7 @@ impl MatrixLink {
                 part,
                 &mut scratch,
                 (index + 1) * self.block >= values.len(),
+                mode,
             )
             .await?;
         }
@@ -1093,7 +1111,8 @@ impl MatrixLink {
         payload.resize(n, 0.);
         self.receive_into(source, rx_step, shape, payload.as_mut_slice(), None)
             .await?;
-        self.send_peer(target, dest, tx_step, shape, &payload).await
+        self.send_peer(target, dest, tx_step, shape, &payload, self.mode)
+            .await
     }
 
     pub async fn receive_from(
@@ -1523,7 +1542,7 @@ mod tests {
             );
             assert_eq!(part, b.receive_from(0, step, shape).await.unwrap());
         }
-        let [_, _, _, _, bytes, raw] = a.activation_stats();
+        let [_, _, _, _, bytes, raw, _] = a.activation_stats();
         assert!(bytes > 0 && bytes < raw);
     }
 

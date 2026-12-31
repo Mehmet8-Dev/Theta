@@ -461,6 +461,85 @@ async fn recursive_sum<'a>(
     })
 }
 
+/// Contiguous token rows assigned to this rank. Each row retains its
+/// complete hidden dimension for normalization and residual addition.
+pub fn sequence_extent(shape: [usize; 2], rank: usize) -> std::ops::Range<usize> {
+    let first = shape[0].div_ceil(2) * shape[1];
+    if rank == 0 {
+        0..first
+    } else {
+        first..shape[0] * shape[1]
+    }
+}
+
+fn sequence_peer(link: &MatrixLink, call: Call, rows: &[f32]) -> Result<usize> {
+    let plan = link.plan();
+    ensure!(
+        plan.peers.len() == 2
+            && plan.rank < 2
+            && (2..=4).contains(&call.shape[0])
+            && call.group == plan.run_id
+            && call.epoch == plan.epoch
+            && super::matrix::elements(plan, call.sequence, call.shape)? == rows.len(),
+        "invalid sequence collective"
+    );
+    Ok(1 - plan.rank as usize)
+}
+
+/// Publish sequence-owned rows to both tensor ranks. Each row has exactly
+/// one writer. FP32 gather preserves the owner's output on both replicas.
+pub async fn sequence_all_gather(link: &MatrixLink, call: Call, rows: &mut [f32]) -> Result<()> {
+    let peer = sequence_peer(link, call, rows)?;
+    let cut = sequence_extent(call.shape, 0).end;
+    let (left, right) = rows.split_at_mut(cut);
+    let (owned, incoming) = if peer == 1 {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    tokio::try_join!(
+        link.send_fp32(peer, call.sequence, [1, owned.len()], owned),
+        link.receive_into(peer, call.sequence, [1, incoming.len()], incoming, None),
+    )?;
+    Ok(())
+}
+
+/// Receive only this rank's token rows. A contribution may be encoded at
+/// low precision, but the owner performs the sum and retains it in FP32.
+pub async fn sequence_reduce_scatter(
+    link: &MatrixLink,
+    call: Call,
+    partial: &mut [f32],
+    scratch: &mut [f32],
+) -> Result<()> {
+    let peer = sequence_peer(link, call, partial)?;
+    let cut = sequence_extent(call.shape, 0).end;
+    let (left, right) = partial.split_at_mut(cut);
+    let (owned, outgoing) = if peer == 1 {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    let incoming = scratch
+        .get_mut(..owned.len())
+        .context("missing sequence receive workspace")?;
+    tokio::try_join!(
+        link.send_to(peer, call.sequence, [1, outgoing.len()], outgoing),
+        link.receive_into(
+            peer,
+            call.sequence,
+            [1, incoming.len()],
+            &mut *incoming,
+            None
+        ),
+    )?;
+    for (dst, src) in owned.iter_mut().zip(incoming) {
+        *dst += *src;
+        ensure!(dst.is_finite(), "nonfinite sequence SUM");
+    }
+    Ok(())
+}
+
 /// Reduce one shard at each rank, then circulate the reduced shards. Each
 /// round has its own authenticated step, even when two shards have equal size.
 async fn ring_sum<'a>(
@@ -501,9 +580,16 @@ async fn ring_sum<'a>(
             let input = &local[tx];
             let out = &mut scratch[..rx.len()];
             let step = base + 1 + (round + usize::from(gather) * (n - 1)) as u32;
+            let send = async {
+                if gather {
+                    link.send_fp32(next, step, [1, input.len()], input).await
+                } else {
+                    link.send_to(next, step, [1, input.len()], input).await
+                }
+            };
             tokio::try_join!(
-                link.send_to(next, step, [1, input.len()], input),
-                link.receive_into(prev, step, [1, out.len()], &mut *out, None),
+                send,
+                link.receive_into(prev, step, [1, out.len()], &mut *out, None)
             )?;
             if gather {
                 local[rx].copy_from_slice(out);
@@ -697,6 +783,45 @@ mod tests {
             }))
             .await;
             result?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn compact_ring_publishes_the_same_sum_to_every_rank() -> Result<()> {
+        use futures_util::future::try_join_all;
+
+        for (mode, counter, tolerance) in [("int8", 3, 0.1), ("int4", 6, 1.5)] {
+            let (channels, bundles, _pool) =
+                crate::tests::cluster_credentials(3, 65536, 1, None, 1);
+            let peers = try_join_all(channels.into_iter().zip(bundles).map(
+                |(channel, pem)| async move {
+                    let mut link = channel.matrix_link().await?;
+                    link.set_activation_mode(mode)?;
+                    link.configure_sum(Algorithm::Ring, pem.as_bytes()).await?;
+                    Ok::<_, anyhow::Error>(link)
+                },
+            ))
+            .await?;
+            let results = try_join_all(peers.iter().enumerate().map(|(rank, link)| async move {
+                let mut row = std::array::from_fn::<_, 11, _>(|i| (i + rank) as f32);
+                let mut scratch = [0.; 4];
+                let call = Call::new(link.plan(), 1, [1, row.len()]);
+                sum_borrowed(link, call, &mut row, &mut scratch, false).await?;
+                let stats = link.activation_stats();
+                assert_eq!(stats[counter], 2);
+                assert_eq!(stats[0], 2);
+                assert!(stats[4] < stats[5]);
+                link.seal().await?;
+                Ok::<_, anyhow::Error>(row)
+            }))
+            .await?;
+            for result in &results {
+                assert_eq!(result, &results[0]);
+                for (i, value) in result.iter().enumerate() {
+                    assert!((*value - (3 * i + 3) as f32).abs() <= tolerance);
+                }
+            }
         }
         Ok(())
     }

@@ -7,6 +7,9 @@ use std::path::Path;
 struct Contract {
     version: u32,
     weights: String,
+    rank: Option<usize>,
+    #[serde(default)]
+    tensor: bool,
     width: usize,
     layers: Vec<usize>,
     bytes: usize,
@@ -44,6 +47,7 @@ impl AppleFfn {
         layers: std::ops::Range<usize>,
         budget: usize,
         metal4: bool,
+        tensor_rank: Option<usize>,
     ) -> Result<Self> {
         let contract: Contract =
             serde_json::from_slice(&std::fs::read(bundle.join("manifest.json"))?)?;
@@ -54,6 +58,11 @@ impl AppleFfn {
                 } else {
                     contract.engine.is_none()
                 })
+                && match tensor_rank {
+                    Some(rank) =>
+                        contract.tensor && contract.version == 2 && contract.rank == Some(rank),
+                    None => !contract.tensor,
+                }
                 && contract.weights == weights
                 && contract.width == spec.dim
                 && !contract.layers.is_empty()

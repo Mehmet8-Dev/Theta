@@ -83,6 +83,72 @@ class Native(unittest.TestCase):
         self.model = Model(self.path)
 
     @unittest.skipUnless(os.getenv("THETA_STAGE_BIN"), "requires stage executable")
+    def test_tp2_sequence_prefill_and_low_bit_communication(self):
+        from unittest.mock import patch
+
+        binary = Path(os.environ["THETA_STAGE_BIN"]).resolve()
+        repo = Path(__file__).resolve().parents[1]
+        options = dict(op="run", ranks=2, android=[], apk=False, tensor=True, tensor_sync="full",
+                       hub="127.0.0.1", context=32, backends="cpu", profile=None,
+                       memory="32", hybrid=False, window=4)
+        ids = [1, 3, 4, 0, 4, 3, 4]
+        with patch("theta_model.runtime.stage_probe", return_value=dict(backend="cpu:theta", ns=1)):
+            with Group(repo, binary, None, self.model, argparse.Namespace(**options)) as g:
+                expected = g.generate("", 4, replay_ids=ids)["tokens"]
+            for mode, counter in [("fp32", None), ("int8", "int8"), ("int4", "int4"), ("q4", "int4")]:
+                with self.subTest(mode=mode):
+                    args = argparse.Namespace(**options, sequence_parallel=True, activation=mode)
+                    with Group(repo, binary, None, self.model, args) as g:
+                        result = g.generate("", 4, replay_ids=ids)
+                        self.assertEqual(result["tokens"], expected)
+                        for rank in result["profile"]:
+                            self.assertEqual(rank["sequence_parallel_rows"], len(ids))
+                            if counter:
+                                wire = rank["activation_tx"]
+                                self.assertGreater(wire[counter], 0)
+                                self.assertLess(wire["bytes"], wire["fp32_bytes"])
+
+    @unittest.skipUnless(
+        all(os.getenv(key) for key in ("THETA_STAGE_BIN", "THETA_SP_GGUF", "THETA_SP_GPU_BACKENDS")),
+        "requires a stage executable, real GGUF and two explicit GPU backends",
+    )
+    def test_real_gguf_gpu_sequence_parallel_matches_cpu_for_each_wire_format(self):
+        from unittest.mock import patch
+        from theta_model.runtime import stage_probe
+
+        binary = Path(os.environ["THETA_STAGE_BIN"]).resolve()
+        repo = Path(__file__).resolve().parents[1]
+        model = Model(Path(os.environ["THETA_SP_GGUF"]))
+        backends = os.environ["THETA_SP_GPU_BACKENDS"]
+        prompts = ("Once upon a time there was a little dog named Max.",
+                   "The little bird flew over the green tree.")
+        options = dict(op="run", ranks=2, android=[], apk=False, tensor=True, tensor_sync="full",
+                       hub="127.0.0.1", context=48, profile=None, memory="512", hybrid=False, window=4)
+
+        def identity_only(command):
+            self.assertIn("identity", command)
+            return stage_probe(command)
+
+        with patch("theta_model.runtime.stage_probe", side_effect=identity_only):
+            for mode in ("fp32", "int8", "int4"):
+                with self.subTest(mode=mode):
+                    shared = dict(**options, sequence_parallel=True, activation=mode)
+                    with Group(repo, binary, None, model, argparse.Namespace(**shared, backends="cpu")) as cpu:
+                        expected = [cpu.generate(prompt, 6)["tokens"] for prompt in prompts]
+                    with Group(repo, binary, None, model, argparse.Namespace(**shared, backends=backends)) as gpu:
+                        self.assertTrue(all(not row["ready"].startswith("cpu:") for row in gpu.ready))
+                        for prompt, tokens in zip(prompts, expected, strict=True):
+                            result = gpu.generate(prompt, 6)
+                            self.assertEqual(result["tokens"], tokens)
+                            for row in result["profile"]:
+                                self.assertGreater(row["sequence_parallel_rows"], 1)
+                                self.assertGreater(row["sequence_parallel_gpu_projections"], 0)
+                                if mode != "fp32":
+                                    wire = row["activation_tx"]
+                                    self.assertGreater(wire[mode], 0)
+                                    self.assertLess(wire["bytes"], wire["fp32_bytes"])
+
+    @unittest.skipUnless(os.getenv("THETA_STAGE_BIN"), "requires stage executable")
     def test_phase_groups_import_kv_across_different_layer_cuts(self):
         from concurrent.futures import ThreadPoolExecutor
         from theta_model.phases import open_phases
@@ -193,6 +259,16 @@ class Native(unittest.TestCase):
                     expected = "ring" if algorithm == "auto" else algorithm
                     self.assertTrue(all(stage["collective"] == expected for stage in group.ready))
                     results.append(group.generate("aa", 3)["tokens"])
+            for mode in ("int8", "int4"):
+                with self.subTest(ring_activation=mode):
+                    args = argparse.Namespace(**options, collective="ring", activation=mode)
+                    with Group(repo, binary, None, self.model, args) as group:
+                        response = group.generate("aa", 3)
+                        self.assertEqual(response["tokens"], results[0])
+                        for rank in response["profile"]:
+                            wire = rank["activation_tx"]
+                            self.assertGreater(wire[mode], 0)
+                            self.assertLess(wire["bytes"], wire["fp32_bytes"])
         self.assertEqual(results, [results[0]] * 5)
 
     @unittest.skipUnless(os.getenv("THETA_STAGE_BIN"), "requires stage executable")

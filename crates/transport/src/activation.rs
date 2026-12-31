@@ -8,6 +8,7 @@ pub const F32: u8 = 2;
 const F16: u8 = 5;
 const BF16: u8 = 6;
 const I8: u8 = 7;
+const I4: u8 = 8;
 
 #[derive(Default, Clone, Copy, PartialEq)]
 pub enum Mode {
@@ -16,6 +17,7 @@ pub enum Mode {
     Half,
     Bfloat,
     Int8,
+    Int4,
     Auto,
 }
 
@@ -26,6 +28,7 @@ impl Mode {
             "fp16" => Self::Half,
             "bf16" => Self::Bfloat,
             "int8" => Self::Int8,
+            "int4" | "q4" => Self::Int4,
             "auto" => Self::Auto,
             _ => bail!("unknown activation format"),
         })
@@ -36,6 +39,7 @@ impl Mode {
             F16 if matches!(self, Self::Half | Self::Auto) => n * 2,
             BF16 if matches!(self, Self::Bfloat | Self::Auto) => n * 2,
             I8 if matches!(self, Self::Int8 | Self::Auto) && n >= 2 => n + 4,
+            I4 if self == Self::Int4 && n >= 2 => n.div_ceil(2) + 4,
             _ => bail!("unnegotiated activation format"),
         };
         Ok(bytes)
@@ -59,7 +63,7 @@ impl Mode {
         let energy = x.clone().map(|v| f64::from(v).powi(2)).sum::<f64>();
         buf.clear();
         buf.reserve(x.len() * 2 + 4);
-        for tag in [I8, F16, BF16] {
+        for tag in [I4, I8, F16, BF16] {
             let Ok(size) = self.size(tag, x.len()) else {
                 continue;
             };
@@ -68,10 +72,11 @@ impl Mode {
             }
             buf.clear();
             let mut error = 0.;
-            let scale = if tag == I8 {
+            let scale = if matches!(tag, I4 | I8) {
                 let peak = x.clone().fold(0f32, |m, v| m.max(v.abs()));
-                let scale = if peak == 0. { 1. } else { peak / 127. };
-                if !scale.is_normal() {
+                let divisor = if tag == I4 { 7. } else { 127. };
+                let scale = if peak == 0. { 1. } else { peak / divisor };
+                if !scale.is_normal() || !(scale * divisor).is_finite() {
                     continue;
                 }
                 buf.extend(scale.to_le_bytes());
@@ -79,8 +84,18 @@ impl Mode {
             } else {
                 1.
             };
-            for v in x.clone() {
+            for (index, v) in x.clone().enumerate() {
                 let restored = match tag {
+                    I4 => {
+                        let q = (v / scale).round_ties_even().clamp(-7., 7.) as i8;
+                        let half = (q as u8) & 15;
+                        if index % 2 == 0 {
+                            buf.push(half);
+                        } else {
+                            *buf.last_mut().unwrap() |= half << 4;
+                        }
+                        q as f32 * scale
+                    }
                     I8 => {
                         let q = (v / scale).round_ties_even().clamp(-127., 127.) as i8;
                         buf.push(q as u8);
@@ -107,6 +122,29 @@ impl Mode {
     }
 }
 
+fn wire_size(tag: u8, n: usize) -> Result<usize> {
+    (if tag == I4 { Mode::Int4 } else { Mode::Auto }).size(tag, n)
+}
+
+fn nibble(byte: u8, index: usize) -> Result<f32> {
+    let q = ((byte >> (4 * (index % 2))) & 15) as i8;
+    ensure!(q != 8, "invalid signed INT4 activation");
+    Ok(((q << 4) >> 4) as f32)
+}
+
+fn int4_scale(wire: &[u8], n: usize) -> Result<f32> {
+    let scale = f32::from_le_bytes(wire[..4].try_into()?);
+    ensure!(
+        scale.is_normal() && scale > 0. && (7. * scale).is_finite(),
+        "invalid INT4 scale"
+    );
+    ensure!(
+        n % 2 == 0 || wire[4 + n / 2] & 0xf0 == 0,
+        "invalid INT4 padding"
+    );
+    Ok(scale)
+}
+
 // Check the encoded representation without expanding it into a host FP32 row.
 // The caller already checked the negotiated tag and payload length.
 pub(super) fn validate_wire(tag: u8, bytes: &[u8]) -> Result<()> {
@@ -119,6 +157,13 @@ pub(super) fn validate_wire(tag: u8, bytes: &[u8]) -> Result<()> {
             bytes
                 .chunks_exact(2)
                 .all(|b| u16::from_le_bytes(b.try_into().unwrap()) & mask != mask)
+        }
+        I4 => {
+            let scale = f32::from_le_bytes(bytes[..4].try_into()?);
+            scale.is_normal()
+                && scale > 0.
+                && (7. * scale).is_finite()
+                && bytes[4..].iter().all(|&v| v & 15 != 8 && v >> 4 != 8)
         }
         I8 => {
             let scale = f32::from_le_bytes(bytes[..4].try_into()?);
@@ -136,12 +181,25 @@ pub(super) fn validate_wire(tag: u8, bytes: &[u8]) -> Result<()> {
 /// Expand the received prefix backwards into its final aligned f32 storage.
 /// INT8's four-byte scale shifts samples 0 and 1 into the same output word.
 pub(super) fn expand(tag: u8, dst: &mut [f32]) -> Result<()> {
-    let bytes = Mode::Auto.size(tag, dst.len())?;
+    let bytes = wire_size(tag, dst.len())?;
     ensure!(
         bytes <= std::mem::size_of_val(dst),
         "invalid compact extent"
     );
     match tag {
+        I4 => {
+            let wire = bytemuck::cast_slice::<_, u8>(dst);
+            let scale = int4_scale(wire, dst.len())?;
+            let first = wire[4];
+            for i in (0..dst.len()).rev() {
+                let byte = if i < 2 {
+                    first
+                } else {
+                    bytemuck::cast_slice::<_, u8>(dst)[4 + i / 2]
+                };
+                dst[i] = nibble(byte, i)? * scale;
+            }
+        }
         I8 => {
             let wire: &[u8] = bytemuck::cast_slice(dst);
             let scale = f32::from_le_bytes(wire[..4].try_into()?);
@@ -176,10 +234,16 @@ pub(super) fn expand(tag: u8, dst: &mut [f32]) -> Result<()> {
 
 pub fn decode(tag: u8, data: &[u8], dst: &mut [f32]) -> Result<()> {
     ensure!(
-        data.len() == Mode::Auto.size(tag, dst.len())?,
+        data.len() == wire_size(tag, dst.len())?,
         "bad activation length"
     );
     match tag {
+        I4 => {
+            let scale = int4_scale(data, dst.len())?;
+            for (i, out) in dst.iter_mut().enumerate() {
+                *out = nibble(data[4 + i / 2], i)? * scale;
+            }
+        }
         I8 => {
             let scale = f32::from_le_bytes(data[..4].try_into()?);
             ensure!(scale.is_normal() && scale > 0., "invalid INT8 scale");
@@ -205,20 +269,21 @@ pub fn decode(tag: u8, data: &[u8], dst: &mut [f32]) -> Result<()> {
 }
 
 #[derive(Default)]
-pub struct Stats([AtomicU64; 6]);
+pub struct Stats([AtomicU64; 7]);
 impl Stats {
     pub fn record(&self, tag: u8, n: usize, bytes: usize) {
         let index = match tag {
             F16 => 1,
             BF16 => 2,
             I8 => 3,
+            I4 => 6,
             _ => 0,
         };
         self.0[index].fetch_add(1, Ordering::Relaxed);
         self.0[4].fetch_add(bytes as u64, Ordering::Relaxed);
         self.0[5].fetch_add((4 * n) as u64, Ordering::Relaxed);
     }
-    pub fn snapshot(&self) -> [u64; 6] {
+    pub fn snapshot(&self) -> [u64; 7] {
         std::array::from_fn(|i| self.0[i].load(Ordering::Relaxed))
     }
 }
@@ -231,7 +296,7 @@ mod tests {
     fn compact_prefix_expands_in_place_even_at_scale_overlap() {
         for n in [2, 3, 4, 127, 512, 2049] {
             let input: Vec<_> = (0..n).map(|i| (i as f32 - 1.5) / 4.).collect();
-            for mode in [Mode::Int8, Mode::Half, Mode::Bfloat] {
+            for mode in [Mode::Int4, Mode::Int8, Mode::Half, Mode::Bfloat] {
                 let (tag, bytes) = mode.encode(&input).unwrap();
                 let mut expected = vec![0.; n];
                 decode(tag, &bytes, &mut expected).unwrap();
@@ -244,6 +309,25 @@ mod tests {
         let mut bad = [1f32, 0.];
         bytemuck::cast_slice_mut::<_, u8>(&mut bad)[4] = 128;
         assert!(expand(I8, &mut bad).is_err());
+    }
+
+    #[test]
+    fn int4_is_packed_and_rejects_noncanonical_blocks() {
+        let input = [-7., -3., 0., 3., 7.];
+        let (tag, encoded) = Mode::Int4.encode(&input).unwrap();
+        assert_eq!(tag, I4);
+        assert_eq!(encoded.len(), 4 + input.len().div_ceil(2));
+        assert_eq!(&encoded[4..], &[0xd9, 0x30, 0x07]);
+        let mut decoded = [0.; 5];
+        decode(I4, &encoded, &mut decoded).unwrap();
+        assert_eq!(decoded, input);
+        let mut bad = encoded.clone();
+        bad[4] = 0x08;
+        assert!(decode(I4, &bad, &mut decoded).is_err());
+        let mut bad = encoded;
+        bad[6] |= 0x10;
+        assert!(decode(I4, &bad, &mut decoded).is_err());
+        assert!(Mode::Int8.size(I4, 5).is_err());
     }
 
     #[test]
