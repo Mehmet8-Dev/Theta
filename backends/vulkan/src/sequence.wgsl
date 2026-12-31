@@ -77,3 +77,29 @@ fn merge(@builtin(global_invocation_id) id: vec3<u32>) {
         residual[i] += projected(span.start + i) + remote;
     }
 }
+
+@group(0) @binding(8) var<storage, read> norm_weights: array<f32>;
+var<workgroup> squares: array<f32, 128>;
+
+@compute @workgroup_size(128)
+fn normalize(@builtin(local_invocation_index) lane: u32,
+             @builtin(workgroup_id) group: vec3<u32>) {
+    let offset = group.x * span.width;
+    var sum = 0.0;
+    for (var i = lane; i < span.width; i += 128u) {
+        let x = residual[offset + i];
+        sum += x * x;
+    }
+    squares[lane] = sum;
+    for (var stride = 64u; stride > 0u; stride /= 2u) {
+        workgroupBarrier();
+        if lane < stride {
+            squares[lane] += squares[lane + stride];
+        }
+    }
+    workgroupBarrier();
+    let scale = inverseSqrt(squares[0] / f32(span.width) + bitcast<f32>(span.tag));
+    for (var i = lane; i < span.width; i += 128u) {
+        wire[offset + i] = bitcast<u32>(norm_weights[i] * (residual[offset + i] * scale));
+    }
+}

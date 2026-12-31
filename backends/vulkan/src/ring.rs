@@ -221,6 +221,10 @@ impl Slot {
         Ok(())
     }
 
+    pub(super) fn is_mapped(&self) -> bool {
+        self.mapped
+    }
+
     pub fn mark_readable(&mut self) {
         self.mapped = true;
     }

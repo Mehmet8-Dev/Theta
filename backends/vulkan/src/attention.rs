@@ -264,7 +264,20 @@ impl Vulkan {
         caches: &mut [&mut Option<DeviceCache>],
         defer: bool,
     ) -> Result<Option<Pending>> {
+        self.run_rows_from(ops, caches, defer, None)
+    }
+
+    pub(super) fn run_rows_from(
+        &self,
+        ops: &[Attention<'_>],
+        caches: &mut [&mut Option<DeviceCache>],
+        defer: bool,
+        source: Option<(&super::sequence::Gathered, usize)>,
+    ) -> Result<Option<Pending>> {
         let mut encoder = self.device.create_command_encoder(&Default::default());
+        if let Some((input, row)) = source {
+            input.copy_to(self, &mut encoder, row..row + ops.len())?;
+        }
         let direct = if defer && self.stats.get().is_none() {
             self.direct_projection(
                 ops.first().context("empty attention")?.output,
@@ -274,12 +287,19 @@ impl Vulkan {
         } else {
             None
         };
-        let Some(readers) = self.encode_rows(ops, caches, &mut encoder, true, direct.as_ref())?
+        let Some(readers) = self.encode_rows(
+            ops,
+            caches,
+            &mut encoder,
+            source.is_none(),
+            source.map(|(input, _)| input.width),
+            direct.as_ref(),
+        )?
         else {
             return Ok(None);
         };
         let rows = ops.len();
-        let len = ops[0].input.len();
+        let len = source.map_or_else(|| ops[0].input.len(), |(input, _)| input.width);
         let result = if let Some(target) = direct {
             target.submit(self, encoder, readers)?
         } else if defer && self.stats.get().is_none() {
@@ -306,6 +326,7 @@ impl Vulkan {
         caches: &mut [&mut Option<DeviceCache>],
         encoder: &mut wgpu::CommandEncoder,
         upload: bool,
+        resident_width: Option<usize>,
         direct: Option<&super::reduction::Projection<'_>>,
     ) -> Result<Option<Vec<Arc<super::pages::Table>>>> {
         let rows = ops.len();
@@ -317,7 +338,7 @@ impl Vulkan {
         let len = if upload {
             op.input.len()
         } else {
-            op.heads * op.dim
+            resident_width.unwrap_or(op.heads * op.dim)
         };
         ensure!(
             (1..=65536 / rows).contains(&len)

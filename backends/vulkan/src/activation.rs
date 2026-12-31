@@ -332,7 +332,7 @@ impl Vulkan {
             caches.push(&mut *row.caches[i]);
         }
         let readers = self
-            .encode_rows(&ops, &mut caches, encoder, false, None)?
+            .encode_rows(&ops, &mut caches, encoder, false, None, None)?
             .context("unsupported resident attention")?;
         let mut pass = encoder.begin_compute_pass(&Default::default());
         let mut run = |label, pipeline: &ComputePipeline, group: &BindGroup, x: usize, y: usize| {

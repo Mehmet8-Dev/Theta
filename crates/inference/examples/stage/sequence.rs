@@ -1,7 +1,7 @@
 //! Two tensor ranks, contiguous token-row ownership between projections.
 use super::{Cache, MatrixLink, Profile, Stage, Work, math::Phase};
 use anyhow::{Context, Result, ensure};
-use infer_backend::{DecoderResult, Pending, ProjectionValues, ReductionRow};
+use infer_backend::{Pending, ProjectionValues, ReductionRow, SequenceResidual, SequenceState};
 use infer_transport::collective::{
     Call, sequence_all_gather, sequence_extent, sequence_reduce_scatter,
 };
@@ -29,17 +29,24 @@ impl Stage {
             .context("sequence step overflow")?;
         let call = |offset| Call::new(link.transfer_plan(), base + offset, shape);
         let mut residual = vec![0.; owned.len()];
-        let mut normalized = vec![0.; work.len() * width];
-        let mut partial = normalized.clone();
-        let mut scratch = vec![0.; owned.len()];
-        let mut row = Vec::with_capacity(width);
-        let mut projection = Vec::with_capacity(width);
         for (item, dst) in work[first..last]
             .iter()
             .zip(residual.chunks_exact_mut(width))
         {
             self.embed_into(item.token, dst)?;
         }
+        if self.sequence_resident_window(work.len()) {
+            self.sequence_resident_prefill(link, work, caches, call(0), &residual, timing)
+                .await?;
+            timing.steps += (work.len() * layers) as u64;
+            timing.sequence_parallel_rows += work.len() as u64;
+            return Ok(());
+        }
+        let mut normalized = vec![0.; work.len() * width];
+        let mut partial = normalized.clone();
+        let mut scratch = vec![0.; owned.len()];
+        let mut row = Vec::with_capacity(width);
+        let mut projection = Vec::with_capacity(width);
         for (layer, cache) in caches.iter_mut().enumerate() {
             for (phase, offset) in [(Phase::Attention(layer), 0), (Phase::Ffn(layer), 2)] {
                 let started = Instant::now();
@@ -238,10 +245,39 @@ impl Stage {
         residual: &mut [f32],
         timing: &mut Profile,
     ) -> Result<()> {
+        let output = self
+            .sequence_merge(
+                link,
+                call,
+                rows,
+                SequenceResidual::Initial(residual),
+                timing,
+            )
+            .await?;
+        let pending = self.device.lock().unwrap().sequence_export(output)?;
+        let output = pending.await?;
+        let view = output.read();
+        let values = view.as_ref().as_ref();
+        ensure!(
+            values.len() == residual.len() && values.iter().all(|v| v.is_finite()),
+            "invalid GPU sequence residual"
+        );
+        residual.copy_from_slice(values);
+        Ok(())
+    }
+
+    async fn sequence_merge(
+        &self,
+        link: &MatrixLink,
+        call: Call,
+        rows: Vec<ReductionRow>,
+        residual: SequenceResidual<'_>,
+        timing: &mut Profile,
+    ) -> Result<SequenceState> {
         let start = Instant::now();
         let peer = 1 - self.rank;
-        let outgoing = call.shape.iter().product::<usize>() - residual.len();
         let owned = sequence_extent(call.shape, self.rank);
+        let outgoing = call.shape.iter().product::<usize>() - owned.len();
         let (mut remote, packing) = self
             .device
             .lock()
@@ -281,18 +317,182 @@ impl Stage {
             .lock()
             .unwrap()
             .sequence_int8_merge(state, remote, tag)?;
-        let DecoderResult::Mapped(output) = pending.await? else {
-            anyhow::bail!("missing mapped GPU sequence residual")
-        };
-        let view = output.read();
-        let values = view.as_ref().as_ref();
-        ensure!(
-            values.len() == residual.len() && values.iter().all(|v| v.is_finite()),
-            "invalid GPU sequence residual"
-        );
-        residual.copy_from_slice(values);
+        let output = pending.await?;
         timing.gpu_wait += start.elapsed().as_nanos();
         timing.all_reduce += 1;
+        Ok(output)
+    }
+
+    async fn sequence_resident_prefill(
+        &self,
+        link: &MatrixLink,
+        work: &mut [Work],
+        caches: &mut [Cache],
+        mut call: Call,
+        initial: &[f32],
+        timing: &mut Profile,
+    ) -> Result<()> {
+        let mut residual = None;
+        for (layer, cache) in caches.iter_mut().enumerate() {
+            for phase in [Phase::Attention(layer), Phase::Ffn(layer)] {
+                let input = self
+                    .sequence_gather(link, call, phase, initial, &mut residual, timing)
+                    .await?;
+                let mut rows = Vec::with_capacity(work.len());
+                let start = Instant::now();
+                match phase {
+                    Phase::Attention(_) => {
+                        for (row, item) in work.iter().enumerate() {
+                            let pending = self
+                                .sequence_resident_attention(layer, cache, item.pos, &input, row)?;
+                            rows.append(&mut resident_rows(pending, 1).await?);
+                        }
+                        timing.sequence_parallel_int8_attention += 1;
+                    }
+                    Phase::Ffn(_) => {
+                        let pending = self.sequence_resident_ffn(layer, &input)?;
+                        rows = resident_rows(pending, work.len()).await?;
+                        timing.sequence_parallel_int8_ffn += 1;
+                        timing.sequence_parallel_ffn_batches += 1;
+                        timing.sequence_parallel_ffn_batched_rows += work.len() as u64;
+                    }
+                }
+                timing.gpu_wait += start.elapsed().as_nanos();
+                timing.sequence_parallel_gpu_projections += work.len() as u64;
+                call.sequence += 1;
+                let previous = SequenceResidual::Resident(
+                    residual.take().context("missing resident residual")?,
+                );
+                residual = Some(
+                    self.sequence_merge(link, call, rows, previous, timing)
+                        .await?,
+                );
+                timing.sequence_parallel_gpu_residual_merges += 1;
+                call.sequence += 1;
+            }
+        }
+        if work.iter().any(|item| item.predict) {
+            let owned = sequence_extent(call.shape, self.rank);
+            let peer = 1 - self.rank;
+            let remote = sequence_extent(call.shape, peer);
+            let mut incoming = vec![0.; remote.len()];
+            let output = self
+                .device
+                .lock()
+                .unwrap()
+                .sequence_export(residual.context("missing final residual")?)?;
+            let start = Instant::now();
+            let send = async {
+                let local = output.await?;
+                let view = local.read();
+                let values = view.as_ref().as_ref();
+                ensure!(values.len() == owned.len(), "invalid final residual");
+                link.send_encoded_borrowed(
+                    peer,
+                    call.sequence,
+                    values.len(),
+                    2,
+                    bytemuck::cast_slice(values),
+                )
+                .await?;
+                for (index, item) in work.iter_mut().enumerate() {
+                    let at = index * call.shape[1];
+                    if item.predict && owned.contains(&at) {
+                        item.activation.extend_from_slice(
+                            &values[at - owned.start..at - owned.start + call.shape[1]],
+                        );
+                    }
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            let receive = async {
+                let tag = link
+                    .receive_encoded(peer, call.sequence, &mut incoming)
+                    .await?;
+                ensure!(tag == 2, "final sequence gather requires FP32");
+                Ok::<_, anyhow::Error>(())
+            };
+            tokio::try_join!(send, receive)?;
+            for (index, item) in work.iter_mut().enumerate() {
+                let at = index * call.shape[1];
+                if item.predict && remote.contains(&at) {
+                    item.activation.extend_from_slice(
+                        &incoming[at - remote.start..at - remote.start + call.shape[1]],
+                    );
+                }
+            }
+            timing.network += start.elapsed().as_nanos();
+        }
         Ok(())
     }
+
+    async fn sequence_gather(
+        &self,
+        link: &MatrixLink,
+        call: Call,
+        phase: Phase,
+        initial: &[f32],
+        residual: &mut Option<SequenceState>,
+        timing: &mut Profile,
+    ) -> Result<SequenceState> {
+        let peer = 1 - self.rank;
+        let incoming = sequence_extent(call.shape, peer).len();
+        let start = Instant::now();
+        let (mut remote, norm) = self.device.lock().unwrap().sequence_normalize(
+            initial,
+            residual,
+            self.sequence_norm_weights(phase)?,
+            self.plan.spec.eps,
+            incoming,
+        )?;
+        timing.compute += start.elapsed().as_nanos();
+        let start = Instant::now();
+        let send = async {
+            let local = norm.await?;
+            {
+                let view = local.read();
+                let values = view.as_ref().as_ref();
+                ensure!(
+                    values.len() == initial.len(),
+                    "invalid sequence RMSNorm output"
+                );
+                link.send_encoded_borrowed(
+                    peer,
+                    call.sequence,
+                    values.len(),
+                    2,
+                    bytemuck::cast_slice(values),
+                )
+                .await?;
+            }
+            Ok::<_, anyhow::Error>(local)
+        };
+        let receive = async {
+            let mut view = remote.write();
+            let tag = link
+                .receive_encoded(peer, call.sequence, view.as_mut().as_mut())
+                .await?;
+            ensure!(tag == 2, "sequence all-gather requires FP32");
+            Ok::<_, anyhow::Error>(())
+        };
+        let (local, ()) = tokio::try_join!(send, receive)?;
+        timing.network += start.elapsed().as_nanos();
+        timing.sequence_parallel_gpu_gathers += 1;
+        self.device
+            .lock()
+            .unwrap()
+            .sequence_gathered(local, remote, self.rank == 0)
+    }
+}
+
+async fn resident_rows(pending: Pending, expected: usize) -> Result<Vec<ReductionRow>> {
+    let Pending::Tensor(result) = pending else {
+        anyhow::bail!("missing resident sequence projection")
+    };
+    let (_, rows) = result.await?;
+    ensure!(
+        rows.len() == expected,
+        "invalid resident sequence projection count"
+    );
+    Ok(rows)
 }

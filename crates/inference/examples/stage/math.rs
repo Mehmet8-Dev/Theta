@@ -1355,6 +1355,80 @@ impl Stage {
             None => device.submit_decoder(rows, predict),
         }
     }
+    pub(super) fn sequence_resident_window(&self, rows: usize) -> bool {
+        let spec = &self.plan.spec;
+        self.sequence_int8
+            && spec.context <= 2048
+            && matches!(spec.dim / spec.heads, 64 | 128)
+            && (0..spec.layers).all(|l| {
+                self.layer_weights[l].resident_attention.is_some()
+                    && !self.ane_layers[l]
+                    && rows <= self.batch_limits[l].1
+            })
+    }
+
+    pub(super) fn sequence_norm_weights(&self, phase: Phase) -> Result<&[f32]> {
+        let name = match phase {
+            Phase::Attention(l) => &self.layer_weights[l].attn_norm,
+            Phase::Ffn(l) => &self.layer_weights[l].ffn_norm,
+        };
+        let Weights::Dense(weights) = &self.matrix(name)?.w else {
+            anyhow::bail!("invalid sequence norm weights")
+        };
+        Ok(weights)
+    }
+
+    pub(super) fn sequence_resident_attention(
+        &self,
+        layer: usize,
+        cache: &mut Cache,
+        pos: usize,
+        input: &infer_backend::SequenceState,
+        row: usize,
+    ) -> Result<Pending> {
+        let spec = &self.plan.spec;
+        let kv = self.plan.local_kv(self.rank);
+        let (slots, output) = self.layer_weights[layer]
+            .resident_attention
+            .as_ref()
+            .context("missing resident sequence attention bindings")?;
+        ensure!(
+            cache.cursor == pos && pos < cache.capacity && cache.pages.is_empty(),
+            "invalid resident sequence KV position"
+        );
+        let op = infer_backend::Attention {
+            slots,
+            output: *output,
+            input: &[],
+            heads: kv * (spec.heads / spec.kv),
+            kv,
+            dim: spec.dim / spec.heads,
+            pos,
+            capacity: cache.capacity,
+            base: spec.base,
+        };
+        let pending =
+            self.device
+                .lock()
+                .unwrap()
+                .sequence_attention(op, &mut cache.device, input, row)?;
+        cache.cursor += 1;
+        Ok(pending)
+    }
+
+    pub(super) fn sequence_resident_ffn(
+        &self,
+        layer: usize,
+        input: &infer_backend::SequenceState,
+    ) -> Result<Pending> {
+        let names = &self.layer_weights[layer];
+        let gate =
+            packed_slot(&self.weights, &names.swiglu).context("missing resident sequence gate")?;
+        let down =
+            packed_slot(&self.weights, &names.down).context("missing resident sequence down")?;
+        self.device.lock().unwrap().sequence_ffn(gate, down, input)
+    }
+
     pub fn normalize_into(&self, phase: Phase, x: &[f32], out: &mut Vec<f32>) -> Result<()> {
         let name = match phase {
             Phase::Attention(l) => &self.layer_weights[l].attn_norm,

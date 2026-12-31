@@ -342,7 +342,7 @@ impl Backend for Vulkan {
         &mut self,
         rows: Vec<infer_backend::ReductionRow>,
         owned: std::ops::Range<usize>,
-        residual: &[f32],
+        residual: infer_backend::SequenceResidual<'_>,
     ) -> Result<(
         Box<dyn infer_backend::DecoderInput>,
         infer_backend::SequencePack,
@@ -357,11 +357,94 @@ impl Backend for Vulkan {
         state: infer_backend::SequenceState,
         remote: Box<dyn infer_backend::DecoderInput>,
         tag: u8,
-    ) -> Result<infer_backend::DecoderOutput> {
+    ) -> Result<infer_backend::SequenceMerge> {
         self.sequence
             .as_ref()
             .context("missing sequence codec")?
             .merge(self, state, remote, tag)
+    }
+    fn sequence_export(
+        &mut self,
+        residual: infer_backend::SequenceState,
+    ) -> Result<infer_backend::MappedProjection> {
+        self.sequence
+            .as_ref()
+            .context("missing sequence codec")?
+            .export(self, residual)
+    }
+    fn sequence_normalize(
+        &mut self,
+        host: &[f32],
+        resident: &mut Option<infer_backend::SequenceState>,
+        scale: &[f32],
+        eps: f32,
+        incoming: usize,
+    ) -> Result<(
+        Box<dyn infer_backend::DecoderInput>,
+        infer_backend::MappedProjection,
+    )> {
+        self.sequence
+            .as_ref()
+            .context("missing sequence codec")?
+            .normalize(self, host, resident, scale, eps, incoming)
+    }
+    fn sequence_gathered(
+        &mut self,
+        local: Box<dyn infer_backend::DecoderRead>,
+        remote: Box<dyn infer_backend::DecoderInput>,
+        local_first: bool,
+    ) -> Result<infer_backend::SequenceState> {
+        let gathered = self
+            .sequence
+            .as_ref()
+            .context("missing sequence codec")?
+            .gathered(local, remote, local_first)?;
+        Ok(Box::new(gathered))
+    }
+    fn sequence_attention(
+        &mut self,
+        op: infer_backend::Attention<'_>,
+        cache: &mut Option<infer_backend::DeviceCache>,
+        input: &infer_backend::SequenceState,
+        row: usize,
+    ) -> Result<Pending> {
+        let gathered = input
+            .downcast_ref::<sequence::Gathered>()
+            .context("foreign sequence input")?;
+        self.run_rows_from(&[op], &mut [cache], true, Some((gathered, row)))?
+            .context("unsupported resident sequence attention")
+    }
+    fn sequence_ffn(
+        &mut self,
+        gate: usize,
+        down: usize,
+        input: &infer_backend::SequenceState,
+    ) -> Result<Pending> {
+        let gathered = input
+            .downcast_ref::<sequence::Gathered>()
+            .context("foreign sequence input")?;
+        let rows = gathered.rows();
+        anyhow::ensure!(
+            (2..=self.batch_limit(gate, down)).contains(&rows),
+            "invalid resident FFN row count"
+        );
+        let (k, n, kind, gated, group) = &self.weights[gate];
+        let (width, out, _, other, _) = &self.weights[down];
+        anyhow::ensure!(
+            *gated && !other && k == out && n == width && *k == gathered.width,
+            "invalid resident sequence FFN shape"
+        );
+        let next = self.downstream[down]
+            .as_ref()
+            .context("missing resident FFN output")?;
+        self.execute_rows(
+            &[],
+            group,
+            [*n as u32, 1, *k as u32, *kind],
+            Some(Tail::Down(next, rows as u32, down)),
+            true,
+            Some(gathered),
+        )
     }
     fn reduction_input(&mut self) -> Result<Box<dyn infer_backend::DecoderInput>> {
         self.reduction
@@ -598,6 +681,7 @@ impl Backend for Vulkan {
             [*n as u32, 1, *k as u32, *kind],
             Some(Tail::Down(next, rows.len() as u32, down)),
             true,
+            None,
         )
     }
     fn submit_batch(
@@ -774,7 +858,7 @@ impl Vulkan {
         next: Option<Tail<'_>>,
         defer: bool,
     ) -> Result<Pending> {
-        self.execute_rows(&[x], group, args, next, defer)
+        self.execute_rows(&[x], group, args, next, defer, None)
     }
     fn execute_rows(
         &self,
@@ -783,6 +867,7 @@ impl Vulkan {
         args: [u32; 4],
         next: Option<Tail<'_>>,
         defer: bool,
+        gathered: Option<&sequence::Gathered>,
     ) -> Result<Pending> {
         let batch = match next {
             Some(Tail::Down(_, rows, _)) => rows,
@@ -819,6 +904,9 @@ impl Vulkan {
             }),
         };
         let mut encoder = d.create_command_encoder(&Default::default());
+        if let Some(input) = gathered {
+            input.copy_to(self, &mut encoder, 0..batch as usize)?;
+        }
         {
             let mut pass = encoder.begin_compute_pass(&pass_desc(true, next.is_none()));
             let (pipe, groups) = self.projection_rows(args[3], batch as usize);

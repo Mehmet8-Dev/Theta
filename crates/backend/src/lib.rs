@@ -103,6 +103,12 @@ pub type TensorProjection = std::pin::Pin<
 pub type MappedProjection =
     std::pin::Pin<Box<dyn Future<Output = Result<Box<dyn DecoderRead>>> + Send>>;
 pub type SequenceState = Box<dyn std::any::Any + Send>;
+pub enum SequenceResidual<'a> {
+    Initial(&'a [f32]),
+    Resident(SequenceState),
+}
+pub type SequenceMerge = std::pin::Pin<Box<dyn Future<Output = Result<SequenceState>> + Send>>;
+
 pub type SequencePack =
     std::pin::Pin<Box<dyn Future<Output = Result<(Box<dyn DecoderRead>, SequenceState)>> + Send>>;
 
@@ -298,7 +304,7 @@ pub trait Backend: Send {
         &mut self,
         _rows: Vec<ReductionRow>,
         _owned: std::ops::Range<usize>,
-        _residual: &[f32],
+        _residual: SequenceResidual<'_>,
     ) -> Result<(Box<dyn DecoderInput>, SequencePack)> {
         anyhow::bail!("GPU sequence packing unavailable")
     }
@@ -307,8 +313,46 @@ pub trait Backend: Send {
         _state: SequenceState,
         _remote: Box<dyn DecoderInput>,
         _tag: u8,
-    ) -> Result<DecoderOutput> {
+    ) -> Result<SequenceMerge> {
         anyhow::bail!("GPU sequence reduction unavailable")
+    }
+    fn sequence_export(&mut self, _residual: SequenceState) -> Result<MappedProjection> {
+        anyhow::bail!("GPU sequence readback unavailable")
+    }
+    fn sequence_normalize(
+        &mut self,
+        _host: &[f32],
+        _resident: &mut Option<SequenceState>,
+        _scale: &[f32],
+        _eps: f32,
+        _incoming: usize,
+    ) -> Result<(Box<dyn DecoderInput>, MappedProjection)> {
+        anyhow::bail!("resident sequence normalization unavailable")
+    }
+    fn sequence_gathered(
+        &mut self,
+        _local: Box<dyn DecoderRead>,
+        _remote: Box<dyn DecoderInput>,
+        _local_first: bool,
+    ) -> Result<SequenceState> {
+        anyhow::bail!("resident sequence gather unavailable")
+    }
+    fn sequence_attention(
+        &mut self,
+        _op: Attention<'_>,
+        _cache: &mut Option<DeviceCache>,
+        _input: &SequenceState,
+        _row: usize,
+    ) -> Result<Pending> {
+        anyhow::bail!("resident sequence attention unavailable")
+    }
+    fn sequence_ffn(
+        &mut self,
+        _gate: usize,
+        _down: usize,
+        _input: &SequenceState,
+    ) -> Result<Pending> {
+        anyhow::bail!("resident sequence FFN unavailable")
     }
     /// Device workspace consumed by the chain, charged to the stage budget.
     fn configure_layer_chain(&mut self, _config: ChainConfig<'_>, _budget: usize) -> Result<usize> {

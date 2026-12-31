@@ -165,21 +165,38 @@ impl Completion {
     pub fn map_owned<T: Send + 'static>(
         &self,
         gpu: &super::Vulkan,
-        mut encoder: wgpu::CommandEncoder,
-        mut slot: super::ring::Slot,
+        encoder: wgpu::CommandEncoder,
+        slot: super::ring::Slot,
         owner: T,
     ) -> Result<
         impl Future<Output = Result<(Box<dyn infer_backend::DecoderRead>, T)>> + Send + use<T>,
     > {
-        slot.host_barrier(&mut encoder);
-        profile::count(|v| {
-            v.mapped_out += slot.bytes;
-            v.external = slot.external()
-        });
+        let ready = self.complete_slot(gpu, encoder, slot, owner, true)?;
+        Ok(async move {
+            let (slot, owner) = ready.await?;
+            Ok((Box::new(slot) as Box<dyn infer_backend::DecoderRead>, owner))
+        })
+    }
+
+    pub(super) fn complete_slot<T: Send + 'static>(
+        &self,
+        gpu: &super::Vulkan,
+        mut encoder: wgpu::CommandEncoder,
+        mut slot: super::ring::Slot,
+        owner: T,
+        host_read: bool,
+    ) -> Result<impl Future<Output = Result<(super::ring::Slot, T)>> + Send + use<T>> {
+        if host_read {
+            slot.host_barrier(&mut encoder);
+            profile::count(|v| {
+                v.mapped_out += slot.bytes;
+                v.external = slot.external()
+            });
+        }
         let sample = profile::active();
         let (index, read) = gpu.issue(encoder);
         let (tx, rx) = mpsc::sync_channel(1);
-        let mapped = !slot.external();
+        let mapped = host_read && !slot.external();
         if mapped {
             slot.buffer
                 .slice(..slot.bytes)
@@ -204,7 +221,7 @@ impl Completion {
             super::profile::collect(read);
             let map = sample.as_ref().map(|_| std::time::Instant::now());
 
-            let result = (|| -> Result<(Box<dyn infer_backend::DecoderRead>, T)> {
+            let result = (|| -> Result<(super::ring::Slot, T)> {
                 match signaled {
                     Err(mpsc::TryRecvError::Empty) => rx.recv()??,
                     result => result??,
@@ -212,7 +229,7 @@ impl Completion {
                 if mapped {
                     slot.mark_readable();
                 }
-                Ok((Box::new(slot), owner))
+                Ok((slot, owner))
             })();
             if let (Some(s), Some(t)) = (&sample, map) {
                 s.update(|v| {
@@ -227,7 +244,7 @@ impl Completion {
             .unwrap()
             .send(job)
             .map_err(|_| anyhow::anyhow!("GPU poll worker stopped"))?;
-        Ok(async move { ready.await.context("GPU mapping lost")? })
+        Ok(async move { ready.await.context("GPU completion lost")? })
     }
 
     pub fn read_into<T: Send + 'static, F: FnOnce(&[f32]) -> T + Send + 'static>(

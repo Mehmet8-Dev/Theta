@@ -370,6 +370,18 @@ impl MatrixLink {
         tag: u8,
         data: bytes::Bytes,
     ) -> Result<()> {
+        self.send_encoded_borrowed(peer, step, width, tag, &data)
+            .await
+    }
+
+    pub async fn send_encoded_borrowed(
+        &self,
+        peer: usize,
+        step: u32,
+        width: usize,
+        tag: u8,
+        data: &[u8],
+    ) -> Result<()> {
         let plan = &self.channel.plan;
         let shape = [1, width];
         ensure!(
@@ -378,7 +390,7 @@ impl MatrixLink {
                 && self.mode.size(tag, width)? == data.len(),
             "invalid GPU activation frame"
         );
-        activation::validate_wire(tag, &data)?;
+        activation::validate_wire(tag, data)?;
         let mut h = header(plan, peer, step, plan.rank != 0, shape, 0, width);
         h[6] = tag;
         h[56..64].copy_from_slice(&(data.len() as u64).to_be_bytes());
@@ -389,7 +401,7 @@ impl MatrixLink {
             .open_uni()
             .await?;
         let len = data.len();
-        stream.block(&h, &data, true).await?;
+        stream.block(&h, data, true).await?;
         self.stats.record(tag, width, len);
         Ok(())
     }

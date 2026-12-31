@@ -164,6 +164,9 @@ class Native(unittest.TestCase):
                                     self.assertEqual(row["sequence_parallel_int8_ffn"], batches)
                                     self.assertGreater(batches, 0)
                                     self.assertEqual(mapped_bytes, 0)
+                                    merges = row["sequence_parallel_int8_attention"] + row["sequence_parallel_int8_ffn"]
+                                    self.assertEqual(row["sequence_parallel_gpu_gathers"], merges)
+                                    self.assertEqual(row["sequence_parallel_gpu_residual_merges"], merges)
                                 if mode != "fp32":
                                     wire = row["activation_tx"]
                                     self.assertGreater(wire[mode], 0)
