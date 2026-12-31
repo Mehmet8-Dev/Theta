@@ -39,6 +39,10 @@ pub struct TensorLayout {
 #[derive(Deserialize)]
 pub struct Plan {
     #[serde(default)]
+    pub prefix_cache: bool,
+    #[serde(default)]
+    pub collective: Option<String>,
+    #[serde(default)]
     pub ane_bundle: Option<std::path::PathBuf>,
     #[serde(default)]
     pub metal4_ml_bundle: Option<std::path::PathBuf>,
@@ -76,6 +80,16 @@ pub struct Plan {
     pub pins: Vec<String>,
 }
 impl Plan {
+    pub fn collective_algorithm(&self) -> Option<infer_transport::collective::Algorithm> {
+        use infer_transport::collective::Algorithm;
+        match self.collective.as_deref() {
+            Some("ring") => Some(Algorithm::Ring),
+            Some("recursive") => Some(Algorithm::Recursive),
+            Some("tree") => Some(Algorithm::Tree),
+            _ => None,
+        }
+    }
+
     pub fn uses_rdma(&self) -> bool {
         !self.rdma_ports.is_empty() || !self.rdma_edges.is_empty()
     }
@@ -122,6 +136,18 @@ impl Plan {
     pub fn check(&self, rank: usize) -> Result<()> {
         let a = &self.spec;
         let n = self.weights.len();
+        ensure!(
+            self.collective.is_none()
+                || (self.collective_algorithm().is_some()
+                    && self.tensor
+                    && (2..=4).contains(&n)
+                    && a.dim >= n
+                    && self.activation.as_deref().unwrap_or("fp32") == "fp32"
+                    && !self.uses_rdma()
+                    && self.usb_paths.is_empty()
+                    && self.reduce_block.is_none()),
+            "alternate collective requires a two- to four-rank FP32 TCP tensor plan"
+        );
         if !self.mac_ips.is_empty() {
             ensure!(
                 n >= 2 && self.mac_ips.len() == n - 1 && self.usb_paths.is_empty(),
@@ -382,6 +408,19 @@ impl Cache {
             ..Default::default()
         }
     }
+    pub(super) fn share_prefix(&self, length: usize) -> Result<Vec<super::pages::Page>> {
+        Ok(self
+            .pages
+            .get(..length)
+            .context("missing committed host KV prefix")?
+            .to_vec())
+    }
+
+    pub(super) fn restore_prefix(&mut self, pages: Vec<super::pages::Page>) {
+        self.cursor = pages.len();
+        self.pages.extend(pages);
+    }
+
     pub fn truncate(&mut self, pos: usize) {
         self.cursor = self.cursor.min(pos);
         self.pages.truncate(pos);
@@ -522,6 +561,7 @@ pub struct Stage {
     pub(super) ane_state_sequences: usize,
     pub(super) ane_admission_error: Option<String>,
     pub host_pool: super::pages::Pool,
+    pub(super) prefix: Option<super::Prefix>,
     pub resident_limit: usize,
     pub gpu_reduction: bool,
     pub tensor_chain: bool,
@@ -582,6 +622,15 @@ impl Stage {
         let shader_gpu =
             device.name().starts_with("vulkan:") || device.name().starts_with("metal:");
         let gpu = cuda || shader_gpu;
+        ensure!(
+            !plan.prefix_cache
+                || (!gpu
+                    && plan.weights.len() == 1
+                    && !plan.tensor
+                    && plan.split.is_empty()
+                    && backend == "cpu"),
+            "prefix cache requires an exclusive standalone CPU stage"
+        );
         let use_cuda_chain = cuda && !plan.tensor && plan.split.is_empty();
         let attention_layers = if plan.tensor {
             0..plan.spec.layers
@@ -864,7 +913,8 @@ impl Stage {
             !plan.rdma_direct || resident_limit > 0,
             "the model could not be configured with shared Metal decoder slots"
         );
-        let gpu_reduction = plan.tensor
+        let gpu_reduction = plan.collective.is_none()
+            && plan.tensor
             && plan.weights.len() == 2
             && plan.reduce_block.is_none()
             && 40 * a.dim * 4 <= budget.saturating_sub(used)
@@ -1003,6 +1053,7 @@ impl Stage {
             ane_state_sequences,
             ane_admission_error,
             host_pool,
+            prefix: None,
             resident_limit,
             gpu_reduction,
             tensor_chain,
@@ -1069,6 +1120,7 @@ impl Stage {
             ane_state_sequences: self.ane_state_sequences,
             ane_admission_error: None,
             host_pool: self.host_pool.clone(),
+            prefix: None,
             resident_limit: self.resident_limit,
             gpu_reduction: self.gpu_reduction,
             tensor_chain: self.tensor_chain,
@@ -1306,6 +1358,7 @@ impl Stage {
         self.device.lock().unwrap().page_stats()
     }
     pub fn trim_idle(&mut self) {
+        self.prefix = None;
         self.host_pool.trim();
         self.device.lock().unwrap().trim_idle();
     }

@@ -117,15 +117,14 @@ Apple işi AP1–AP12 olarak ayrı izlenir. Aşağıdaki tarihsel durum sayımı
 
 ## İlerleme ve açık işler
 
-Bu sayım çalışma ağacındaki uygulama ve test kapsamına dayanır. Ana yolun çalıştığını kodla birlikte test veya cihaz kaydı da gösteriyorsa işi **İşlevsel** olarak sınıflandırdık. Temel bileşeni bulunan ancak kapsamı ya da doğrulaması eksik işleri **Kısmi**, doğrudan uygulama veya hedef deney için kanıt bulamadığımız işleri **Bekliyor** olarak işaretledik. Her kabul kaydı bir kez sayılır. M tablosunda başka bir kayda bağlanan satırlar o kaydın durumunu izler. Kısmi işlere yüzdelik kredi verilmez. Süre, efor ve performans kabulü bu oranlardan çıkarılamaz. Öncelik renkleri durumdan bağımsızdır.
+Bu sayım çalışma ağacındaki uygulama ve test kapsamına dayanır. Ana yolun çalıştığını kodla birlikte test veya cihaz kaydı da gösteriyorsa işi **İşlevsel** olarak sınıflandırdık. Temel bileşeni bulunan ancak kapsamı ya da doğrulaması eksik işleri **Kısmi**, doğrudan uygulama veya hedef deney için kanıt bulamadığımız işleri **Bekliyor** olarak işaretledik. Her kabul kaydı bir kez sayılır. M tablosunda başka bir kayda bağlanan satırlar o kaydın durumunu izler. Kısmi işlere yüzdelik kredi verilmez. İşlevsel payın paydasında 81 aktif kayıt vardır. Tarihsel M1 toplam kayıt sayısında tutulur. Süre, efor ve performans kabulü bu oranlardan çıkarılamaz. Öncelik renkleri durumdan bağımsızdır.
 
-| Kapsam | İşlevsel | Kısmi | Bekliyor | Açık toplam | İşlevsel pay |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| İlk kapsam (65) | 24 | 26 | 15 | 41 | %36,9 |
-| K grubu (7) | 0 | 2 | 5 | 7 | %0,0 |
-| EXO sonrası eklenenler (5) | 0 | 0 | 5 | 5 | %0,0 |
-| M grubunun bağımsız işleri (5) | 0 | 0 | 5 | 5 | %0,0 |
-| Tüm plan (82) | 24 | 28 | 30 | 58 | %29,3 |
+| Kapsam | İşlevsel | Kısmi | Bekliyor | Tarihsel | Açık toplam | İşlevsel pay |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A–J (70) | 26 | 31 | 13 | 0 | 44 | %37,1 |
+| K grubu (7) | 0 | 2 | 5 | 0 | 7 | %0,0 |
+| M grubunun bağımsız işleri (5) | 1 | 0 | 3 | 1 | 3 | %25,0 |
+| Tüm plan (82) | 27 | 33 | 21 | 1 | 54 | %33,3 |
 
 | Alan | Kanıt ve en önemli açık |
 | --- | --- |
@@ -136,9 +135,15 @@ Bu sayım çalışma ağacındaki uygulama ve test kapsamına dayanır. Ana yolu
 | I–J | [Paketli projeksiyonlar](../../backends/vulkan/src/packed.wgsl), [sayfalı KV](../../backends/vulkan/src/pages.rs) ve [Android bütçe testleri](../../apps/mobile/test/MemoryLedgerTest.kt) mevcut. Aşama geçişi, ortak tahsis, kopya dökümü ve cihazda baskı deneyi açık. |
 | K | K1 blok paylaşımını B grubundan devralır. K2 erken RX ile başladı. GPU–NPU ortak bellek, NPU yürütmesi ve iki telefon kabulü henüz yok. |
 
-**Önceki sayımla karşılaştırma** — B3 ve B4 yerel doğruluk testleriyle işlevsel duruma geçti. M grubunda henüz kapanmış bağımsız iş yok.
+**Önceki sayımla karşılaştırma** — M2'nin TCP/mTLS yolu işlevsel. M1’in eski QUIC yolu kaldırıldı. C2 üzerinden Thunderbolt RDMA kodlandı. J16’da fiziksel donanım doğrulaması ve GPUDirect deneyleri açık. [Apple kabul listesi](P1-APPLE-TODO.md)
 
 **Ölçüm ayrımı** — `head` sonucunu tam tensor performansı olarak kullanma. `layers` ile çoklu istek toplamını tek dizi decode hızıyla kıyaslama. Yeni komut gruplamasının etkisini ayırmak için aynı derlemenin tek cihaz yolunu kullan. Kayıtlar depo dışında tutulur.
+
+### Özel KV öneki ve TCP collective doğrulaması
+
+- **E5–E6.** `theta model run --backends cpu --prefix-cache --repeat N` aynı özel stage sürecinde bir önceki istemin KV önekini tutar. Tam ve kısmi önek eşleşmelerinde son istem konumu normal şekilde hesaplanır. Paylaşılan token sayfaları değişmez. Farklı dallar yeni sayfalara yazar ve yalnız son referans bırakıldığında sayfa havuza döner. Bellek baskısında saklanan önek bırakılır. Soğuk ve sıcak isteklerin tokenları, isabet uzunluğu ve yeni süreçte isabet olmaması test edildi. GPU KV ve API yetki alanları için kabul açık. [Stage doğruluk testi](../../tests/test_native_model.py)
+- **H2–H4 ve H8.** `--tensor --window 1 --collective ring|tree|recursive` FP32 TCP/mTLS toplamasını seçer. Ring, eşit olmayan dilimler için ReduceScatter ve AllGather çalıştırır. Recursive doubling üç rankta ring’e döner. Tasarlanan algoritmalar iki, üç ve dört rankta yerel mTLS ile doğrulandı. İki CPU rank’ta model tokenları mevcut doğrudan toplamayla eşleşti. `--collective auto` güncel yönlü rota gözlemlerinden tahmin çıkarır. Fiziksel bağlantıda gecikme, trafik ve en hızlı algoritma karşılaştırması açık. [Toplama ve mTLS testleri](../../crates/transport/src/collective.rs)
+- **Açık kabul.** C4/C5 ve E3 için aynı yükte örtüşme, hata ve gecikme ölçümleri, E2 ve J4/J5/J7/J14 için GPU ve Android bellek sahipliği ile fiziksel baskı testleri, I5–I7 için KV devri ve ayrı grup yürütmesi, K4–K7 için iki fiziksel Android cihazda QNN/NPU kabulü sürüyor.
 
 ## 1. Yol haritası
 
@@ -172,8 +177,8 @@ Bağımlılıklar ilk doğrulama için gereken çıktıları gösterir. Harf sı
 | P1-E2 | Paged KV cache | 🟠 | Kısmi | E1, C3 | Sayfa sahipliği, parçalanma ve iptal sonrası boş sayfa sayısı doğrulanır |
 | P1-E3 | Chunked prefill | 🟠 | Kısmi | E1 | Uzun istem sırasında kısa isteğin TTFT ve decode p95 değerleri ölçülür |
 | P1-E4 | Gerçek GPU batched execution | 🟠 | İşlevsel | E1, C3 | GPU izinde aynı çağrıda birden çok dizi işlenir. Tekil sonuçlarla eşleşir |
-| P1-E5 | İstekler arasında ortak KV önbelleği | 🟠 | Bekliyor | E2, E6, I1 | Aynı ve kısmen eşleşen istemlerde yeniden hesaplanan token, TTFT ve çıktı doğrulanır. Farklı yetki alanlarında isabet sıfırdır |
-| P1-E6 | KV sayfalarında yazarken kopyalama | 🟠 | Bekliyor | E2, J5, J13 | İki dizi ortak sayfaları değiştirmeden ayrışır. İptal, tahliye ve geç GPU olayından sonra son referans güvenle bırakılır |
+| P1-E5 | İstekler arasında ortak KV önbelleği | 🟠 | Kısmi | E2, E6, I1 | Aynı ve kısmen eşleşen istemlerde yeniden hesaplanan token, TTFT ve çıktı doğrulanır. Farklı yetki alanlarında isabet sıfırdır |
+| P1-E6 | KV sayfalarında yazarken kopyalama | 🟠 | Kısmi | E2, J5, J13 | İki dizi ortak sayfaları değiştirmeden ayrışır. İptal, tahliye ve geç GPU olayından sonra son referans güvenle bırakılır |
 | P1-F1 | Termal adaptasyon | 🟠 | Kısmi | B2, B4 | Isınma boyunca plan geçiş maliyeti ve kalıcı hız izlenir |
 | P1-F2 | Çoklu hesaplama grupları | 🟠 | Kısmi | B4, E1 | Gruplar bağımsız ilerler. Bir grup arızası diğerinin KV durumunu etkilemez |
 | P1-F3 | Otomatik topoloji seçimi | 🟠 | Bekliyor | A3, B4, F2 | Gecikme, kapasite ve toplam hız hedefleri için seçim gerekçeleri yeniden üretilebilir |
@@ -189,13 +194,13 @@ Bağımlılıklar ilk doğrulama için gereken çıktıları gösterir. Harf sı
 | P1-G9 | Bloklu attention ve çevrimiçi softmax | 🟠 | Bekliyor | G5, I2 | Tam skor matrisini saklamadan uzun bağlamda bellek, hata ve TTFT karşılaştırılır |
 | P1-G10 | GPU komut kaynaklarının yeniden kullanımı | 🔴 | Kısmi | G7 | Komut kayıt süresi, descriptor tahsisi, submit sayısı ve p95 karşılaştırılır |
 | P1-H1 | Bağımsız collective iletişim arayüzü | 🔴 | İşlevsel | A3 | Aynı toplama sözleşmesi loopback ve TCP ile doğrulanır. Mevcut iki rank yolu korunur |
-| P1-H2 | Direct, Ring ve Tree karşılaştırması | 🔴 | Bekliyor | H1 | Aynı yükte gecikme, trafik ve yavaş eş etkisi çıkarılır. Fiziksel ve benzetim sonuçları ayrılır |
-| P1-H3 | Recursive doubling | 🟠 | Bekliyor | H2 | İkinin kuvveti olan gruplarda doğru sonuç, diğerlerinde doğrulanmış alternatif yol gösterilir |
-| P1-H4 | ReduceScatter ve AllGather | 🟠 | Bekliyor | H1 | Düzensiz dilimler ve son kısmi blokta birleşik sonuç All-Reduce referansıyla karşılaştırılır |
+| P1-H2 | Direct, Ring ve Tree karşılaştırması | 🔴 | Kısmi | H1 | Aynı yükte gecikme, trafik ve yavaş eş etkisi çıkarılır. Fiziksel ve benzetim sonuçları ayrılır |
+| P1-H3 | Recursive doubling | 🟠 | İşlevsel | H2 | İkinin kuvveti olan gruplarda doğru sonuç, diğerlerinde doğrulanmış alternatif yol gösterilir |
+| P1-H4 | ReduceScatter ve AllGather | 🟠 | İşlevsel | H1 | Düzensiz dilimler ve son kısmi blokta birleşik sonuç All-Reduce referansıyla karşılaştırılır |
 | P1-H5 | Adaptif aktivasyon aktarımı (M10) | 🔴 | Kısmi | H1, G1 | FP32 referansına göre ağ baytı, dönüştürme süresi, sayısal hata ve token sapması raporlanır |
 | P1-H6 | USB üzerinden ağ benchmarkı (M9) | 🔴 | Kısmi | A3 | Gerçek veri rotası doğrulanarak USB ağ paylaşımı ve Wi-Fi karşılaştırılır |
 | P1-H7 | Ethernet worker benchmarkı | 🔴 | Bekliyor | A3 | Adaptör, bağlantı hızı ve rota kayıtlarıyla kablolu gecikme ve üretim hızı ölçülür |
-| P1-H8 | Topolojiye göre collective seçimi | 🔴 | Bekliyor | H2, B2 | Mesaj boyutu ve bağlantı profiline göre seçim, elle ölçülen en iyi yöntemle karşılaştırılır |
+| P1-H8 | Topolojiye göre collective seçimi | 🔴 | Kısmi | H2, B2 | Mesaj boyutu ve bağlantı profiline göre seçim, elle ölçülen en iyi yöntemle karşılaştırılır |
 | P1-I1 | Ayrı prefill ve decode profilleri | 🔴 | İşlevsel | A1 | Kuyruk, ilk ileri geçişler, ilk seçim ve sonraki token aralıkları ayrı raporlanır |
 | P1-I2 | Bağlam uzunluğu benchmark matrisi | 🔴 | Bekliyor | I1, A2 | Desteklenen her uzunlukta tüketilen giriş, çıktı sayısı, TTFT, token/s ve KV tepe belleği kaydedilir |
 | P1-I3 | Prefill için GEMM optimizasyonu | 🔴 | Kısmi | I2, G2 | Aynı istemde sıralı matris-vektör çağrıları ve çok satırlı kernel karşılaştırılır |
@@ -218,7 +223,7 @@ Bağımlılıklar ilk doğrulama için gereken çıktıları gösterir. Harf sı
 | P1-J13 | Asenkron bellek senkronizasyonu | 🔴 | İşlevsel | G7, J5 | GPU, CPU ve ağ tamamlanmadan yuva yeniden kullanılmaz. İptal ve geç bildirimler sınanır |
 | P1-J14 | Bellek baskısı ve OOM yönetimi | 🔴 | Kısmi | J3 | Baskı altında yeni iş kabulü sınırlanır. Tahsis hatasında kısmi rezervasyonlar geri alınır |
 | P1-J15 | Bellek parçalanması profili | 🟠 | Bekliyor | J4, E2 | Değişken istek yükünde ayrılmış, kullanılan, boş ve en büyük bitişik alan zaman serisi çıkarılır |
-| P1-J16 | RDMA uyumlu taşıma araştırması (M12) | 🟡 | Bekliyor | H1, J10, J13 | Uyumlu donanımda kayıt ve aktarım maliyeti ölçülür. Destek yoksa yetenek raporu ve TCP geri dönüş testi sunulur |
+| P1-J16 | RDMA uyumlu taşıma araştırması (M12) | 🟡 | Kısmi | H1, J10, J13 | Uyumlu donanımda kayıt ve aktarım maliyeti ölçülür. Destek yoksa yetenek raporu ve TCP geri dönüş testi sunulur |
 | P1-J17 | Cihazda doğrulanmış model dilimi önbelleği | 🟠 | Bekliyor | B1, J3, J14 | Aynı dilim tekrar gönderilmez. Bozuk, eksik veya farklı yerleşime ait dilim reddedilir. Soğuk ve sıcak açılış maliyetleri ayrılır |
 
 ## 2. Mevcut motor ve hedef mimari
@@ -777,7 +782,7 @@ K2 için sınama sırasında TX kabul edildikten sonra tamamlanmasını geciktir
 
 ### İşler ve kabul sahipliği
 
-**Kabul kaydı** sütunu hangi işin kapatılacağını gösterir. Kendi M numarasını taşıyan M1, M2, M5, M7 ve M8 yeni ve **Bekliyor** durumundadır. Diğer dokuz satırın ölçütleri ilgili ana kayda eklenir. Ana kayıt kısmen çalışıyor olsa bile yeni ölçüt için ayrıca kanıt gerekir.
+**Kabul kaydı** sütunu hangi işin kapatılacağını gösterir. M1, M2, M5, M7 ve M8 bağımsız kayıtlardır. M1 tarihsel, M2 işlevsel ve M5, M7 ile M8 bekliyor. Diğer dokuz satırın ölçütleri ilgili ana kayda eklenir. Ana kayıt kısmen çalışıyor olsa bile yeni ölçüt için ayrıca kanıt gerekir.
 
 | Madde | Geliştirme | Öncelik | Kabul kaydı | Girdi | Doğrulama |
 | --- | --- | --- | --- | --- | --- |

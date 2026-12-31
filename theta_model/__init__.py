@@ -125,6 +125,8 @@ def configure(commands):
                 action="store_true",
                 help="Verify a prompt lookup draft during decode",
             )
+            p.add_argument("--collective", choices=("direct", "ring", "recursive", "tree", "auto"), default="direct",
+                           help="FP32 TCP tensor collective (non-default algorithms require --window 1)")
             p.add_argument("--reduce-block", type=int, choices=(512, 1024, 2048, 4096, 8192))
             p.add_argument("--vocab-shards", choices=("rank0", "pc"))
             p.add_argument("--prefill-chunk", type=int, choices=(1, 2, 3, 4))
@@ -155,6 +157,8 @@ def configure(commands):
                 p.add_argument("--prompt", default="Once upon a time")
                 p.add_argument("--tokens", type=int, default=24)
                 p.add_argument("--repeat", type=int, default=1)
+                p.add_argument("--prefix-cache", action="store_true",
+                               help="Reuse a private prompt prefix in the same standalone CPU run")
                 p.add_argument("--transport-record", metavar="REVISION", help="Include comparable workload metadata in the result JSON")
                 p.add_argument("--prepare-pair", type=Path, help="Prepare private, standalone Android USB stage directories")
                 p.add_argument("--pair-ips", default="", help="Tether IPv4 addresses in rank order")
@@ -224,6 +228,8 @@ def main(args, root, data, kit):
         if not (args.c2_data or args.c2_ssh):
             args.c2_data = data
     if getattr(args,"prepare_pair",None):
+        check(args.collective == "direct" and not getattr(args, "prefix_cache", False),
+              "Offline pair preparation uses the standard collective")
         from .pair import prepare
         return prepare(root,arm,model,args)
     if not kit and binary != packaged:
@@ -244,6 +250,8 @@ def main(args, root, data, kit):
     if args.op == "quantize":
         print(json.dumps(quantize(model, args.target, args.scheme, binary)))
         return
+    check(not getattr(args, "prefix_cache", False) or args.groups == 1,
+          "Prefix cache requires one private model group")
     if getattr(args, "groups", 1) > 1:
         from .groups import run_groups
 

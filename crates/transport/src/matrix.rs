@@ -17,6 +17,7 @@ pub struct MatrixLink {
     mode: Mode,
     stats: activation::Stats,
     block: usize,
+    pub(super) sum_algorithm: Option<super::collective::Algorithm>,
     channel: Channel,
     peers: BTreeMap<usize, Connection>,
     rdma: BTreeMap<usize, super::rdma::Lane>,
@@ -59,6 +60,7 @@ impl Channel {
             mode: Mode::Full,
             stats: Default::default(),
             block: CHUNK,
+            sum_algorithm: None,
             channel: self,
             peers,
         })
@@ -504,32 +506,77 @@ impl MatrixLink {
         self.block != CHUNK
     }
 
+    pub fn sum_algorithm(&self) -> Option<super::collective::Algorithm> {
+        self.sum_algorithm
+    }
+
+    /// Configure the FP32 collective before any model traffic starts.
+    pub async fn configure_sum(
+        &mut self,
+        requested: super::collective::Algorithm,
+        pem: &[u8],
+    ) -> Result<()> {
+        use super::collective::Algorithm;
+        let plan = self.transfer_plan();
+        let n = plan.peers.len();
+        let me = plan.rank as usize;
+        ensure!(
+            (2..=4).contains(&n)
+                && me < n
+                && !self.compact()
+                && !self.incremental()
+                && self.rdma.is_empty()
+                && self.sum_algorithm.is_none(),
+            "alternate SUM requires a two- to four-rank FP32 TCP group"
+        );
+        let algorithm = if requested == Algorithm::Recursive && !n.is_power_of_two() {
+            Algorithm::Ring
+        } else {
+            requested
+        };
+        match algorithm {
+            Algorithm::Ring if n > 2 => self.pipeline(pem).await?,
+            // Hub links already cover XOR pairs (0,1) and (0,2).
+            Algorithm::Tree if n == 4 => self.connect_leaves(pem, 1, 3).await?,
+            Algorithm::Recursive if n == 4 => {
+                self.connect_leaves(pem, 1, 3).await?;
+                self.connect_leaves(pem, 2, 3).await?;
+            }
+            _ => {}
+        }
+        self.sum_algorithm = Some(algorithm);
+        Ok(())
+    }
+
     /// Set up consecutive leaf connections using the same pinned TCP endpoints.
-    /// The hub forwards observed socket addresses only. Never forward a private key.
     pub async fn pipeline(&mut self, pem: &[u8]) -> Result<()> {
-        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
-        let me = self.channel.plan.rank as usize;
         let n = self.channel.plan.peers.len();
         ensure!(
             n >= 3 && self.channel.plan.epoch.get() == 1,
             "invalid pipeline group"
         );
-        if me == 0 {
-            for dest in 2..n {
-                let port = u16::from_be_bytes(
-                    self.control(dest, 10)
-                        .await?
-                        .try_into()
-                        .map_err(|_| anyhow::anyhow!("invalid port"))?,
-                );
-                let mut addr = self.peers[&dest].remote_address();
-                addr.set_port(port);
-                let addr = addr.to_string();
-                self.send_control_owned(dest - 1, 11, addr.into()).await?;
-            }
-            return Ok(());
+        for dest in 2..n {
+            self.connect_leaves(pem, dest - 1, dest).await?;
         }
-        if me > 1 {
+        Ok(())
+    }
+
+    /// The hub forwards observed socket addresses only. Never forward a private key.
+    async fn connect_leaves(&mut self, pem: &[u8], source: usize, dest: usize) -> Result<()> {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+        let me = self.channel.plan.rank as usize;
+        if me == 0 {
+            let port = u16::from_be_bytes(
+                self.control(dest, 10)
+                    .await?
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("invalid port"))?,
+            );
+            let mut addr = self.peers[&dest].remote_address();
+            addr.set_port(port);
+            self.send_control_owned(source, 11, addr.to_string().into())
+                .await?;
+        } else if me == dest {
             let certs = CertificateDer::pem_slice_iter(pem).collect::<Result<Vec<_>, _>>()?;
             ensure!(certs.len() == 2, "expected leaf and root");
             let mut roots = rustls::RootCertStore::empty();
@@ -549,18 +596,17 @@ impl MatrixLink {
             let incoming = listener
                 .accept(&self.channel.plan, &self.channel.route, 1)
                 .await?
-                .remove(&(me - 1))
+                .remove(&source)
                 .context("unexpected predecessor")?;
-            self.peers.insert(me - 1, incoming);
-        }
-        if me + 1 < n {
+            self.peers.insert(source, incoming);
+        } else if me == source {
             let addr = String::from_utf8(self.control(0, 11).await?)?.parse()?;
             let next = self
                 .channel
                 .endpoint
-                .connect(addr, &self.channel.plan, &self.channel.route, me + 1)
+                .connect(addr, &self.channel.plan, &self.channel.route, dest)
                 .await?;
-            self.peers.insert(me + 1, next);
+            self.peers.insert(dest, next);
         }
         Ok(())
     }

@@ -59,6 +59,38 @@ struct Job {
     count: usize,
 }
 
+struct Prefix {
+    tokens: Vec<usize>,
+    layers: Vec<Vec<pages::Page>>,
+}
+
+impl Prefix {
+    fn restore(self, sequence: &mut Sequence, input: &[usize]) {
+        // Always compute the final prompt position to obtain its logits
+        // from the same path as a cold request.
+        let length = input[..input.len() - 1]
+            .iter()
+            .zip(&self.tokens)
+            .take_while(|(a, b)| a == b)
+            .count();
+        for (cache, mut pages) in sequence.caches.iter_mut().zip(self.layers) {
+            pages.truncate(length);
+            cache.restore_prefix(pages);
+        }
+        sequence.pos = length;
+    }
+
+    fn capture(input: &[usize], sequence: &Sequence) -> Result<Self> {
+        let tokens = input[..input.len() - 1].to_vec();
+        let layers = sequence
+            .caches
+            .iter()
+            .map(|cache| cache.share_prefix(tokens.len()))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self { tokens, layers })
+    }
+}
+
 struct Sequence {
     tokens: Vec<usize>,
     limit: usize,
@@ -333,12 +365,23 @@ impl Stage {
             .context
             .checked_sub(reserved)
             .context("request exceeds KV capacity")?;
+        ensure!(
+            !self.plan.prefix_cache
+                || (!req.live && req.trace_position.is_none() && req.profile_position.is_none()),
+            "prefix cache is limited to private, untraced batch requests"
+        );
+        let previous_prefix = self.prefix.take();
         self.prepare_cpu_kv(reserved)?;
         let mut jobs = Vec::with_capacity(if req.live { 32 } else { 1 + req.batch.len() });
         jobs.push(Sequence::new(self, &req.input, req.count)?);
         for job in &req.batch {
             jobs.push(Sequence::new(self, &job.input, job.count)?);
         }
+        if let Some(prefix) = previous_prefix {
+            prefix.restore(&mut jobs[0], &req.input);
+        }
+        let prefix_hit = jobs[0].pos;
+        let mut next_prefix = None;
         let mut accepted = 0;
         let mut proposed = 0;
         let mut tick = 0usize;
@@ -862,6 +905,13 @@ impl Stage {
                     accepted += 1;
                 }
                 job.pos += 1;
+                if self.plan.prefix_cache
+                    && work.seq == 0
+                    && work.pos + 1 == req.input.len()
+                    && req.input.len() > 1
+                {
+                    next_prefix = Some(Prefix::capture(&req.input, job)?);
+                }
                 if !work.predict {
                     if !work.activation.is_empty() {
                         timing.host_rows[lane] = work.activation;
@@ -1170,6 +1220,12 @@ impl Stage {
         if let Some(pos) = req.profile_position {
             report["operator_profile"] = timing.capture.report(pos);
         }
+        if self.plan.prefix_cache {
+            report["prefix_hit_tokens"] = json!(prefix_hit);
+            report["prefix_cached_tokens"] =
+                json!(next_prefix.as_ref().map_or(0, |p| p.tokens.len()));
+            self.prefix = next_prefix;
+        }
         std::mem::swap(&mut timing.host_rows, &mut self.host_rows);
         Ok(report)
     }
@@ -1459,6 +1515,19 @@ async fn main() -> Result<()> {
             }
         }
     }
+    let mut collective = "direct";
+    if let Some(algorithm) = stage.plan.collective_algorithm() {
+        let connection = link.as_mut().context("missing TCP collective")?;
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            connection.configure_sum(algorithm, &pem),
+        )
+        .await??;
+        collective = connection
+            .sum_algorithm()
+            .context("missing configured collective")?
+            .name();
+    }
     let rdma_links = stage.plan.rdma_links(rank);
     if !rdma_links.is_empty() {
         let link = link.as_mut().context("missing Thunderbolt control link")?;
@@ -1477,7 +1546,7 @@ async fn main() -> Result<()> {
             link.as_ref(),
             rank,
             1,
-            json!({"manifest":a[3],"weights":stage.plan.hashes[rank],"thermal":1,"coord":1,"window_ack":true,"dag_window":4,"pipeline_rows":stage.resident_limit,"paired":true,"profile_version":1,"driver":stage.driver(),"ready":stage.name(),"tensor_chain":stage.tensor_chain,"usb_bound":!stage.plan.usb_paths.is_empty(),"data_transport":link.as_ref().map_or("local", MatrixLink::data_transport),"ane_plan_admitted":stage.ane.is_some() && stage.plan.metal4_ml_bundle.is_none(),"metal4_ml_admitted":stage.ane.is_some() && stage.plan.metal4_ml_bundle.is_some(),"ane_admission_error":stage.ane_admission_error,"activation":stage.plan.activation,"tensor":stage.plan.tensor,"rank":rank,"resident_bytes":stage.uploads,"direct":stage.plan.direct && n>=3}),
+            json!({"manifest":a[3],"weights":stage.plan.hashes[rank],"thermal":1,"coord":1,"window_ack":true,"dag_window":4,"pipeline_rows":stage.resident_limit,"paired":true,"profile_version":1,"driver":stage.driver(),"ready":stage.name(),"tensor_chain":stage.tensor_chain,"usb_bound":!stage.plan.usb_paths.is_empty(),"data_transport":link.as_ref().map_or("local", MatrixLink::data_transport),"ane_plan_admitted":stage.ane.is_some() && stage.plan.metal4_ml_bundle.is_none(),"metal4_ml_admitted":stage.ane.is_some() && stage.plan.metal4_ml_bundle.is_some(),"ane_admission_error":stage.ane_admission_error,"activation":stage.plan.activation,"tensor":stage.plan.tensor,"collective":collective,"prefix_cache":stage.plan.prefix_cache,"rank":rank,"resident_bytes":stage.uploads,"direct":stage.plan.direct && n>=3}),
         ),
     )
     .await??;
@@ -1576,6 +1645,10 @@ async fn main() -> Result<()> {
                     && !req.speculate
                     && req.trace_position.is_none()),
             "direct RDMA requires one untraced sequence and window 1"
+        );
+        ensure!(
+            stage.plan.collective.is_none() || req.window == 1,
+            "alternate collective requires window 1"
         );
         epoch = req.epoch;
         if let Some(conn) = link.as_mut() {

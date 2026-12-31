@@ -2,9 +2,25 @@
 //! A cancelled future discards its private projection. Abort that epoch
 //! before reuse: a stream already submitted cannot be recalled.
 use crate::MatrixLink;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use infer_core::{Epoch, RunId, TransferPlan};
 use std::time::Instant;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Algorithm {
+    Ring,
+    Recursive,
+    Tree,
+}
+impl Algorithm {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ring => "ring",
+            Self::Recursive => "recursive",
+            Self::Tree => "tree",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Call {
@@ -230,6 +246,12 @@ pub async fn sum_borrowed<'a>(
     scratch: &'a mut [f32],
     trace: bool,
 ) -> Result<Completion<&'a [f32]>> {
+    match link.sum_algorithm {
+        Some(Algorithm::Ring) => return ring_sum(link, call, local, scratch).await,
+        Some(Algorithm::Recursive) => return recursive_sum(link, call, local, scratch).await,
+        Some(Algorithm::Tree) => return tree_sum(link, call, local, scratch).await,
+        None => {}
+    }
     let plan = link.plan();
     if plan.peers.len() == 2 {
         return duplex(link, call, local, scratch, trace, false).await;
@@ -341,6 +363,165 @@ async fn duplex<'a>(
         sent,
         received,
         bytes_at,
+    })
+}
+
+async fn tree_sum<'a>(
+    link: &MatrixLink,
+    call: Call,
+    local: &'a mut [f32],
+    scratch: &mut [f32],
+) -> Result<Completion<&'a [f32]>> {
+    let plan = link.plan();
+    let len = super::matrix::elements(plan, call.sequence, call.shape)?;
+    ensure!(
+        call.group == plan.run_id
+            && call.epoch == plan.epoch
+            && local.len() == len
+            && scratch.len() == len
+            && local.iter().all(|v| v.is_finite()),
+        "invalid tree SUM input"
+    );
+    let me = plan.rank as usize;
+    let children = (2 * me + 1..=2 * me + 2).filter(|&rank| rank < plan.peers.len());
+    let up = call
+        .sequence
+        .checked_mul(8)
+        .filter(|s| *s <= u32::MAX - 6)
+        .context("tree step overflow")?
+        + 1;
+    let down = up + 1;
+    for child in children.clone() {
+        link.receive_into(child, up, call.shape, &mut *scratch, None)
+            .await?;
+        for (dst, src) in local.iter_mut().zip(&mut *scratch) {
+            *dst += *src;
+            ensure!(dst.is_finite(), "nonfinite tree SUM");
+        }
+    }
+    if me > 0 {
+        let parent = (me - 1) / 2;
+        link.send_to(parent, up, call.shape, local).await?;
+        link.receive_into(parent, down, call.shape, &mut *local, None)
+            .await?;
+    }
+    for child in children {
+        link.send_to(child, down, call.shape, local).await?;
+    }
+    let done = Instant::now();
+    Ok(Completion {
+        sum: local,
+        accepted: None,
+        sent: done,
+        received: done,
+        bytes_at: None,
+    })
+}
+
+async fn recursive_sum<'a>(
+    link: &MatrixLink,
+    call: Call,
+    local: &'a mut [f32],
+    scratch: &mut [f32],
+) -> Result<Completion<&'a [f32]>> {
+    let plan = link.plan();
+    let len = super::matrix::elements(plan, call.sequence, call.shape)?;
+    ensure!(
+        call.group == plan.run_id
+            && call.epoch == plan.epoch
+            && local.len() == len
+            && scratch.len() == len
+            && local.iter().all(|v| v.is_finite()),
+        "invalid recursive SUM input"
+    );
+    let base = call
+        .sequence
+        .checked_mul(8)
+        .filter(|s| *s <= u32::MAX - 6)
+        .context("recursive step overflow")?;
+    for round in 0..plan.peers.len().ilog2() {
+        let peer = plan.rank as usize ^ (1usize << round);
+        let step = base + round + 1;
+        tokio::try_join!(
+            link.send_to(peer, step, call.shape, local),
+            link.receive_into(peer, step, call.shape, &mut *scratch, None),
+        )?;
+        for (dst, src) in local.iter_mut().zip(&mut *scratch) {
+            *dst += *src;
+            ensure!(dst.is_finite(), "nonfinite recursive SUM");
+        }
+    }
+    let done = Instant::now();
+    Ok(Completion {
+        sum: local,
+        accepted: None,
+        sent: done,
+        received: done,
+        bytes_at: None,
+    })
+}
+
+/// Reduce one shard at each rank, then circulate the reduced shards. Each
+/// round has its own authenticated step, even when two shards have equal size.
+async fn ring_sum<'a>(
+    link: &MatrixLink,
+    call: Call,
+    local: &'a mut [f32],
+    scratch: &mut [f32],
+) -> Result<Completion<&'a [f32]>> {
+    let plan = link.plan();
+    let n = plan.peers.len();
+    let me = plan.rank as usize;
+    let len = super::matrix::elements(plan, call.sequence, call.shape)?;
+    ensure!(
+        call.group == plan.run_id
+            && call.epoch == plan.epoch
+            && len >= n
+            && local.len() == len
+            && scratch.len() >= len.div_ceil(n)
+            && local.iter().all(|v| v.is_finite()),
+        "invalid ring SUM input"
+    );
+    let base = call
+        .sequence
+        .checked_mul(8)
+        .filter(|s| *s <= u32::MAX - 6)
+        .context("ring step overflow")?;
+    let next = (me + 1) % n;
+    let prev = (me + n - 1) % n;
+    let shard = |i| {
+        let start = |j: usize| j * (len / n) + j.min(len % n);
+        start(i)..start(i + 1)
+    };
+    for gather in [false, true] {
+        for round in 0..n - 1 {
+            let tx = (me + n - round + usize::from(gather)) % n;
+            let rx = (tx + n - 1) % n;
+            let (tx, rx) = (shard(tx), shard(rx));
+            let input = &local[tx];
+            let out = &mut scratch[..rx.len()];
+            let step = base + 1 + (round + usize::from(gather) * (n - 1)) as u32;
+            tokio::try_join!(
+                link.send_to(next, step, [1, input.len()], input),
+                link.receive_into(prev, step, [1, out.len()], &mut *out, None),
+            )?;
+            if gather {
+                local[rx].copy_from_slice(out);
+            } else {
+                for (dst, src) in local[rx].iter_mut().zip(out) {
+                    *dst += *src;
+                    ensure!(dst.is_finite(), "nonfinite ring SUM");
+                }
+            }
+        }
+    }
+    let done = Instant::now();
+    Ok(Completion {
+        sum: local,
+        accepted: None,
+        sent: done,
+        received: done,
+        bytes_at: None,
     })
 }
 
@@ -471,6 +652,52 @@ mod tests {
         assert!(left.sum.iter().all(|v| (*v - 1.).abs() < 1e-6));
         assert_eq!(a.activation_stats()[0], 1);
         assert_eq!(a.activation_stats()[3], 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn alternate_sums_match_on_pinned_tcp() -> Result<()> {
+        use futures_util::future::try_join_all;
+        for (algorithm, ranks) in [Algorithm::Ring, Algorithm::Recursive, Algorithm::Tree]
+            .into_iter()
+            .flat_map(|algorithm| (2..=4).map(move |n| (algorithm, n)))
+        {
+            let (channels, bundles, _pool) =
+                crate::tests::cluster_credentials(ranks, 65536, 1, None, 1);
+            let peers = try_join_all(channels.into_iter().zip(bundles).map(
+                |(channel, pem)| async move {
+                    let mut link = channel.matrix_link().await?;
+                    link.configure_sum(algorithm, pem.as_bytes()).await?;
+                    assert_eq!(
+                        link.sum_algorithm,
+                        Some(if ranks == 3 && algorithm == Algorithm::Recursive {
+                            Algorithm::Ring
+                        } else {
+                            algorithm
+                        })
+                    );
+                    Ok::<_, anyhow::Error>(link)
+                },
+            ))
+            .await?;
+            let result = try_join_all(peers.iter().enumerate().map(|(rank, link)| async move {
+                let mut scratch = vec![0.; 11];
+                for sequence in 1..=2 {
+                    let call = Call::new(link.plan(), sequence, [1, 11]);
+                    let mut local = (0..11)
+                        .map(|i| (i * sequence as usize + rank) as f32)
+                        .collect::<Vec<_>>();
+                    let done = sum_borrowed(link, call, &mut local, &mut scratch, false).await?;
+                    let expected = (0..11)
+                        .map(|i| ((0..ranks).sum::<usize>() + i * sequence as usize * ranks) as f32)
+                        .collect::<Vec<_>>();
+                    assert_eq!(done.sum, expected);
+                }
+                link.seal().await
+            }))
+            .await;
+            result?;
+        }
         Ok(())
     }
 

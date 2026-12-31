@@ -155,3 +155,27 @@ class Placement(unittest.TestCase):
                     self.assertEqual(len(g.plan["layer_placement"]), 4)
                     self.assertTrue(all(e["reductions"] == (2 if sync == "full" else 1)
                                         for e in g.plan["layer_placement"]))
+
+
+class CollectiveSelection(unittest.TestCase):
+    def test_only_selects_algorithms_with_current_directional_observations(self):
+        from theta_model.collective import select
+
+        routes = [[str(i)] for i in range(4)]
+        profiles = [
+            dict(route=route, links={
+                str(j): dict(route=[route, peer], decode={"44": {"wire": 100},
+                                                         "12": {"wire": 3},
+                                                         "8": {"wire": 2}})
+                for j, peer in enumerate(routes) if i != j
+            }) for i, route in enumerate(routes)
+        ]
+        chosen, estimates = select(profiles, 11)
+        self.assertEqual(chosen, "ring")
+        self.assertLess(estimates["ring"], estimates["direct"])
+        profiles[1]["links"]["2"]["route"] = [["old"], routes[2]]
+        chosen, estimates = select(profiles, 11)
+        self.assertNotIn("ring", estimates)
+        self.assertEqual(chosen, "recursive")
+        profiles[0]["links"]["1"].clear()
+        self.assertEqual(select(profiles, 11)[0], "direct")

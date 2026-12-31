@@ -1,6 +1,7 @@
 """Tiny deterministic GGUF generated locally, with no downloaded model."""
 
 import argparse
+import json
 import os
 import struct
 import tempfile
@@ -80,6 +81,56 @@ class Native(unittest.TestCase):
         self.path = Path(tmp.name) / "tiny.gguf"
         fixture(self.path)
         self.model = Model(self.path)
+
+    @unittest.skipUnless(os.getenv("THETA_STAGE_BIN"), "requires stage executable")
+    def test_private_cpu_prefix_cache_matches_cold_requests_and_is_process_local(self):
+        binary = Path(os.environ["THETA_STAGE_BIN"]).resolve()
+        repo = Path(__file__).resolve().parents[1]
+        options = dict(op="run", ranks=1, android=[], apk=False, tensor=False, hub="127.0.0.1",
+                       context=32, backends="cpu", profile=None, memory="32", hybrid=False, window=2)
+        prompts = ([1, 4, 4, 3], [1, 4, 4, 3], [1, 4, 3, 4], [4, 4, 3, 4])
+        with Group(repo, binary, None, self.model, argparse.Namespace(**options)) as cold:
+            baseline = [cold.generate("", 3, replay_ids=ids)["tokens"] for ids in prompts]
+        args = argparse.Namespace(**options, prefix_cache=True)
+        with Group(repo, binary, None, self.model, args) as warm:
+            for ids, expected, hit in zip(prompts, baseline, [0, 3, 2, 0]):
+                result = warm.generate("", 3, replay_ids=ids)
+                self.assertEqual(result["tokens"], expected)
+                self.assertEqual(result["profile"][0]["prefix_hit_tokens"], hit)
+        with Group(repo, binary, None, self.model, args) as new_owner:
+            result = new_owner.generate("", 3, replay_ids=prompts[-1])
+            self.assertEqual(result["profile"][0]["prefix_hit_tokens"], 0)
+        with self.assertRaisesRegex(ValueError, "private, untraced"):
+            Group(repo, binary, None, self.model,
+                  argparse.Namespace(**(options | {"op": "serve"}), prefix_cache=True))
+
+    @unittest.skipUnless(os.getenv("THETA_STAGE_BIN"), "requires stage executable")
+    def test_alternate_tensor_collectives_match_direct_tokens(self):
+        from unittest.mock import patch
+
+        binary = Path(os.environ["THETA_STAGE_BIN"]).resolve()
+        repo = Path(__file__).resolve().parents[1]
+        options = dict(ranks=2, android=[], apk=False, tensor=True, tensor_sync="ffn",
+                       hub="127.0.0.1", context=32, backends="cpu", profile=None,
+                       memory="32", hybrid=False, window=1)
+        routes = [["rank0"], ["rank1"]]
+        profile = self.path.with_name("links.json")
+        profile.write_text(json.dumps([
+            {"route": route, "links": {str(1 - rank): {
+                "route": [route, routes[1 - rank]],
+                "decode": {"128": {"wire": 100}, "64": {"wire": 5}},
+            }}} for rank, route in enumerate(routes)
+        ]))
+        results = []
+        with patch("theta_model.runtime.stage_probe", return_value=dict(backend="cpu:theta", ns=1)):
+            for algorithm in ("direct", "ring", "recursive", "tree", "auto"):
+                args = argparse.Namespace(**(options | {"profile": profile if algorithm == "auto" else None}),
+                                          collective=algorithm)
+                with Group(repo, binary, None, self.model, args) as group:
+                    expected = "ring" if algorithm == "auto" else algorithm
+                    self.assertTrue(all(stage["collective"] == expected for stage in group.ready))
+                    results.append(group.generate("aa", 3)["tokens"])
+        self.assertEqual(results, [results[0]] * 5)
 
     @unittest.skipUnless(os.getenv("THETA_STAGE_BIN"), "requires stage executable")
     def test_head_split_tied_weights_and_remote_winner(self):

@@ -344,6 +344,22 @@ class Group:
             "Use a LAN --hub and unique Android serials",
         )
         check(1 <= self.n <= min(4, self.spec["layers"]), "Invalid rank count")
+        self.collective = getattr(args, "collective", "direct")
+        check(self.collective == "direct" or (
+            self.tensor and args.window == 1 and not self.usb_peer
+            and not (self.rdma_ports or self.rdma_edges)
+            and getattr(args, "activation", "fp32") == "fp32"
+            and getattr(args, "reduce_block", None) is None
+        ), "Alternate collectives require FP32 TCP, tensor placement and window 1")
+        self.prefix_cache = getattr(args, "prefix_cache", False)
+        check(not self.prefix_cache or (
+            self.n == 1 and not self.remote_ranks and not args.android
+            and not self.tensor and not args.hybrid and args.backends == "cpu"
+            and not getattr(args, "optimize", False) and getattr(args, "groups", 1) == 1
+            and getattr(args, "op", "run") == "run"
+            and getattr(args, "trace_position", None) is None
+            and getattr(args, "profile_position", None) is None
+        ), "Prefix cache requires a private, untraced standalone CPU run")
         self.stack = ExitStack()
         self.jobs = []
         self.profiles = []
@@ -538,6 +554,11 @@ class Group:
                     for k in ("links","route","bytes_per_s","reserve_bytes","embedding_ns","selection_ns","logits_ns","unavailable","migration_ns"):
                         if k in entry and not (k=="route" and (self.usb_paths or self.mac_ips)):
                             p[k]=entry[k]
+                if self.collective == "auto":
+                    if "links" in entry:
+                        p["links"] = entry["links"]
+                    if "route" in entry and not (self.usb_paths or self.mac_ips):
+                        p["route"] = entry["route"]
                 for k in ("ns", "network_ns", "budget"):
                     if k in entry:
                         check(type(entry[k]) is int, "Expected integer profile cost")
@@ -586,6 +607,8 @@ class Group:
             placement=choice,
         )
         self.devices = devices
+        if self.prefix_cache:
+            self.plan["prefix_cache"] = True
         self.plan["generation"] = getattr(args,"generation",1)
         if self.mac_ips and self.n > 1:
             addresses = dict(zip(self.remote_ranks, self.mac_ips, strict=True))
@@ -601,6 +624,23 @@ class Group:
         if self.metal4_ml_bundle:
             self.plan["metal4_ml_bundle"] = str(self.metal4_ml_bundle.resolve())
         self.tensor = self.plan["tensor"]
+        collective_estimates = None
+        if self.collective == "auto":
+            from .collective import select
+            rank_profiles = self.profiles
+            if choice is not None:
+                rank_profiles = [
+                    dict(p, links={str(rank): p["links"][str(index)]
+                         for rank, index in enumerate(indices) if str(index) in p.get("links", {})})
+                    for p in self.profiles
+                ]
+            if self.tensor and self.n > 1:
+                self.collective, collective_estimates = select(rank_profiles, self.spec["dim"])
+            else:
+                self.collective = "direct"
+        if self.collective != "direct":
+            check(self.tensor and self.n >= 2, "Alternate collectives need a multi-rank tensor plan")
+            self.plan["collective"] = self.collective
         if self.usb_peer:
             paths = [self.usb_paths[serial] for serial in devices[1:]]
             self.bridge = self.bridge or (self.mobile_only and devices[0] in self.usb_paths)
@@ -703,6 +743,9 @@ class Group:
             self.jobs[i] = proc
         self.ready = read(self.jobs[0])["stages"]
         check(len(self.ready) == self.n, "Incomplete group")
+        if self.prefix_cache:
+            check(self.ready[0].get("prefix_cache") is True,
+                  "The stage must acknowledge the private prefix cache")
         if self.ane_mode != "auto" and self.ane_bundle:
             check(self.ready[0].get("ane_plan_admitted"),
                   "Core ML plan was not admitted")
@@ -718,6 +761,12 @@ class Group:
                 stage["tcp_topology"] = self.plan["tcp_topology"]
             if self.plan.get("pipeline_relays"):
                 self.ready[0]["pipeline_relays"] = self.plan["pipeline_relays"]
+        if self.collective != "direct":
+            expected = "ring" if self.collective == "recursive" and self.n == 3 else self.collective
+            check(all(stage.get("collective") == expected for stage in self.ready),
+                  "Each rank must acknowledge the configured collective")
+        if collective_estimates is not None:
+            self.ready[0]["collective_estimates_ns"] = collective_estimates
         if self.c2:
             self.ready[0]["c2_run"] = self.c2.run_id
             for i, worker in enumerate(self.c2.workers, 1):
@@ -763,6 +812,8 @@ class Group:
 
     def generate(self, prompt, count, batch=(), admit=None, complete=None, *, replay_ids=None):
         check(self.valid, "Restart the group after a failed request")
+        check(not self.prefix_cache or (admit is None and complete is None),
+              "Prefix cache is limited to private batch requests")
         check(not self.rdma_direct or (not batch and admit is None and complete is None),
               "direct RDMA currently accepts one sequence")
         start = time.monotonic()

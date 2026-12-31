@@ -12,6 +12,17 @@ fn cluster_bound(
     rounds: u32,
     client: Option<std::net::Ipv4Addr>,
 ) -> (Vec<Channel>, Pool) {
+    let (channels, _, pool) = cluster_credentials(n, size, rounds, client, 4);
+    (channels, pool)
+}
+
+pub(super) fn cluster_credentials(
+    n: usize,
+    size: u64,
+    rounds: u32,
+    client: Option<std::net::Ipv4Addr>,
+    epoch: u64,
+) -> (Vec<Channel>, Vec<String>, Pool) {
     let mut ca = CertificateParams::default();
     ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let root = KeyPair::generate().unwrap();
@@ -42,7 +53,7 @@ fn cluster_bound(
     for (i, pem) in bundles.iter().enumerate() {
         let p = TransferPlan {
             run_id: RunId::try_from(&[8; 16][..]).unwrap(),
-            epoch: Epoch::new(4).unwrap(),
+            epoch: Epoch::new(epoch).unwrap(),
             rank: i as u32,
             plan_hash: [2; 32],
             peers: (1..=n)
@@ -68,7 +79,7 @@ fn cluster_bound(
         }
         channels.push(channel);
     }
-    (channels, pool)
+    (channels, bundles, pool)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
