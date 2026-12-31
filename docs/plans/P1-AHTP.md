@@ -121,10 +121,10 @@ Bu sayım çalışma ağacındaki uygulama ve test kapsamına dayanır. Ana yolu
 
 | Kapsam | İşlevsel | Kısmi | Bekliyor | Tarihsel | Açık toplam | İşlevsel pay |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| A–J (70) | 26 | 31 | 13 | 0 | 44 | %37,1 |
+| A–J (70) | 27 | 33 | 10 | 0 | 43 | %38,6 |
 | K grubu (7) | 0 | 2 | 5 | 0 | 7 | %0,0 |
 | M grubunun bağımsız işleri (5) | 1 | 0 | 3 | 1 | 3 | %25,0 |
-| Tüm plan (82) | 27 | 33 | 21 | 1 | 54 | %33,3 |
+| Tüm plan (82) | 28 | 35 | 18 | 1 | 53 | %34,6 |
 
 | Alan | Kanıt ve en önemli açık |
 | --- | --- |
@@ -143,7 +143,7 @@ Bu sayım çalışma ağacındaki uygulama ve test kapsamına dayanır. Ana yolu
 
 - **E5–E6.** `theta model run --backends cpu --prefix-cache --repeat N` aynı özel stage sürecinde bir önceki istemin KV önekini tutar. Tam ve kısmi önek eşleşmelerinde son istem konumu normal şekilde hesaplanır. Paylaşılan token sayfaları değişmez. Farklı dallar yeni sayfalara yazar ve yalnız son referans bırakıldığında sayfa havuza döner. Bellek baskısında saklanan önek bırakılır. Soğuk ve sıcak isteklerin tokenları, isabet uzunluğu ve yeni süreçte isabet olmaması test edildi. GPU KV ve API yetki alanları için kabul açık. [Stage doğruluk testi](../../tests/test_native_model.py)
 - **H2–H4 ve H8.** `--tensor --window 1 --collective ring|tree|recursive` FP32 TCP/mTLS toplamasını seçer. Ring, eşit olmayan dilimler için ReduceScatter ve AllGather çalıştırır. Recursive doubling üç rankta ring’e döner. Tasarlanan algoritmalar iki, üç ve dört rankta yerel mTLS ile doğrulandı. İki CPU rank’ta model tokenları mevcut doğrudan toplamayla eşleşti. `--collective auto` güncel yönlü rota gözlemlerinden tahmin çıkarır. Fiziksel bağlantıda gecikme, trafik ve en hızlı algoritma karşılaştırması açık. [Toplama ve mTLS testleri](../../crates/transport/src/collective.rs)
-- **Açık kabul.** C4/C5 ve E3 için aynı yükte örtüşme, hata ve gecikme ölçümleri, E2 ve J4/J5/J7/J14 için GPU ve Android bellek sahipliği ile fiziksel baskı testleri, I5–I7 için KV devri ve ayrı grup yürütmesi, K4–K7 için iki fiziksel Android cihazda QNN/NPU kabulü sürüyor.
+- **Açık kabul.** C4/C5 ve E3 için aynı yükte örtüşme, hata ve gecikme ölçümleri, E2 ve J4/J5/J7/J14 için GPU ve Android bellek sahipliği ile fiziksel baskı testleri, I5–I7 için fiziksel cihazlara KV devri, otomatik yerleşim ve performans karşılaştırması, K4–K7 için iki fiziksel Android cihazda QNN/NPU kabulü sürüyor.
 
 ## 1. Yol haritası
 
@@ -205,9 +205,9 @@ Bağımlılıklar ilk doğrulama için gereken çıktıları gösterir. Harf sı
 | P1-I2 | Bağlam uzunluğu benchmark matrisi | 🔴 | Bekliyor | I1, A2 | Desteklenen her uzunlukta tüketilen giriş, çıktı sayısı, TTFT, token/s ve KV tepe belleği kaydedilir |
 | P1-I3 | Prefill için GEMM optimizasyonu | 🔴 | Kısmi | I2, G2 | Aynı istemde sıralı matris-vektör çağrıları ve çok satırlı kernel karşılaştırılır |
 | P1-I4 | Decode için GEMV optimizasyonu | 🔴 | Kısmi | I2, B2 | Gerçek kuantize dilimlerde satır süresi, etkin bant genişliği ve token aralığı ölçülür |
-| P1-I5 | Aşamaya göre plan seçimi | 🟠 | Bekliyor | I3, I4, B3 | Tek plan ve çift plan, geçiş maliyeti dahil farklı giriş ve çıktı uzunluklarında karşılaştırılır |
-| P1-I6 | KV cache taşıma | 🟠 | Bekliyor | I5, G3, E2 | Kesilen aktarımda eski sahip korunur. Başarılı geçişte konum ve sonraki token referansla eşleşir |
-| P1-I7 | Prefill ve decode için ayrı gruplar | 🟡 | Bekliyor | I6, F2 | Taşıma, kuyruk ve ortak ağ yükü dahil toplam hız ve istek gecikmesi tek grupla kıyaslanır |
+| P1-I5 | Aşamaya göre plan seçimi | 🟠 | Kısmi | I3, I4, B3 | Tek plan ve çift plan, geçiş maliyeti dahil farklı giriş ve çıktı uzunluklarında karşılaştırılır |
+| P1-I6 | KV cache taşıma | 🟠 | İşlevsel | I5, G3, E2 | Kesilen aktarımda eski sahip korunur. Başarılı geçişte konum ve sonraki token referansla eşleşir |
+| P1-I7 | Prefill ve decode için ayrı gruplar | 🟡 | Kısmi | I6, F2 | Taşıma, kuyruk ve ortak ağ yükü dahil toplam hız ve istek gecikmesi tek grupla kıyaslanır |
 | P1-J1 | Sabit 512 MiB sınırının kaldırılması | 🔴 | Kısmi | J2, J3, J14 | Yeterli kapasitede 512 MiB üstü oturum açılır. Aşırı talep tahsisten önce gerekçeli reddedilir |
 | P1-J2 | Dinamik Android bellek bütçesi | 🔴 | İşlevsel | G1 | Otomatik ve manuel kiplerde etkin sınır, güvenlik payı ve kısıtlayan kaynak görünür |
 | P1-J3 | Model ve aktarım bütçelerinin ayrılması | 🔴 | İşlevsel | J2 | Model, KV, çalışma alanı ve ağ rezervasyonları tek toplam tavanı aşamaz |
@@ -622,6 +622,18 @@ tahmini yanıt süresi = kuyruk + prefill ve ilk seçim + plan geçişi
 ```
 
 Taşıma ilk seçimden önceyse maliyetini TTFT'ye de yansıt. Örtüşen süreleri iki kez sayma. Çift planı yalnızca geçiş dahil ölçülen fayda hedef gecikmeyi ve bellek sınırını karşılıyorsa seç.
+
+### Ayrı CPU gruplarında işlevsel doğrulama
+
+```sh
+./theta model run MODEL.gguf --backends cpu --phase-split 2,1 --window 2 --prompt "Bir varmış" --tokens 4
+```
+
+`--phase-split` iki ayrı yerel CPU grubunu aynı anda hazır tutar. İlk sayı prefill rank sayısı, ikincisi decode rank sayısıdır. Prefill ilk tokenı seçer. Decode, KV’yi kendi katman dağılımına alıp ilk tokendan devam eder. Ayrı isteklerin prefill ve decode işleri bağımsız ilerleyebilir. Bu yol özel komut satırı oturumunda çalışır.
+
+Her F32 katman dosyası aktarım kimliği, GGUF ve kaynak manifest özetleri, istem ve ilk token, konum, KV geometrisi, katman kimliği ve SHA-256 ile doğrulanır. Dosyalar yerel özel dizinde atomik olarak yayımlanır. Decode tamamlanana kadar kaynak snapshot korunur. Eksik, bozuk veya yanlış kaynaktan gelen dosyada decode sonucu yayımlanmadan istek kaynak grupta yeniden yürütülür.
+
+İki CPU rank’tan bire ve birden ikiye aktarım aynı tek grup tokenlarını verdi. Yanlış manifest, kesik dosya ve özet uyuşmazlığında kaynak gruba dönüş sınandı. Grup seçimi açık parametreyle yapılır. Ağ üzerinden KV devri, GPU KV biçimleri, otomatik faz seçimi ve tek grupla performans karşılaştırması açık. [İşlevsel testler](../../tests/test_native_model.py)
 
 ## 12. J — Bellek mimarisi ve sıfır kopyalı veri yolları
 

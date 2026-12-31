@@ -38,6 +38,7 @@ pub struct TensorLayout {
 }
 #[derive(Deserialize)]
 pub struct Plan {
+    pub(super) handoff: Option<super::kv_handoff::Config>,
     #[serde(default)]
     pub prefix_cache: bool,
     #[serde(default)]
@@ -622,6 +623,17 @@ impl Stage {
         let shader_gpu =
             device.name().starts_with("vulkan:") || device.name().starts_with("metal:");
         let gpu = cuda || shader_gpu;
+        if let Some(handoff) = &plan.handoff {
+            ensure!(
+                backend == "cpu"
+                    && !plan.tensor
+                    && plan.split.is_empty()
+                    && !plan.prefix_cache
+                    && !plan.uses_rdma(),
+                "KV handoff requires CPU pipeline stages"
+            );
+            handoff.validate()?;
+        }
         ensure!(
             !plan.prefix_cache
                 || (!gpu

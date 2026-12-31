@@ -3,6 +3,7 @@ mod affinity;
 mod ane;
 mod capture;
 mod dag;
+mod kv_handoff;
 mod math;
 mod pages;
 mod selection;
@@ -29,6 +30,7 @@ fn single_window() -> usize {
 #[derive(Deserialize)]
 struct Request {
     epoch: u64,
+    handoff: Option<kv_handoff::Transfer>,
     trace_position: Option<usize>,
     profile_position: Option<usize>,
 
@@ -308,10 +310,32 @@ impl Stage {
     async fn generate(
         &mut self,
         req: &Request,
+        manifest: &str,
         source: &mut impl BufRead,
         link: Option<&MatrixLink>,
         monitor: &mut thermal::Monitor,
     ) -> Result<serde_json::Value> {
+        use kv_handoff::{Role, Transfer};
+        if let Some(transfer) = &req.handoff {
+            let role = self
+                .plan
+                .handoff
+                .as_ref()
+                .context("KV handoff is disabled")?
+                .role;
+            ensure!(
+                req.batch.is_empty()
+                    && !req.live
+                    && !req.speculate
+                    && req.trace_position.is_none()
+                    && req.profile_position.is_none()
+                    && match transfer {
+                        Transfer::Export { .. } => role == Role::Prefill && req.count == 1,
+                        Transfer::Import { .. } => role == Role::Decode,
+                    },
+                "invalid phase handoff request"
+            );
+        }
         let thermal_bound = if !self.plan.thermal {
             0
         } else if req.live {
@@ -380,6 +404,12 @@ impl Stage {
         if let Some(prefix) = previous_prefix {
             prefix.restore(&mut jobs[0], &req.input);
         }
+        let mut imported = 0;
+        if let Some(Transfer::Import { id, source, layers }) = &req.handoff {
+            imported = self.import_kv(id, source, layers, &req.input, &mut jobs[0].caches)?;
+            jobs[0].pos = imported;
+        }
+        let mut exported = Vec::new();
         let prefix_hit = jobs[0].pos;
         let mut next_prefix = None;
         let mut accepted = 0;
@@ -1061,6 +1091,12 @@ impl Stage {
                 }
                 job.done = id == self.plan.spec.eos || job.output.len() == job.limit;
                 if job.done {
+                    if let Some(Transfer::Export { id: transfer }) = &req.handoff {
+                        if id != self.plan.spec.eos {
+                            exported =
+                                self.export_kv(transfer, manifest, &req.input, id, &job.caches)?;
+                        }
+                    }
                     job.caches.clear();
                     if state_sequences > 0 {
                         self.ane
@@ -1219,6 +1255,10 @@ impl Stage {
         report["gpu_ahb_reductions"] = json!(timing.ahb_reductions);
         if let Some(pos) = req.profile_position {
             report["operator_profile"] = timing.capture.report(pos);
+        }
+        if req.handoff.is_some() {
+            report["kv_imported_tokens"] = json!(imported);
+            report["kv_exported_layers"] = json!(exported);
         }
         if self.plan.prefix_cache {
             report["prefix_hit_tokens"] = json!(prefix_hit);
@@ -1546,7 +1586,7 @@ async fn main() -> Result<()> {
             link.as_ref(),
             rank,
             1,
-            json!({"manifest":a[3],"weights":stage.plan.hashes[rank],"thermal":1,"coord":1,"window_ack":true,"dag_window":4,"pipeline_rows":stage.resident_limit,"paired":true,"profile_version":1,"driver":stage.driver(),"ready":stage.name(),"tensor_chain":stage.tensor_chain,"usb_bound":!stage.plan.usb_paths.is_empty(),"data_transport":link.as_ref().map_or("local", MatrixLink::data_transport),"ane_plan_admitted":stage.ane.is_some() && stage.plan.metal4_ml_bundle.is_none(),"metal4_ml_admitted":stage.ane.is_some() && stage.plan.metal4_ml_bundle.is_some(),"ane_admission_error":stage.ane_admission_error,"activation":stage.plan.activation,"tensor":stage.plan.tensor,"collective":collective,"prefix_cache":stage.plan.prefix_cache,"rank":rank,"resident_bytes":stage.uploads,"direct":stage.plan.direct && n>=3}),
+            json!({"manifest":a[3],"weights":stage.plan.hashes[rank],"thermal":1,"coord":1,"window_ack":true,"dag_window":4,"pipeline_rows":stage.resident_limit,"paired":true,"profile_version":1,"driver":stage.driver(),"ready":stage.name(),"tensor_chain":stage.tensor_chain,"usb_bound":!stage.plan.usb_paths.is_empty(),"data_transport":link.as_ref().map_or("local", MatrixLink::data_transport),"ane_plan_admitted":stage.ane.is_some() && stage.plan.metal4_ml_bundle.is_none(),"metal4_ml_admitted":stage.ane.is_some() && stage.plan.metal4_ml_bundle.is_some(),"ane_admission_error":stage.ane_admission_error,"activation":stage.plan.activation,"tensor":stage.plan.tensor,"collective":collective,"prefix_cache":stage.plan.prefix_cache,"kv_handoff":stage.plan.handoff.is_some(),"rank":rank,"resident_bytes":stage.uploads,"direct":stage.plan.direct && n>=3}),
         ),
     )
     .await??;
@@ -1659,7 +1699,7 @@ async fn main() -> Result<()> {
             async {
                 wait_for_admission(&mut stage).await?;
                 let row = stage
-                    .generate(&req, &mut source, link.as_ref(), &mut monitor)
+                    .generate(&req, &a[3], &mut source, link.as_ref(), &mut monitor)
                     .await?;
                 reports(link.as_ref(), rank, 3, row).await
             },

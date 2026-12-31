@@ -191,6 +191,7 @@ class Group:
         self.cost_table = None
         self.identities = []
         self.epoch = 0
+        self.handoff = getattr(args, "handoff", None)
         self.thermal = ThermalPolicy(getattr(args, "thermal", "off"))
         self.hub = str(ipaddress.IPv4Address(args.hub))
         from .c2_rank import C2Ranks
@@ -468,7 +469,10 @@ class Group:
             apple_local = (platform.system() == "Darwin" and platform.machine() == "arm64"
                            and not args.android and self.n == 1)
             working_set = None
-            if c2_leaf:
+            if self.handoff:
+                gpu = False
+                cost = 1
+            elif c2_leaf:
                 gpu = names[i] != "cpu"
                 cost = 1
             elif self.remote_ranks or (apple_local and names[i] == "auto"):
@@ -607,6 +611,8 @@ class Group:
             placement=choice,
         )
         self.devices = devices
+        if self.handoff:
+            self.plan["handoff"] = self.handoff
         if self.prefix_cache:
             self.plan["prefix_cache"] = True
         self.plan["generation"] = getattr(args,"generation",1)
@@ -743,6 +749,9 @@ class Group:
             self.jobs[i] = proc
         self.ready = read(self.jobs[0])["stages"]
         check(len(self.ready) == self.n, "Incomplete group")
+        if self.handoff:
+            check(all(stage.get("kv_handoff") is True for stage in self.ready),
+                  "All phase ranks must acknowledge KV handoff")
         if self.prefix_cache:
             check(self.ready[0].get("prefix_cache") is True,
                   "The stage must acknowledge the private prefix cache")
@@ -786,7 +795,7 @@ class Group:
                 key = self.identities[i]
                 check(ready["ready"] == key["backend"] and ready.get("driver") == key["driver"],
                       "Calibration device changed after placement")
-            if choice is not None or self.c2:
+            if choice is not None or self.c2 or self.handoff:
                 check(ready.get("manifest") == self.digest and ready.get("weights") == self.plan["hashes"][i],
                       "Worker did not acknowledge the prepared manifest and weights")
             check(ready.get("tensor", False) == self.tensor, "Incompatible stage mode")
@@ -810,7 +819,7 @@ class Group:
             ]
         return [self.binary, *params]
 
-    def generate(self, prompt, count, batch=(), admit=None, complete=None, *, replay_ids=None):
+    def generate(self, prompt, count, batch=(), admit=None, complete=None, *, replay_ids=None, handoff=None):
         check(self.valid, "Restart the group after a failed request")
         check(not self.prefix_cache or (admit is None and complete is None),
               "Prefix cache is limited to private batch requests")
@@ -919,6 +928,9 @@ class Group:
             speculate=speculate,
             live=admit is not None,
         )
+        if handoff is not None:
+            check(self.handoff is not None, "KV handoff requires a private phase group")
+            frame["handoff"] = handoff
         raw = json.dumps(frame, separators=(",", ":")).encode() + b"\n"
         self.journal = Journal(ids, count, extra)
         self.valid = False

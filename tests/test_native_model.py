@@ -83,6 +83,69 @@ class Native(unittest.TestCase):
         self.model = Model(self.path)
 
     @unittest.skipUnless(os.getenv("THETA_STAGE_BIN"), "requires stage executable")
+    def test_phase_groups_import_kv_across_different_layer_cuts(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from theta_model.phases import open_phases
+
+        binary = Path(os.environ["THETA_STAGE_BIN"]).resolve()
+        repo = Path(__file__).resolve().parents[1]
+        options = dict(op="run", groups=1, ranks=1, android=[], apk=False, tensor=False,
+                       hub="127.0.0.1", context=32, backends="cpu", profile=None,
+                       memory="32", hybrid=False, window=2)
+        prompts = ["aaaa", "aaa"]
+        with Group(repo, binary, None, self.model, argparse.Namespace(**options)) as cold:
+            expected = [cold.generate(p, 4)["tokens"] for p in prompts]
+        for split in ("2,1", "1,2"):
+            with self.subTest(split=split), open_phases(
+                repo, binary, None, self.model, argparse.Namespace(**options, phase_split=split)
+            ) as phases, ThreadPoolExecutor(2) as executor:
+                outputs = list(executor.map(lambda p: phases.generate(p, 4), prompts))
+                self.assertEqual([o["tokens"] for o in outputs], expected)
+                self.assertNotEqual(phases.source.plan["cuts"], phases.target.plan["cuts"])
+                for row in outputs:
+                    self.assertEqual(row["phase_handoff"]["mode"], "split")
+                    self.assertEqual(row["phase_handoff"]["imported_tokens"], len(row["input_ids"]))
+                    self.assertTrue(all(r["kv_imported_tokens"] == len(row["input_ids"])
+                                        for r in row["decode_profile"]))
+                self.assertEqual(list(phases.root.iterdir()), [])
+
+    @unittest.skipUnless(os.getenv("THETA_STAGE_BIN"), "requires stage executable")
+    def test_corrupt_kv_handoff_replays_without_publishing_target_tokens(self):
+        from unittest.mock import patch
+        from theta_model.phases import open_phases
+
+        binary = Path(os.environ["THETA_STAGE_BIN"]).resolve()
+        repo = Path(__file__).resolve().parents[1]
+        args = argparse.Namespace(op="run", groups=1, ranks=1, android=[], apk=False, tensor=False,
+                                  hub="127.0.0.1", context=32, backends="cpu", profile=None,
+                                  memory="32", hybrid=False, window=1, phase_split="2,1")
+        for kind in ("checksum", "truncated", "wrong-source"):
+            with self.subTest(kind=kind), open_phases(repo, binary, None, self.model, args) as phases:
+                expected = phases.source.generate("aaaa", 4)["tokens"]
+                original = phases.target.generate
+
+                def corrupt(*args, **kwargs):
+                    transfer = kwargs["handoff"]
+                    path = phases.root / transfer["id"] / "0.kv"
+                    if kind == "wrong-source":
+                        transfer["source"] = "ae" * 32
+                    else:
+                        data = bytearray(path.read_bytes())
+                        if kind == "truncated":
+                            data.pop()
+                        else:
+                            data[-1] ^= 1
+                        path.write_bytes(data)
+                    return original(*args, **kwargs)
+
+                with patch.object(phases.target, "generate", side_effect=corrupt):
+                    row = phases.generate("aaaa", 4)
+                self.assertEqual(row["phase_handoff"]["mode"], "prefill_replay")
+                self.assertEqual(row["tokens"], expected)
+                self.assertFalse(phases.target.valid)
+                self.assertEqual(list(phases.root.iterdir()), [])
+
+    @unittest.skipUnless(os.getenv("THETA_STAGE_BIN"), "requires stage executable")
     def test_private_cpu_prefix_cache_matches_cold_requests_and_is_process_local(self):
         binary = Path(os.environ["THETA_STAGE_BIN"]).resolve()
         repo = Path(__file__).resolve().parents[1]

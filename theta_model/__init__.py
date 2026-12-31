@@ -157,6 +157,8 @@ def configure(commands):
                 p.add_argument("--prompt", default="Once upon a time")
                 p.add_argument("--tokens", type=int, default=24)
                 p.add_argument("--repeat", type=int, default=1)
+                p.add_argument("--phase-split", metavar="PREFILL_RANKS,DECODE_RANKS",
+                               help="Run separate on-host CPU phase groups with KV handoff")
                 p.add_argument("--prefix-cache", action="store_true",
                                help="Reuse a private prompt prefix in the same standalone CPU run")
                 p.add_argument("--transport-record", metavar="REVISION", help="Include comparable workload metadata in the result JSON")
@@ -228,6 +230,7 @@ def main(args, root, data, kit):
         if not (args.c2_data or args.c2_ssh):
             args.c2_data = data
     if getattr(args,"prepare_pair",None):
+        check(not args.phase_split, "Phase split uses live local groups")
         check(args.collective == "direct" and not getattr(args, "prefix_cache", False),
               "Offline pair preparation uses the standard collective")
         from .pair import prepare
@@ -252,6 +255,9 @@ def main(args, root, data, kit):
         return
     check(not getattr(args, "prefix_cache", False) or args.groups == 1,
           "Prefix cache requires one private model group")
+    if getattr(args, "phase_split", None):
+        from .phases import run_phases
+        return run_phases(root, binary, arm, model, args)
     if getattr(args, "groups", 1) > 1:
         from .groups import run_groups
 
