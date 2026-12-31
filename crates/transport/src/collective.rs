@@ -505,21 +505,24 @@ pub async fn sequence_all_gather(link: &MatrixLink, call: Call, rows: &mut [f32]
 }
 
 /// Receive only this rank's token rows. A contribution may be encoded at
-/// low precision, but the owner performs the sum and retains it in FP32.
+/// low precision, but the owner adds the FP32 sum directly to its residual.
+/// The projection can be borrowed from a completed GPU mapping.
 pub async fn sequence_reduce_scatter(
     link: &MatrixLink,
     call: Call,
-    partial: &mut [f32],
+    partial: &[f32],
+    residual: &mut [f32],
     scratch: &mut [f32],
 ) -> Result<()> {
     let peer = sequence_peer(link, call, partial)?;
     let cut = sequence_extent(call.shape, 0).end;
-    let (left, right) = partial.split_at_mut(cut);
+    let (left, right) = partial.split_at(cut);
     let (owned, outgoing) = if peer == 1 {
         (left, right)
     } else {
         (right, left)
     };
+    ensure!(residual.len() == owned.len(), "invalid sequence residual");
     let incoming = scratch
         .get_mut(..owned.len())
         .context("missing sequence receive workspace")?;
@@ -533,9 +536,9 @@ pub async fn sequence_reduce_scatter(
             None
         ),
     )?;
-    for (dst, src) in owned.iter_mut().zip(incoming) {
-        *dst += *src;
-        ensure!(dst.is_finite(), "nonfinite sequence SUM");
+    for ((dst, local), remote) in residual.iter_mut().zip(owned).zip(incoming) {
+        *dst += *local + *remote;
+        ensure!(dst.is_finite(), "nonfinite sequence residual");
     }
     Ok(())
 }

@@ -123,14 +123,17 @@ class Native(unittest.TestCase):
         prompts = ("Once upon a time there was a little dog named Max.",
                    "The little bird flew over the green tree.")
         options = dict(op="run", ranks=2, android=[], apk=False, tensor=True, tensor_sync="full",
-                       hub="127.0.0.1", context=48, profile=None, memory="512", hybrid=False, window=4)
+                       hub="127.0.0.1", context=48, profile=None,
+                       memory=os.getenv("THETA_SP_MEMORY_MIB", "512"), hybrid=False, window=4)
+        expect_mapped_ffn = os.getenv("THETA_SP_EXPECT_MAPPED_FFN") == "1"
+        row_bytes = model.spec(options["context"])["dim"] * 4
 
         def identity_only(command):
             self.assertIn("identity", command)
             return stage_probe(command)
 
         with patch("theta_model.runtime.stage_probe", side_effect=identity_only):
-            for mode in ("fp32", "int8", "int4"):
+            for mode in (("int8",) if expect_mapped_ffn else ("fp32", "int8", "int4")):
                 with self.subTest(mode=mode):
                     shared = dict(**options, sequence_parallel=True, activation=mode)
                     with Group(repo, binary, None, model, argparse.Namespace(**shared, backends="cpu")) as cpu:
@@ -143,6 +146,13 @@ class Native(unittest.TestCase):
                             for row in result["profile"]:
                                 self.assertGreater(row["sequence_parallel_rows"], 1)
                                 self.assertGreater(row["sequence_parallel_gpu_projections"], 0)
+                                batches = row["sequence_parallel_ffn_batches"]
+                                batched_rows = row["sequence_parallel_ffn_batched_rows"]
+                                mapped_bytes = row["sequence_parallel_ffn_mapped_bytes"]
+                                self.assertGreaterEqual(batched_rows, 2 * batches)
+                                if expect_mapped_ffn:
+                                    self.assertGreater(batches, 0)
+                                    self.assertEqual(mapped_bytes, batched_rows * row_bytes)
                                 if mode != "fp32":
                                     wire = row["activation_tx"]
                                     self.assertGreater(wire[mode], 0)

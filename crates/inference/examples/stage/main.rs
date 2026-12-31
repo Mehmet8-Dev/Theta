@@ -170,6 +170,9 @@ struct Profile {
     tcp_borrowed_tx: u64,
     sequence_parallel_rows: u64,
     sequence_parallel_gpu_projections: u64,
+    sequence_parallel_ffn_batches: u64,
+    sequence_parallel_ffn_batched_rows: u64,
+    sequence_parallel_ffn_mapped_bytes: u64,
     sequence_parallel_ane_rows: u64,
     gpu_batches: u64,
     attention_batches: u64,
@@ -1260,6 +1263,11 @@ impl Stage {
         report["sequence_parallel_rows"] = json!(timing.sequence_parallel_rows);
         report["sequence_parallel_gpu_projections"] =
             json!(timing.sequence_parallel_gpu_projections);
+        report["sequence_parallel_ffn_batches"] = json!(timing.sequence_parallel_ffn_batches);
+        report["sequence_parallel_ffn_batched_rows"] =
+            json!(timing.sequence_parallel_ffn_batched_rows);
+        report["sequence_parallel_ffn_mapped_bytes"] =
+            json!(timing.sequence_parallel_ffn_mapped_bytes);
         report["sequence_parallel_ane_rows"] = json!(timing.sequence_parallel_ane_rows);
         report["tcp_borrowed_tx"] = json!(timing.tcp_borrowed_tx);
         report["replicated_attention"] = json!(self.plan.replicated_attention());

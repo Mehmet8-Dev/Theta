@@ -1,6 +1,7 @@
 //! Two tensor ranks, contiguous token-row ownership between projections.
 use super::{Cache, MatrixLink, Profile, Stage, Work, math::Phase};
 use anyhow::{Context, Result};
+use infer_backend::{Pending, ProjectionValues};
 use infer_transport::collective::{
     Call, sequence_all_gather, sequence_extent, sequence_reduce_scatter,
 };
@@ -52,6 +53,54 @@ impl Stage {
                 sequence_all_gather(link, call(step), &mut normalized).await?;
                 timing.network += started.elapsed().as_nanos();
                 let started = Instant::now();
+                if matches!(phase, Phase::Ffn(_))
+                    && self.gpu
+                    && !self.ane_layers[layer]
+                    && work.len() <= self.batch_limits[layer].1
+                {
+                    let mut inputs: [&[f32]; 4] = [&[]; 4];
+                    for (slot, row) in inputs.iter_mut().zip(normalized.chunks_exact(width)) {
+                        *slot = row;
+                    }
+                    let pending = self
+                        .ffn_rows_into(layer, &inputs[..work.len()], true, &mut projection)?
+                        .context("missing batched sequence FFN output")?;
+                    timing.compute += started.elapsed().as_nanos();
+                    timing.sequence_parallel_gpu_projections += work.len() as u64;
+                    timing.sequence_parallel_ffn_batches += 1;
+                    timing.sequence_parallel_ffn_batched_rows += work.len() as u64;
+                    let wait = Instant::now();
+                    let batch = match pending {
+                        Pending::Mapped(output) => ProjectionValues::Mapped(output.await?),
+                        Pending::Tensor(output) => output.await?.0,
+                        other => ProjectionValues::Host(other.complete().await?),
+                    };
+                    timing.gpu_wait += wait.elapsed().as_nanos();
+                    let start = Instant::now();
+                    // Hold the read lease until the collective finishes sending this batch.
+                    let view;
+                    let values = match &batch {
+                        ProjectionValues::Mapped(slot) => {
+                            view = slot.read();
+                            let values = view.as_ref().as_ref();
+                            timing.sequence_parallel_ffn_mapped_bytes +=
+                                std::mem::size_of_val(values) as u64;
+                            values
+                        }
+                        ProjectionValues::Host(values) => values.as_slice(),
+                    };
+                    sequence_reduce_scatter(
+                        link,
+                        call(step + 1),
+                        values,
+                        &mut residual,
+                        &mut scratch,
+                    )
+                    .await?;
+                    timing.network += start.elapsed().as_nanos();
+                    timing.all_reduce += 1;
+                    continue;
+                }
                 for ((item, input), out) in work
                     .iter()
                     .zip(normalized.chunks_exact(width))
@@ -84,9 +133,15 @@ impl Stage {
                 }
                 timing.compute += started.elapsed().as_nanos();
                 let started = Instant::now();
-                sequence_reduce_scatter(link, call(step + 1), &mut partial, &mut scratch).await?;
+                sequence_reduce_scatter(
+                    link,
+                    call(step + 1),
+                    &partial,
+                    &mut residual,
+                    &mut scratch,
+                )
+                .await?;
                 timing.network += started.elapsed().as_nanos();
-                super::math::add(&mut residual, &partial[owned.clone()])?;
                 timing.all_reduce += 1;
             }
         }
